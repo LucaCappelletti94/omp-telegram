@@ -18913,6 +18913,7 @@ echo done >> ${wghLog}
 			commit: { oid: extra.commitOid ?? extra.head ?? "h1" },
 			contexts: { nodes: extra.contexts ?? [] },
 		},
+		mergeable: extra.mergeable ?? "MERGEABLE",
 	});
 	const review = (id, login, state, body, submittedAt = "2026-11-07T10:00:00Z") => ({
 		id,
@@ -19051,6 +19052,40 @@ echo done >> ${wghLog}
 	await tick(w1, [w1], [w1]);
 	check("repeating the same state sends nothing twice", w1.customs.length === afterReview);
 
+	setGhTable({
+		"someorg/widget/9": pr(9, "OPEN", {
+			reviews: [
+				review("r1", "alice", "COMMENTED", "Looks mostly right."),
+				review("r2", "CodeRabbit", "APPROVED", "LGTM."),
+			],
+			contexts: [checkRun("ci/build", "SUCCESS")],
+			mergeable: "CONFLICTING",
+		}),
+	});
+	await tick(w1, [w1], [w1]);
+	const conflictNews = w1.customs.slice(afterReview);
+	check(
+		"a pull request turning unmergeable reaches the live watcher once, with its next turn",
+		conflictNews.length === 1 &&
+			conflictNews[0].message.content.includes("someorg/widget/pull/9") &&
+			conflictNews[0].message.content.includes("conflicts with its base branch") &&
+			conflictNews[0].options.deliverAs === "nextTurn" &&
+			watchOf(w1Id, "someorg", "widget", 9).conflictSent === true,
+	);
+	await tick(w1, [w1], [w1]);
+	check("a standing conflict is not sent twice", w1.customs.length === afterReview + 1);
+	setGhTable({
+		"someorg/widget/9": pr(9, "OPEN", {
+			reviews: [
+				review("r1", "alice", "COMMENTED", "Looks mostly right."),
+				review("r2", "CodeRabbit", "APPROVED", "LGTM."),
+			],
+			contexts: [checkRun("ci/build", "SUCCESS")],
+		}),
+	});
+	await tick(w1, [w1], [w1]);
+	const afterConflict = w1.customs.length;
+
 	// A second session watches the same pull request, then ends: its events are held and raise its resume card.
 	const w2 = spawn(w2Id, "/home/dev/work/w2");
 	await w2.fire("session_start");
@@ -19087,7 +19122,7 @@ echo done >> ${wghLog}
 	w1.setIdle(false);
 	await tick(w1, [w1], [w1]);
 	w1.setIdle(true);
-	const w1News = w1.customs.slice(afterReview);
+	const w1News = w1.customs.slice(afterConflict);
 	check(
 		"each watcher of the same pull request gets its own review event",
 		w1News.length === 1 &&
@@ -19163,12 +19198,15 @@ echo done >> ${wghLog}
 			isDraft: true,
 			reviews: [review("r5", "carol", "COMMENTED", "Watch this one.")],
 			contexts: [checkRun("ci", "SUCCESS")],
+			mergeable: "CONFLICTING",
 		}),
 	});
 	const w3Add = await prOf(w3, { action: "add", url: URL12 });
 	check(
-		"add of a draft reports the draft state and green CI",
-		prText(w3Add).includes("open (draft)") && prText(w3Add).includes("CI green"),
+		"add of a conflicting draft reports the draft state, green CI and the conflict, and records the conflict as told",
+		prText(w3Add).includes("open (draft)") &&
+			prText(w3Add).includes("CI green, in conflict with its base branch") &&
+			watchOf(w3Id, "someorg", "widget", 12).conflictSent === true,
 	);
 	// The lock moves to w3, and the new holder compares with the stored state on disk.
 	// The world still matches the stored state, so the move itself reports nothing.

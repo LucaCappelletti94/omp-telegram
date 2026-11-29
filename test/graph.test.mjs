@@ -403,6 +403,7 @@ const watch = (extra = {}) => ({
 	head: "h1",
 	redSent: false,
 	greenSent: false,
+	conflictSent: false,
 	reviews: [],
 	base: null,
 	baseOid: null,
@@ -429,6 +430,7 @@ const prData = (state, extra = {}) => ({
 	baseOid: "m1",
 	defaultBranch: "main",
 	parentMerge: null,
+	mergeable: "MERGEABLE",
 	...extra,
 });
 const first = diffWatch(
@@ -541,6 +543,35 @@ check(
 );
 check("a closed pull request ends the watch", diffWatch(watch(), prData("CLOSED")).events[0].event === "closed");
 
+check(
+	"a pull request already in conflict at the first poll is seeded, not reported",
+	diffWatch(watch({ seeded: false, head: null }), prData("OPEN", { mergeable: "CONFLICTING" })).events.length === 0 &&
+		diffWatch(watch({ seeded: false, head: null }), prData("OPEN", { mergeable: "CONFLICTING" })).next.conflictSent ===
+			true,
+);
+const conflicted = diffWatch(seeded, prData("OPEN", { mergeable: "CONFLICTING" }));
+check(
+	"a pull request that turns unmergeable fires a conflict once",
+	conflicted.events.length === 1 && conflicted.events[0].event === "conflict" && conflicted.next.conflictSent === true,
+);
+check(
+	"a conflict still standing fires nothing twice, across a push too",
+	diffWatch(conflicted.next, prData("OPEN", { mergeable: "CONFLICTING" })).events.length === 0 &&
+		diffWatch(conflicted.next, prData("OPEN", { mergeable: "CONFLICTING", headRefOid: "h2" })).events.length === 0,
+);
+const pending = diffWatch(conflicted.next, prData("OPEN", { mergeable: "UNKNOWN" }));
+check(
+	"a mergeability GitHub has not computed yet keeps the conflict state",
+	pending.events.length === 0 && pending.next.conflictSent === true,
+);
+const resolved = diffWatch(conflicted.next, prData("OPEN", { mergeable: "MERGEABLE" }));
+check(
+	"a resolved conflict fires nothing and a later conflict fires again",
+	resolved.events.length === 0 &&
+		resolved.next.conflictSent === false &&
+		diffWatch(resolved.next, prData("OPEN", { mergeable: "CONFLICTING" })).events[0].event === "conflict",
+);
+
 heading("stacked parents");
 check(
 	"every open poll records the base branch and its commit",
@@ -627,6 +658,7 @@ const verifiedFields = [
 	"headRefOid",
 	"baseRefName",
 	"baseRefOid",
+	"mergeable",
 	"reviews(last: 50) { nodes { id author { login } state body submittedAt } }",
 	"statusCheckRollup { commit { oid } contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
 	"baseRepository { nameWithOwner defaultBranchRef { name } }",
@@ -647,7 +679,8 @@ check(
 		liveParsed.get("w0").data.contexts.length > 0 &&
 		liveParsed.get("w0").data.commitOid === liveParsed.get("w0").data.headRefOid &&
 		liveParsed.get("w0").data.base === "main" &&
-		liveParsed.get("w0").data.defaultBranch === "main",
+		liveParsed.get("w0").data.defaultBranch === "main" &&
+		liveParsed.get("w0").data.mergeable === "MERGEABLE",
 );
 check(
 	"the captured live answer names the pull request GitHub cannot find",
