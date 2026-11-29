@@ -7903,7 +7903,6 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	let lastWatchPoll = 0;
 	let lastWatchPrune = 0;
 	let watchPollInFlight = false;
-	let pushedPollInFlight = false;
 	let lastPriorityTick = 0;
 	let lastOverlapCheck = 0;
 	/** The tally and its effects while they run, so a tick never starts a second one and shutdown can wait for it. */
@@ -10077,57 +10076,53 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		writePrivateJson(PUSHED_DIR, `${session}.json`, [...byKey.values()]);
 	}
 
-	/** Watches, fresh, each open pull request opened for a branch a session pushed. Run by the lock holder only. */
+	/**
+	 * Watches, fresh, each open pull request opened for a branch a session pushed. Run by the lock holder only, and a run
+	 * overlapping a slow one or a lock handover only repeats writes that never overwrite a watch.
+	 */
 	async function pollPushedBranches(): Promise<void> {
-		if (pushedPollInFlight) return;
-		pushedPollInFlight = true;
-		try {
-			const waiting: { session: string; pushed: PushedBranch[] }[] = [];
-			for (const entry of listJson(PUSHED_DIR)) {
-				const session = entry.slice(0, -".json".length);
-				const pushed = pushedBranchesOf(session);
-				if (pushed.length > 0) waiting.push({ session, pushed });
-				else if (!isLiveSession(session)) removeStatePath(PUSHED_DIR, entry);
+		const waiting: { session: string; pushed: PushedBranch[] }[] = [];
+		for (const entry of listJson(PUSHED_DIR)) {
+			const session = entry.slice(0, -".json".length);
+			const pushed = pushedBranchesOf(session);
+			if (pushed.length > 0) waiting.push({ session, pushed });
+			else if (!isLiveSession(session)) removeStatePath(PUSHED_DIR, entry);
+		}
+		if (waiting.length === 0) return;
+		// A pull request for a pushed branch is opened after the push, so the search starts a day before the oldest.
+		const oldest = Math.min(...waiting.flatMap(({ pushed }) => pushed.map((branch) => branch.at)));
+		const since = new Date(oldest - 86_400_000).toISOString().slice(0, 10);
+		const heads = new Map<string, string>();
+		let after = "";
+		for (let page = 0; page < PUSHED_SEARCH_PAGES; page++) {
+			const cursor = after === "" ? "" : `, after: ${JSON.stringify(after)}`;
+			const query = `query { search(query: ${JSON.stringify(`is:pr is:open author:@me created:>=${since}`)}, type: ISSUE, first: 100${cursor}) { pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { url headRefName headRepository { nameWithOwner } } } } }`;
+			const searched = await run("gh", ["api", "graphql", "-f", `query=${query}`], 60_000);
+			let answer: PushedSearchAnswer = {};
+			try {
+				answer = JSON.parse(searched.stdout);
+			} catch {}
+			const result = answer.data?.search;
+			if (result === undefined) {
+				pi.logger.warn("notify-telegram: the search for pull requests of pushed branches failed", {
+					stderr: clip(searched.stderr, 200),
+				});
+				return;
 			}
-			if (waiting.length === 0) return;
-			// A pull request for a pushed branch is opened after the push, so the search starts a day before the oldest.
-			const oldest = Math.min(...waiting.flatMap(({ pushed }) => pushed.map((branch) => branch.at)));
-			const since = new Date(oldest - 86_400_000).toISOString().slice(0, 10);
-			const heads = new Map<string, string>();
-			let after = "";
-			for (let page = 0; page < PUSHED_SEARCH_PAGES; page++) {
-				const cursor = after === "" ? "" : `, after: ${JSON.stringify(after)}`;
-				const query = `query { search(query: ${JSON.stringify(`is:pr is:open author:@me created:>=${since}`)}, type: ISSUE, first: 100${cursor}) { pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { url headRefName headRepository { nameWithOwner } } } } }`;
-				const searched = await run("gh", ["api", "graphql", "-f", `query=${query}`], 60_000);
-				let answer: PushedSearchAnswer = {};
-				try {
-					answer = JSON.parse(searched.stdout);
-				} catch {}
-				const result = answer.data?.search;
-				if (result === undefined) {
-					pi.logger.warn("notify-telegram: the search for pull requests of pushed branches failed", {
-						stderr: clip(searched.stderr, 200),
-					});
-					return;
-				}
-				for (const node of result.nodes) {
-					// A pull request whose head repository was deleted has no branch to match.
-					if (node.headRepository !== null) {
-						heads.set(`${node.headRepository.nameWithOwner.toLowerCase()}\u0000${node.headRefName}`, node.url);
-					}
-				}
-				if (!result.pageInfo.hasNextPage) break;
-				after = result.pageInfo.endCursor;
-			}
-			if (!ownsLock()) return;
-			for (const { session, pushed } of waiting) {
-				for (const branch of pushed) {
-					const url = heads.get(`${`${branch.owner}/${branch.name}`.toLowerCase()}\u0000${branch.branch}`);
-					if (url !== undefined) ensureWatch(session, url, true);
+			for (const node of result.nodes) {
+				// A pull request whose head repository was deleted has no branch to match.
+				if (node.headRepository !== null) {
+					heads.set(`${node.headRepository.nameWithOwner.toLowerCase()}\u0000${node.headRefName}`, node.url);
 				}
 			}
-		} finally {
-			pushedPollInFlight = false;
+			if (!result.pageInfo.hasNextPage) break;
+			after = result.pageInfo.endCursor;
+		}
+		for (const { session, pushed } of waiting) {
+			for (const branch of pushed) {
+				const url = heads.get(`${`${branch.owner}/${branch.name}`.toLowerCase()}\u0000${branch.branch}`);
+				if (url !== undefined) ensureWatch(session, url, true);
+			}
 		}
 	}
 
@@ -12705,7 +12700,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	pi.on("tool_result", async (event) => {
 		if (config === null || event.toolName !== "bash") return undefined;
 		const output = event.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
-		const command = typeof event.input.command === "string" ? event.input.command : "";
+		const command = String(event.input.command);
 		if (/\bgh\s+pr\s+create\b/u.test(command)) {
 			for (const [url] of output.matchAll(PR_LINK_IN_TEXT)) ensureWatch(sessionId, url, true);
 		}

@@ -20198,11 +20198,14 @@ echo done >> ${wghLog}
 	);
 
 	// The pull requests a session opens, and one opened later for a branch it pushed, are watched without pr_watch.
-	const bashResult = (session, command, text) =>
+	const bashResult = (session, command, text, toolName = "bash") =>
 		session.fire("tool_result", {
-			toolName: "bash",
+			toolName,
 			input: { command },
-			content: [{ type: "text", text }],
+			content: [
+				{ type: "image", data: "", mimeType: "image/png" },
+				{ type: "text", text },
+			],
 			isError: false,
 		});
 	const pushedDir = join(root, "notify-telegram/graph/pushed");
@@ -20226,13 +20229,15 @@ echo done >> ${wghLog}
 	});
 	await bashResult(w1, "gh pr create --fill", "Creating pull request\nhttps://github.com/someorg/widget/pull/41\n");
 	await bashResult(w1, "gh pr view 42", "https://github.com/someorg/widget/pull/42\n");
+	await bashResult(w1, "gh pr create --fill", "https://github.com/someorg/widget/pull/45\n", "read");
 	check(
 		"a pull request gh pr create printed is watched from scratch",
 		watchOf(w1Id, "someorg", "widget", 41).seeded === true && watchOf(w1Id, "someorg", "widget", 41).head === null,
 	);
 	check(
-		"a pull request link another command printed starts no watch",
-		!existsSync(join(watchesDir, w1Id, "someorg+widget+42.json")),
+		"a pull request link another command or another tool printed starts no watch",
+		!existsSync(join(watchesDir, w1Id, "someorg+widget+42.json")) &&
+			!existsSync(join(watchesDir, w1Id, "someorg+widget+45.json")),
 	);
 	await bashResult(
 		w1,
