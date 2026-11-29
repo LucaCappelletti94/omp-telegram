@@ -946,6 +946,7 @@ const LAUNCHES_DIR = join(GRAPH_DIR, "launches");
 const PENDING_DIR = join(GRAPH_DIR, "pending");
 const TASK_PENDING_DIR = join(GRAPH_DIR, "task-pending");
 const WATCH_DIR = join(GRAPH_DIR, "watches");
+const PUSHED_DIR = join(GRAPH_DIR, "pushed");
 const REQUESTS_DIR = join(GRAPH_DIR, "requests");
 const RENDER_DIR = join(GRAPH_DIR, "render");
 const GRAPH_POLL_MS = 10 * 60_000;
@@ -955,6 +956,10 @@ const WATCH_POLL_MS = 60_000;
  * at 128 KiB, and fifty aliases of at most a few hundred bytes each stay far below it.
  */
 const WATCH_QUERY_BATCH = 50;
+/** How long a branch a session pushed waits for a pull request to be opened for it. */
+const PUSH_WAIT_MS = 7 * 24 * 3_600_000;
+/** The most pages of a hundred open pull requests one look-up for pushed branches reads. */
+const PUSHED_SEARCH_PAGES = 10;
 const GRAPH_PRUNE_MS = 24 * 3_600_000;
 /** How often the poller re-tallies the priority votes and reapplies their effects. */
 const PRIORITY_TICK_MS = 30_000;
@@ -988,6 +993,10 @@ const STATUS_CHUNK_MAX = 3_800;
 /** Telegram shrinks a photo to 2560 pixels on its longer side, which leaves a larger diagram unreadable. */
 const PHOTO_MAX_SIDE = 2560;
 const GITHUB_PR_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/u;
+/** A pull request link in command output, ending where the link's path does. */
+const PR_LINK_IN_TEXT = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+(?![\w/])/gu;
+/** The link GitHub prints after a push to a branch without a pull request, with its owner, repository and branch. */
+const PUSHED_BRANCH_LINK = /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/new\/(\S+)/gu;
 /** A GitHub owner, which starts with a letter or digit, so a watch file name never starts with a dot. */
 const OWNER_PART = /^[A-Za-z0-9][A-Za-z0-9-]*$/u;
 /** A GitHub repository name, which may start with a dot, as `.github` does, but is never `.` or `..`. */
@@ -1002,6 +1011,24 @@ function prWatchKeyOf(url: string): { owner: string; name: string; number: numbe
 	if (!OWNER_PART.test(owner) || !NAME_PART.test(name)) return null;
 	const number = Number(match[3] as string);
 	return Number.isSafeInteger(number) && number > 0 ? { owner, name, number } : null;
+}
+
+/** A branch a session pushed to a repository on GitHub, and when. */
+interface PushedBranch {
+	owner: string;
+	name: string;
+	branch: string;
+	at: number;
+}
+
+/** The answer of the search for open pull requests, absent `data` when the query failed. */
+interface PushedSearchAnswer {
+	data?: {
+		search: {
+			pageInfo: { hasNextPage: boolean; endCursor: string };
+			nodes: { url: string; headRefName: string; headRepository: { nameWithOwner: string } | null }[];
+		};
+	};
 }
 
 interface LaunchSpec {
@@ -10002,8 +10029,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		};
 	}
 
-	/** Makes a session watch the pull request at `url`, seeded on the first poll. */
-	function ensureWatch(session: string, url: string): void {
+	/**
+	 * Makes a session watch the pull request at `url`. An unseeded watch takes what is already true at its first poll
+	 * as known, and a fresh one, for a pull request the session has seen nothing of, reports it.
+	 */
+	function ensureWatch(session: string, url: string, fresh = false): void {
 		const key = prWatchKeyOf(url);
 		if (key === null) return;
 		const dir = join(WATCH_DIR, session);
@@ -10016,7 +10046,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			number: key.number,
 			by: session,
 			at: Date.now(),
-			seeded: false,
+			seeded: fresh,
 			ended: false,
 			head: null,
 			redSent: false,
@@ -10028,6 +10058,72 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			baseSince: Date.now(),
 			parentMerge: null,
 		} satisfies PrWatch);
+	}
+
+	/** The branches `session` pushed within the wait, each looked up for a pull request opened for it. */
+	function pushedBranchesOf(session: string): PushedBranch[] {
+		const raw = readJsonFile(join(PUSHED_DIR, `${session}.json`));
+		const now = Date.now();
+		return Array.isArray(raw) ? (raw as PushedBranch[]).filter((pushed) => now - pushed.at <= PUSH_WAIT_MS) : [];
+	}
+
+	/** Remembers the branches a session pushed, so a pull request opened for one later is watched for it. */
+	function recordPushes(session: string, found: Omit<PushedBranch, "at">[]): void {
+		const byKey = new Map<string, PushedBranch>();
+		for (const pushed of [...pushedBranchesOf(session), ...found.map((branch) => ({ ...branch, at: Date.now() }))]) {
+			byKey.set(`${pushed.owner}/${pushed.name}\u0000${pushed.branch}`, pushed);
+		}
+		writePrivateJson(PUSHED_DIR, `${session}.json`, [...byKey.values()]);
+	}
+
+	/**
+	 * Watches, fresh, each open pull request opened for a branch a session pushed. Run by the lock holder only, and a run
+	 * overlapping a slow one or a lock handover only repeats writes that never overwrite a watch.
+	 */
+	async function pollPushedBranches(): Promise<void> {
+		const waiting: { session: string; pushed: PushedBranch[] }[] = [];
+		for (const entry of listJson(PUSHED_DIR)) {
+			const session = entry.slice(0, -".json".length);
+			const pushed = pushedBranchesOf(session);
+			if (pushed.length > 0) waiting.push({ session, pushed });
+			else if (!isLiveSession(session)) removeStatePath(PUSHED_DIR, entry);
+		}
+		if (waiting.length === 0) return;
+		// A pull request for a pushed branch is opened after the push, so the search starts a day before the oldest.
+		const oldest = Math.min(...waiting.flatMap(({ pushed }) => pushed.map((branch) => branch.at)));
+		const since = new Date(oldest - 86_400_000).toISOString().slice(0, 10);
+		const heads = new Map<string, string>();
+		let after = "";
+		for (let page = 0; page < PUSHED_SEARCH_PAGES; page++) {
+			const cursor = after === "" ? "" : `, after: ${JSON.stringify(after)}`;
+			const query = `query { search(query: ${JSON.stringify(`is:pr is:open author:@me created:>=${since}`)}, type: ISSUE, first: 100${cursor}) { pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { url headRefName headRepository { nameWithOwner } } } } }`;
+			const searched = await run("gh", ["api", "graphql", "-f", `query=${query}`], 60_000);
+			let answer: PushedSearchAnswer = {};
+			try {
+				answer = JSON.parse(searched.stdout);
+			} catch {}
+			const result = answer.data?.search;
+			if (result === undefined) {
+				pi.logger.warn("notify-telegram: the search for pull requests of pushed branches failed", {
+					stderr: clip(searched.stderr, 200),
+				});
+				return;
+			}
+			for (const node of result.nodes) {
+				// A pull request whose head repository was deleted has no branch to match.
+				if (node.headRepository !== null) {
+					heads.set(`${node.headRepository.nameWithOwner.toLowerCase()}\u0000${node.headRefName}`, node.url);
+				}
+			}
+			if (!result.pageInfo.hasNextPage) break;
+			after = result.pageInfo.endCursor;
+		}
+		for (const { session, pushed } of waiting) {
+			for (const branch of pushed) {
+				const url = heads.get(`${`${branch.owner}/${branch.name}`.toLowerCase()}\u0000${branch.branch}`);
+				if (url !== undefined) ensureWatch(session, url, true);
+			}
+		}
 	}
 
 	/** Removes the watch directories whose session has gone stale, at most once a day. */
@@ -10283,6 +10379,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		if (now - lastGraphPoll >= GRAPH_POLL_MS) {
 			lastGraphPoll = now;
 			detach(() => pollGraph(), "dependency poll");
+			detach(() => pollPushedBranches(), "pushed branch poll");
 		}
 	}
 
@@ -11135,7 +11232,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "pr_watch",
 		label: "PR Watch",
-		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, when the head commit's CI turns red or fully green, and when it starts to conflict with its base branch so GitHub cannot merge it. A merge or close wakes you when idle. A review, a CI change or a conflict joins your running turn, or waits for your next turn once you have ended it. Your own pull requests are watched without asking, so only other people's need \`add\`.`,
+		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, when the head commit's CI turns red or fully green, and when it starts to conflict with its base branch so GitHub cannot merge it. A merge or close wakes you when idle. A review, a CI change or a conflict joins your running turn, or waits for your next turn once you have ended it. The pull requests a \`gh pr create\` in bash opens for you, those opened within a week for a branch you pushed from bash, and the one you name in \`session_graph\` are watched without asking, so other pull requests need \`add\`.`,
 		approval: "read",
 		parameters: z.object({
 			action: z.string().optional(),
@@ -11166,7 +11263,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				}
 				return reply(
 					rows.length === 0
-						? "This session watches no pull requests. Your own pull requests are watched without asking, so only other people's need `add`."
+						? "This session watches no pull requests. The pull requests you open with `gh pr create`, those opened for a branch you pushed and the one you name in `session_graph` are watched without asking, so other pull requests need `add`."
 						: rows.join("\n"),
 				);
 			}
@@ -12594,6 +12691,26 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		currentTool = clip(`${typeof event.toolName === "string" ? event.toolName : "tool"}${intent}`, 80);
 		draftDirty = true;
 		noteState();
+	});
+
+	/**
+	 * A session's own pull requests are watched without asking: the one a `gh pr create` printed, and one opened later
+	 * for a branch whose push printed GitHub's link to open it.
+	 */
+	pi.on("tool_result", async (event) => {
+		if (config === null || event.toolName !== "bash") return undefined;
+		const output = event.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+		const command = String(event.input.command);
+		if (/\bgh\s+pr\s+create\b/u.test(command)) {
+			for (const [url] of output.matchAll(PR_LINK_IN_TEXT)) ensureWatch(sessionId, url, true);
+		}
+		const pushed = [...output.matchAll(PUSHED_BRANCH_LINK)].map(([, owner, name, branch]) => ({
+			owner: owner as string,
+			name: name as string,
+			branch: branch as string,
+		}));
+		if (pushed.length > 0) recordPushes(sessionId, pushed);
+		return undefined;
 	});
 
 	pi.on("tool_execution_end", async () => {

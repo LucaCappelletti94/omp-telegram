@@ -15,6 +15,16 @@ if (typeof arg !== "string") {
 	process.stderr.write("watch-gh: no query argument\n");
 	process.exit(1);
 }
+// The search for open pull requests serves `__search`, then `__search2` as a second page when the table has one.
+if (arg.includes("search(")) {
+	const second = arg.includes("after:");
+	const hasNextPage = !second && Array.isArray(table.__search2);
+	const nodes = (second ? table.__search2 : table.__search) ?? [];
+	process.stdout.write(
+		`${JSON.stringify({ data: { search: { pageInfo: { hasNextPage, endCursor: hasNextPage ? "c1" : null }, nodes } } })}\n`,
+	);
+	process.exit(0);
+}
 const aliasRe =
 	/(\w+):\s*repository\(owner:\s*"([^"]+)",\s*name:\s*"([^"]+)"\)\s*\{\s*pullRequest\(number:\s*(\d+)\)/gu;
 const data = {};
