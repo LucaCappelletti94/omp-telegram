@@ -154,9 +154,11 @@ export interface WatchPrData {
 	/** The default branch of the repository it merges into, empty when GitHub could not show that repository. */
 	defaultBranch: string;
 	parentMerge: ParentMerge | null;
+	/** GitHub's `MERGEABLE`, `CONFLICTING` or `UNKNOWN`, the last while it has not computed it yet. */
+	mergeable: string;
 }
 
-export const PR_EVENTS = ["merged", "closed", "review", "ci-red", "ci-green", "gone"] as const;
+export const PR_EVENTS = ["merged", "closed", "review", "ci-red", "ci-green", "conflict", "gone"] as const;
 export type PrEvent = (typeof PR_EVENTS)[number];
 
 /** The stored state of one watch, one file per watching session per pull request. */
@@ -176,6 +178,8 @@ export interface PrWatch {
 	head: string | null;
 	redSent: boolean;
 	greenSent: boolean;
+	/** The pull request's conflict with its base was reported and GitHub has not called it mergeable since. */
+	conflictSent: boolean;
 	reviews: string[];
 	/** The base branch and its commit at the last poll, null before a poll recorded them. */
 	base: string | null;
@@ -199,6 +203,7 @@ export type WatchEvent =
 	| { event: "closed" }
 	| { event: "gone" }
 	| { event: "ci-green" }
+	| { event: "conflict" }
 	| { event: "ci-red"; checks: string[] }
 	| { event: "review"; reviewer: string; verdict: string; body: string };
 
@@ -260,6 +265,7 @@ export function buildWatchQuery(entries: readonly WatchQueryEntry[]): string {
 		"headRefOid",
 		"baseRefName",
 		"baseRefOid",
+		"mergeable",
 		"reviews(last: 50) { nodes { id author { login } state body submittedAt } }",
 		"statusCheckRollup { commit { oid } contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
 	].join("\n");
@@ -290,6 +296,7 @@ interface GqlPullRequest {
 	headRefOid: string;
 	baseRefName: string;
 	baseRefOid: string;
+	mergeable: string;
 	/** Null when GitHub cannot show the repository the pull request merges into. */
 	baseRepository: {
 		nameWithOwner: string;
@@ -375,6 +382,7 @@ function watchPrOf(pr: GqlPullRequest): WatchPrData {
 		baseOid: pr.baseRefOid,
 		defaultBranch: pr.baseRepository?.defaultBranchRef?.name ?? "",
 		parentMerge,
+		mergeable: pr.mergeable,
 	};
 }
 
@@ -409,6 +417,7 @@ export function diffWatch(
 		const verdict = verdictOf(data);
 		next.redSent = verdict === "red";
 		next.greenSent = verdict === "green";
+		next.conflictSent = data.mergeable === "CONFLICTING";
 		return { events, next };
 	}
 	if (data.headRefOid !== watch.head) {
@@ -437,6 +446,11 @@ export function diffWatch(
 		events.push({ event: "ci-green" });
 		next.greenSent = true;
 	}
+	if (data.mergeable === "CONFLICTING" && !next.conflictSent) {
+		events.push({ event: "conflict" });
+		next.conflictSent = true;
+	}
+	if (data.mergeable === "MERGEABLE") next.conflictSent = false;
 	return { events, next };
 }
 

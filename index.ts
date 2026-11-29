@@ -1476,6 +1476,7 @@ const PR_EVENT_PHRASE: Record<Exclude<PrEvent, "review">, string> = {
 	closed: "was closed without merging",
 	"ci-red": "has CI red on its head commit",
 	"ci-green": "has CI green on its head commit",
+	conflict: "conflicts with its base branch, so GitHub cannot merge it until it is rebased or the conflict is resolved",
 	gone: "is gone from GitHub, which no longer finds it or its repository",
 };
 
@@ -9991,6 +9992,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			head: w.head as string | null,
 			redSent: w.redSent as boolean,
 			greenSent: w.greenSent as boolean,
+			// A watch file without the field has reported no conflict.
+			conflictSent: w.conflictSent === true,
 			reviews: w.reviews as string[],
 			base: typeof w.base === "string" ? w.base : null,
 			baseOid: typeof w.baseOid === "string" ? w.baseOid : null,
@@ -10018,6 +10021,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			head: null,
 			redSent: false,
 			greenSent: false,
+			conflictSent: false,
 			reviews: [],
 			base: null,
 			baseOid: null,
@@ -10119,8 +10123,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const { events, next } = diffWatch(watch, got.data);
 				const parent = parentChange(watch, got.data);
 				const live = isLiveSession(session);
-				// CI turning red or green is news only while the session runs, so an ended one is not woken for it.
-				const told = live ? events : events.filter((event) => event.event !== "ci-red" && event.event !== "ci-green");
+				// CI turning red or green and a conflict with the base are news only while the session runs, so an ended
+				// one is not woken for them.
+				const told = live
+					? events
+					: events.filter(
+							(event) => event.event !== "ci-red" && event.event !== "ci-green" && event.event !== "conflict",
+						);
 				told.forEach((event) => {
 					const item: PendingItem =
 						event.event === "review"
@@ -11126,7 +11135,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "pr_watch",
 		label: "PR Watch",
-		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, and when the head commit's CI turns red or fully green. A merge or close wakes you when idle. A review or a CI change joins your running turn, or waits for your next turn once you have ended it. Your own pull requests are watched without asking, so only other people's need \`add\`.`,
+		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, when the head commit's CI turns red or fully green, and when it starts to conflict with its base branch so GitHub cannot merge it. A merge or close wakes you when idle. A review, a CI change or a conflict joins your running turn, or waits for your next turn once you have ended it. Your own pull requests are watched without asking, so only other people's need \`add\`.`,
 		approval: "read",
 		parameters: z.object({
 			action: z.string().optional(),
@@ -11231,6 +11240,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				head: data.headRefOid,
 				redSent: verdict === "red",
 				greenSent: verdict === "green",
+				conflictSent: data.mergeable === "CONFLICTING",
 				reviews: data.reviews.map((review) => review.id),
 			});
 			const state = data.isDraft ? "open (draft)" : "open";
@@ -11241,8 +11251,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						? "CI green"
 						: "CI still running";
 			const seen = watchCount === 1 ? "1 review" : `${watchCount} reviews`;
+			const conflict = data.mergeable === "CONFLICTING" ? ", in conflict with its base branch" : "";
 			return reply(
-				`Watching ${key.owner}/${key.name}#${key.number} (${url}).\nCurrent state: ${state}, ${ci}, ${seen} already seen.\nA merge or close wakes you with an update written by no one. A new review, or the CI turning red or green on a new head, joins your running turn or waits for your next one.`,
+				`Watching ${key.owner}/${key.name}#${key.number} (${url}).\nCurrent state: ${state}, ${ci}${conflict}, ${seen} already seen.\nA merge or close wakes you with an update written by no one. A new review, the CI turning red or green on a new head, or a new conflict with its base branch joins your running turn or waits for your next one.`,
 				{ url, state },
 			);
 		},
