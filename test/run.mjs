@@ -19198,12 +19198,15 @@ echo done >> ${wghLog}
 			isDraft: true,
 			reviews: [review("r5", "carol", "COMMENTED", "Watch this one.")],
 			contexts: [checkRun("ci", "SUCCESS")],
+			mergeable: "CONFLICTING",
 		}),
 	});
 	const w3Add = await prOf(w3, { action: "add", url: URL12 });
 	check(
-		"add of a draft reports the draft state and green CI",
-		prText(w3Add).includes("open (draft)") && prText(w3Add).includes("CI green"),
+		"add of a conflicting draft reports the draft state, green CI and the conflict, and records the conflict as told",
+		prText(w3Add).includes("open (draft)") &&
+			prText(w3Add).includes("CI green, in conflict with its base branch") &&
+			watchOf(w3Id, "someorg", "widget", 12).conflictSent === true,
 	);
 	// The lock moves to w3, and the new holder compares with the stored state on disk.
 	// The world still matches the stored state, so the move itself reports nothing.
