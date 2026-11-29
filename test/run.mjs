@@ -20197,6 +20197,96 @@ echo done >> ${wghLog}
 		existsSync(join(watchesDir, w2Id, "someorg+notes+5.json")) && !existsSync(join(watchesDir, w2Id, "bad-0.json")),
 	);
 
+	// The pull requests a session opens, and one opened later for a branch it pushed, are watched without pr_watch.
+	const bashResult = (session, command, text) =>
+		session.fire("tool_result", {
+			toolName: "bash",
+			input: { command },
+			content: [{ type: "text", text }],
+			isError: false,
+		});
+	const pushedDir = join(root, "notify-telegram/graph/pushed");
+	const goneId = "0d1b00ee-0000-7000-8000-0000000000ee";
+	setGhTable({
+		...JSON.parse(readFileSync(ghTable, "utf8")),
+		"someorg/widget/41": pr(41, "OPEN"),
+		"someorg/widget/43": pr(43, "OPEN", {
+			head: "n1",
+			reviews: [review("r43", "frank", "COMMENTED", "Early look.")],
+			contexts: [checkRun("ci", "FAILURE")],
+		}),
+		__search: [{ url: "https://github.com/someorg/widget/pull/44", headRefName: "feat/later", headRepository: null }],
+		__search2: [
+			{
+				url: "https://github.com/someorg/widget/pull/43",
+				headRefName: "feat/later",
+				headRepository: { nameWithOwner: "SomeOrg/widget" },
+			},
+		],
+	});
+	await bashResult(w1, "gh pr create --fill", "Creating pull request\nhttps://github.com/someorg/widget/pull/41\n");
+	await bashResult(w1, "gh pr view 42", "https://github.com/someorg/widget/pull/42\n");
+	check(
+		"a pull request gh pr create printed is watched from scratch",
+		watchOf(w1Id, "someorg", "widget", 41).seeded === true && watchOf(w1Id, "someorg", "widget", 41).head === null,
+	);
+	check(
+		"a pull request link another command printed starts no watch",
+		!existsSync(join(watchesDir, w1Id, "someorg+widget+42.json")),
+	);
+	await bashResult(
+		w1,
+		"git push -q -u origin feat/later",
+		"remote: \nremote: Create a pull request for 'feat/later' on GitHub by visiting:\nremote:      https://github.com/someorg/widget/pull/new/feat/later\nremote: \n",
+	);
+	check(
+		"a branch whose push printed GitHub's link to open a pull request is remembered",
+		JSON.parse(readFileSync(join(pushedDir, `${w1Id}.json`), "utf8")).some(
+			(pushed) => pushed.owner === "someorg" && pushed.name === "widget" && pushed.branch === "feat/later",
+		),
+	);
+	writeFileSync(
+		join(pushedDir, `${goneId}.json`),
+		JSON.stringify([{ owner: "someorg", name: "old", branch: "stale", at: Date.now() - 8 * 24 * 3_600_000 }]),
+	);
+	process.env.WGH_FAIL = "1";
+	jump(10 * 60_000 + 1_000);
+	w3.heartbeat();
+	w1.heartbeat();
+	await ghQuiet();
+	delete process.env.WGH_FAIL;
+	check(
+		"a failed search for pushed branches' pull requests watches nothing and keeps the pushed branch",
+		!existsSync(join(watchesDir, w1Id, "someorg+widget+43.json")) &&
+			existsSync(join(pushedDir, `${w1Id}.json`)) &&
+			!existsSync(join(pushedDir, `${goneId}.json`)),
+	);
+	jump(10 * 60_000 + 1_000);
+	w3.heartbeat();
+	w1.heartbeat();
+	await ghQuiet();
+	check(
+		"the search for pushed branches' pull requests asks for open ones of the user",
+		ghLogText().includes("is:pr is:open author:@me created:>="),
+	);
+	check(
+		"a pull request opened for a pushed branch is watched from scratch, matched on any page and in any case",
+		watchOf(w1Id, "someorg", "widget", 43).seeded === true &&
+			watchOf(w1Id, "someorg", "widget", 43).head === null &&
+			!existsSync(join(watchesDir, w1Id, "someorg+widget+44.json")),
+	);
+	const beforeOwn = w1.customs.length;
+	await tick(w3, [w1, w3], [w1]);
+	const ownNews = w1.customs
+		.slice(beforeOwn)
+		.map((c) => String(c.message.content))
+		.filter((text) => text.includes("someorg/widget/pull/43"));
+	check(
+		"the first poll of a pull request watched from scratch reports its review and red CI so far",
+		ownNews.some((text) => text.includes("review from frank")) &&
+			ownNews.some((text) => text.includes("CI red on its head commit")),
+	);
+
 	// Hundreds of watches outgrow one command-line argument, and a query that fails keeps only its own watches unpolled.
 	const bulkId = "0d1b00b0-0000-7000-8000-0000000000b0";
 	const bulkDir = join(watchesDir, bulkId);
