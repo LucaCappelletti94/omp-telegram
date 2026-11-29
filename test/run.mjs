@@ -20159,6 +20159,42 @@ echo done >> ${wghLog}
 		existsSync(join(watchesDir, w2Id, "someorg+notes+5.json")) && !existsSync(join(watchesDir, w2Id, "bad-0.json")),
 	);
 
+	// Hundreds of watches outgrow one command-line argument, and a query that fails keeps only its own watches unpolled.
+	const bulkId = "0d1b00b0-0000-7000-8000-0000000000b0";
+	const bulkDir = join(watchesDir, bulkId);
+	mkdirSync(bulkDir, { recursive: true });
+	const bulkTable = {};
+	for (let number = 1000; number < 1400; number++) {
+		writeFileSync(
+			join(bulkDir, `someorg+bulk+${number}.json`),
+			JSON.stringify({
+				url: `https://github.com/someorg/bulk/pull/${number}`,
+				owner: "someorg",
+				name: "bulk",
+				number,
+				by: bulkId,
+				at: Date.now(),
+				seeded: false,
+				ended: false,
+				head: null,
+				redSent: false,
+				greenSent: false,
+				reviews: [],
+				base: null,
+				baseOid: null,
+				baseSince: Date.now(),
+				parentMerge: null,
+			}),
+		);
+		bulkTable[`someorg/bulk/${number}`] = number === 1000 ? { __fail: true } : pr(number, "OPEN");
+	}
+	setGhTable({ ...JSON.parse(readFileSync(ghTable, "utf8")), ...bulkTable });
+	await tick(w3, [w1, w3], [w1]);
+	const bulkWatch = (number) => watchOf(bulkId, "someorg", "bulk", number);
+	check("every pull request of hundreds of watches is polled", bulkWatch(1399).seeded === true);
+	check("a failed query keeps the state of its own watches", bulkWatch(1000).seeded === false);
+	rmSync(bulkDir, { recursive: true, force: true });
+
 	for (const s of [w1, w3, w4, w6]) await s.fire("session_shutdown");
 	process.env.PATH = savedPath;
 	delete process.env.WGH_PR_LIST;

@@ -950,6 +950,11 @@ const REQUESTS_DIR = join(GRAPH_DIR, "requests");
 const RENDER_DIR = join(GRAPH_DIR, "render");
 const GRAPH_POLL_MS = 10 * 60_000;
 const WATCH_POLL_MS = 60_000;
+/**
+ * The most pull requests one watch query asks for. The query travels as one command-line argument, which Linux caps
+ * at 128 KiB, and fifty aliases of at most a few hundred bytes each stay far below it.
+ */
+const WATCH_QUERY_BATCH = 50;
 const GRAPH_PRUNE_MS = 24 * 3_600_000;
 /** How often the poller re-tallies the priority votes and reapplies their effects. */
 const PRIORITY_TICK_MS = 30_000;
@@ -10039,7 +10044,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
-	/** Reads every watch, fetches every watched pull request in one batched query and sends each new event once. */
+	/** Reads every watch, fetches the watched pull requests in batched queries and sends each new event once. */
 	async function pollWatches(): Promise<void> {
 		if (watchPollInFlight) return;
 		watchPollInFlight = true;
@@ -10074,25 +10079,33 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const entries: WatchQueryEntry[] = [...unique.values()]
 				.sort((a, b) => keyOf(a).localeCompare(keyOf(b)))
 				.map((pr, i) => ({ ...pr, alias: `w${i}` }));
-			const queried = await run("gh", ["api", "graphql", "-f", `query=${buildWatchQuery(entries)}`], 120_000);
-			let answer: WatchQueryAnswer = {};
-			try {
-				answer = JSON.parse(queried.stdout);
-			} catch {}
-			const fetched = parseWatchQuery(
-				answer,
-				entries.map((entry) => entry.alias),
-			);
-			if (fetched === null) {
-				pi.logger.warn("notify-telegram: the pr watch query failed, so every stored state is kept", {
-					stderr: clip(queried.stderr, 200),
-				});
-				sweepWatches();
-				return;
+			const fetched = new Map<string, WatchFetch>();
+			for (let start = 0; start < entries.length; start += WATCH_QUERY_BATCH) {
+				const batch = entries.slice(start, start + WATCH_QUERY_BATCH);
+				const queried = await run("gh", ["api", "graphql", "-f", `query=${buildWatchQuery(batch)}`], 120_000);
+				let answer: WatchQueryAnswer = {};
+				try {
+					answer = JSON.parse(queried.stdout);
+				} catch {}
+				const answered = parseWatchQuery(
+					answer,
+					batch.map((entry) => entry.alias),
+				);
+				if (answered === null) {
+					pi.logger.warn("notify-telegram: a pr watch query failed, so the stored state of its pull requests is kept", {
+						pullRequests: batch.length,
+						stderr: clip(queried.stderr, 200),
+					});
+					continue;
+				}
+				for (const [alias, result] of answered) fetched.set(alias, result);
 			}
-			// Watches share a fetch only when they remember the same parent branch.
+			// Watches share a fetch only when they remember the same parent branch. A failed batch fetched nothing.
 			const byKey = new Map<string, WatchFetch>();
-			for (const entry of entries) byKey.set(keyOf(entry), fetched.get(entry.alias) as WatchFetch);
+			for (const entry of entries) {
+				const result = fetched.get(entry.alias);
+				if (result !== undefined) byKey.set(keyOf(entry), result);
+			}
 			// The query can outlast a lock handover or a change to a watch, so only the holder writes, and only over
 			// the state it read before the query.
 			if (!ownsLock()) return;
@@ -10100,9 +10113,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			for (const { session, entry, watch } of watches) {
 				const current = prWatchOf(readJsonFile(join(WATCH_DIR, session, entry)));
 				if (current === null || JSON.stringify(current) !== JSON.stringify(watch)) continue;
-				const got = byKey.get(keyOf(watch)) as WatchFetch;
-				// A per-PR error that is not a disappearance keeps this watch's state.
-				if (got.data === null && !got.gone) continue;
+				const got = byKey.get(keyOf(watch));
+				// A failed batch, or a per-PR error that is not a disappearance, keeps this watch's state.
+				if (got === undefined || (got.data === null && !got.gone)) continue;
 				const { events, next } = diffWatch(watch, got.data);
 				const parent = parentChange(watch, got.data);
 				const live = isLiveSession(session);

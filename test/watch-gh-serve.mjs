@@ -6,6 +6,7 @@
 //   { __gone: "pr" }                      -> pullRequest null, NOT_FOUND on [alias, "pullRequest"]
 //   { __gone: "repo" }                    -> alias null, NOT_FOUND on [alias]
 //   { __error: "message" }                -> alias null, a non-NOT_FOUND error on [alias]
+//   { __fail: true }                      -> the whole query fails, as an HTTP 502 does
 import { readFileSync } from "node:fs";
 
 const table = JSON.parse(readFileSync(process.argv[2], "utf8"));
@@ -25,6 +26,10 @@ for (const match of arg.slice("query=".length).matchAll(aliasRe)) {
 	const number = Number(match[4]);
 	const key = `${owner}/${name}/${number}`;
 	const entry = table[key];
+	if (entry?.__fail === true) {
+		process.stderr.write("HTTP 502: Bad Gateway\n");
+		process.exit(1);
+	}
 	const location = { line: 1, column: 1 };
 	if (entry === undefined || entry.__gone === "pr" || entry.__gone === true) {
 		data[alias] = { pullRequest: null };
