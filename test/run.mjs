@@ -20224,13 +20224,22 @@ echo done >> ${wghLog}
 				parentMerge: null,
 			}),
 		);
-		bulkTable[`someorg/bulk/${number}`] = number === 1000 ? { __fail: true } : pr(number, "OPEN");
+		bulkTable[`someorg/bulk/${number}`] =
+			number === 1000
+				? { __fail: true }
+				: number === 1100
+					? { ...pr(number, "OPEN"), reviews: { nodes: [null] } }
+					: pr(number, "OPEN");
 	}
 	setGhTable({ ...JSON.parse(readFileSync(ghTable, "utf8")), ...bulkTable });
 	await tick(w3, [w1, w3], [w1]);
 	const bulkWatch = (number) => watchOf(bulkId, "someorg", "bulk", number);
 	check("every pull request of hundreds of watches is polled", bulkWatch(1399).seeded === true);
 	check("a failed query keeps the state of its own watches", bulkWatch(1000).seeded === false);
+	check(
+		"a pull request GitHub returns with a null part keeps its own state and its batch is still polled",
+		bulkWatch(1100).seeded === false && bulkWatch(1101).seeded === true,
+	);
 	rmSync(bulkDir, { recursive: true, force: true });
 
 	for (const s of [w1, w3, w4, w6]) await s.fire("session_shutdown");
