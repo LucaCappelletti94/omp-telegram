@@ -151,11 +151,18 @@ export async function runSetup({
 		return 1;
 	}
 
+	const releases = (
+		await ask("\nCheck GitHub once a day for new omp-telegram releases and offer them on Telegram? [Y/n] ")
+	)
+		.trim()
+		.toLowerCase();
+	const updates = releases === "n" ? "off" : "ask";
+
 	mkdirSync(agentDir, { recursive: true });
 	const temp = `${configPath}.tmp`;
 	writeFileSync(
 		temp,
-		`${JSON.stringify({ token, chatId, offset, quietSeconds: 45, notifyOnTurnEnd: true, streamDrafts: true }, null, 2)}\n`,
+		`${JSON.stringify({ token, chatId, offset, quietSeconds: 45, notifyOnTurnEnd: true, streamDrafts: true, updates }, null, 2)}\n`,
 		{ mode: 0o600 },
 	);
 	renameSync(temp, configPath);

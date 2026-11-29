@@ -120,10 +120,19 @@ import {
 	taskSlug,
 	updateTask,
 } from "./tasks.ts";
+import { applyRelease, inspectClone, releaseCardText } from "./update.ts";
 
 const AGENT_DIR = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".omp", "agent");
 const CONFIG_PATH = join(AGENT_DIR, "notify-telegram.json");
 const STATE_DIR = join(AGENT_DIR, "notify-telegram");
+/** The folder omp loads this extension from. */
+const EXTENSION_DIR = dirname(new URL(import.meta.url).pathname);
+/** The clone the release check compares with the releases of its `origin`, replaceable so tests can build one. */
+const RELEASE_CLONE = process.env.OMP_TELEGRAM_CLONE ?? EXTENSION_DIR;
+/** The release check's last run, the release Luca skipped and the live release card, so a new lock holder carries on. */
+const UPDATE_FILE = join(STATE_DIR, "update.json");
+/** How long after one release check the next runs. */
+const UPDATE_CHECK_MS = 24 * 60 * 60_000;
 const PENDING_MESSAGES_DIR = join(STATE_DIR, "pending-messages");
 const PENDING_UNPINS_DIR = join(STATE_DIR, "pending-unpins");
 const LOCK_FILE = join(STATE_DIR, "poller.lock");
@@ -1708,6 +1717,52 @@ function patchConfig(
 	return next;
 }
 
+/** `path` with the home directory written as `~`. */
+function homeRelative(path: string): string {
+	return path.startsWith(homedir()) ? `~${path.slice(homedir().length)}` : path;
+}
+
+/** The card offering `release`: its text without any refusal note, and the text it shows now. */
+interface UpdateCard {
+	messageId: number;
+	release: string;
+	text: string;
+	shown: string;
+}
+
+interface UpdateState {
+	checkedAt: number;
+	skipped: string | null;
+	card: UpdateCard | null;
+}
+
+function readUpdateState(): UpdateState {
+	const raw = readJsonFile(UPDATE_FILE) as Partial<Record<keyof UpdateState, unknown>> | null;
+	const card = raw?.card as Partial<Record<keyof UpdateCard, unknown>> | null | undefined;
+	return {
+		checkedAt: typeof raw?.checkedAt === "number" ? raw.checkedAt : 0,
+		skipped: typeof raw?.skipped === "string" ? raw.skipped : null,
+		card:
+			typeof card === "object" &&
+			card !== null &&
+			isTelegramMessageId(card.messageId) &&
+			typeof card.release === "string" &&
+			typeof card.text === "string" &&
+			typeof card.shown === "string"
+				? { messageId: card.messageId, release: card.release, text: card.text, shown: card.shown }
+				: null,
+	};
+}
+
+function changeUpdateState(change: Partial<UpdateState>): void {
+	writePrivateJson(STATE_DIR, basename(UPDATE_FILE), { ...readUpdateState(), ...change });
+}
+
+/** Read from the file at each use, so `Stop checking` and a hand edit reach whichever process holds the lock. */
+function updatesWanted(): boolean {
+	return (readJsonFile(CONFIG_PATH) as { updates?: unknown } | null)?.updates !== "off";
+}
+
 interface TelegramFailure {
 	method: string;
 	status: number;
@@ -2005,7 +2060,7 @@ async function sleepMs(ms: number): Promise<void> {
  */
 function codeStampOfFiles(): string {
 	const known = ["index.ts", "render.ts", "graph.ts", "priority.ts", "lease.ts", "lock.ts"];
-	const extra = readdirSync(dirname(new URL(import.meta.url).pathname))
+	const extra = readdirSync(EXTENSION_DIR)
 		.filter((name) => name.endsWith(".ts") && !known.includes(name))
 		.sort();
 	const hash = createHash("sha256");
@@ -6099,6 +6154,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				await answerLaunchCallback(cfg, callback, callback.data);
 				return;
 			}
+			if (callback.data.startsWith("up:")) {
+				await answerUpdateCallback(cfg, callback.id, callback.data, callback.message.message_id);
+				return;
+			}
 			// A press on a settled question's dead buttons is not a routing failure, and saying the
 			// session is gone claims something alarming and untrue.
 			if (callback.data === SETTLED_CALLBACK) {
@@ -7903,6 +7962,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	let lastWatchPoll = 0;
 	let lastWatchPrune = 0;
 	let watchPollInFlight = false;
+	/** The release check or release card step running now, so the next one waits for it. */
+	let updateWork: Promise<void> | null = null;
 	let lastPriorityTick = 0;
 	let lastOverlapCheck = 0;
 	/** The tally and its effects while they run, so a tick never starts a second one and shutdown can wait for it. */
@@ -9738,7 +9799,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 								: kept.error.length > 0
 									? `\u26A0\uFE0F ${kept.error}`
 									: "";
-				const place = record.cwd.startsWith(homedir()) ? `~${record.cwd.slice(homedir().length)}` : record.cwd;
+				const place = homeRelative(record.cwd);
 				lines.push(
 					`- ${crashTitle(record)} \u00B7 \`${place}\` \u00B7 was ${record.state || "idle"}${held > 0 ? ` \u00B7 ${updates(held)} waiting` : ""}${outcome.length > 0 ? ` \u00B7 ${outcome}` : ""}`,
 				);
@@ -10366,6 +10427,186 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 		for (const request of allLaunchRequests()) {
 			if (now - request.at > GRAPH_RETENTION_MS) removeStatePath(REQUESTS_DIR, `${request.id}.json`);
+		}
+	}
+
+	/** Runs one release step at a time, so a check and a tap never change the clone or the card together. */
+	function queueUpdateWork(step: () => Promise<void>, label: string): void {
+		const work: Promise<void> = (updateWork ?? Promise.resolve())
+			.catch(() => {})
+			.then(step)
+			.finally(() => {
+				if (updateWork === work) updateWork = null;
+			});
+		updateWork = work;
+		detach(() => work, label);
+	}
+
+	/** Run by the Telegram lock holder only. Checks for a release once a day, and retires the card once checks are off. */
+	function updateTick(cfg: Config): void {
+		if (updateWork !== null) return;
+		const wanted = updatesWanted();
+		const state = readUpdateState();
+		if (wanted ? Date.now() - state.checkedAt < UPDATE_CHECK_MS : state.card === null) return;
+		queueUpdateWork(() => (wanted ? checkRelease(cfg) : retireUpdateCard(cfg)), "release check");
+	}
+
+	async function checkRelease(cfg: Config): Promise<void> {
+		changeUpdateState({ checkedAt: Date.now() });
+		const state = await inspectClone(RELEASE_CLONE, run);
+		if (state.kind === "unavailable") {
+			pi.logger.warn("notify-telegram: the release check could not compare the clone with a release", {
+				reason: clip(state.reason, 300),
+			});
+			return;
+		}
+		if (state.kind !== "behind" || state.release === readUpdateState().skipped) {
+			await retireUpdateCard(cfg);
+			return;
+		}
+		const text = releaseCardText(state, homeRelative(RELEASE_CLONE));
+		const card = readUpdateState().card;
+		if (card !== null && card.release === state.release && card.shown === text) return;
+		const messageId = await publishUpdateCard(cfg, card?.messageId ?? null, text, updateButtons(state.release));
+		if (messageId !== null) changeUpdateState({ card: { messageId, release: state.release, text, shown: text } });
+	}
+
+	function updateButtons(release: string): InlineButton[][] {
+		return [
+			[
+				{ text: "Update", callback_data: `up:${release}:u`, style: "success" },
+				{ text: "Later", callback_data: `up:${release}:l` },
+			],
+			[
+				{ text: "Skip this release", callback_data: `up:${release}:s` },
+				{ text: "Stop checking", callback_data: `up:${release}:o` },
+			],
+		];
+	}
+
+	/**
+	 * Edits the card at `messageId` to `text` and `rows`, or sends it silently when there is none or Telegram lost it.
+	 * Returns the message that shows it, or null when Telegram took neither.
+	 */
+	async function publishUpdateCard(
+		cfg: Config,
+		messageId: number | null,
+		text: string,
+		rows: InlineButton[][],
+	): Promise<number | null> {
+		const body = {
+			chat_id: cfg.chatId,
+			text: toTelegramHtml(fitToTelegram(text, "")),
+			parse_mode: "HTML",
+			link_preview_options: { is_disabled: true },
+			reply_markup: { inline_keyboard: rows },
+		};
+		if (messageId !== null) {
+			let refusal = "";
+			const edited = await callTelegramRaw(
+				cfg,
+				"editMessageText",
+				{ ...body, message_id: messageId },
+				15_000,
+				(failure) => {
+					refusal = failure.description;
+					pi.logger.warn("telegram call failed", { ...failure });
+				},
+			);
+			const verdict = editVerdict(refusal);
+			if (edited !== null || verdict === "current") return messageId;
+			if (verdict !== "gone") return null;
+		}
+		const sent = await callTelegram<TelegramMessage>(
+			cfg,
+			"sendMessage",
+			{ ...body, disable_notification: true },
+			15_000,
+		);
+		return sent?.message_id ?? null;
+	}
+
+	/** Deletes the live release card, or strips its buttons when Telegram no longer lets it be deleted. */
+	async function retireUpdateCard(cfg: Config): Promise<void> {
+		const card = readUpdateState().card;
+		if (card === null) return;
+		const deleted = await callTelegram<boolean>(
+			cfg,
+			"deleteMessage",
+			{ chat_id: cfg.chatId, message_id: card.messageId },
+			10_000,
+		);
+		if (deleted !== true) await stripKeyboard(card.messageId);
+		changeUpdateState({ card: null });
+	}
+
+	/** Replaces the live card with a closing `text` that carries no buttons. */
+	async function settleUpdateCard(cfg: Config, card: UpdateCard, text: string): Promise<void> {
+		await publishUpdateCard(cfg, card.messageId, text, []);
+		changeUpdateState({ card: null });
+	}
+
+	/** Moves the clone to the card's release, or adds the reason it was refused to the card, which keeps its buttons. */
+	async function applyCardRelease(cfg: Config, release: string): Promise<void> {
+		const result = await applyRelease(RELEASE_CLONE, run, release);
+		const card = readUpdateState().card;
+		if (card === null || card.release !== release) return;
+		if (!result.ok) {
+			const text = `${card.text}\n\n\u26A0\uFE0F Update was refused because ${result.reason}.`;
+			const messageId = await publishUpdateCard(cfg, card.messageId, text, updateButtons(release));
+			if (messageId !== null) changeUpdateState({ card: { ...card, messageId, shown: text } });
+			return;
+		}
+		const setup = result.setupChanged
+			? "\n\nThis release changes `setup.mjs`, so run `node setup.mjs --boot-unit` in the clone to reinstall the boot unit."
+			: "";
+		await settleUpdateCard(
+			cfg,
+			card,
+			`\u2705 The clone at \`${homeRelative(RELEASE_CLONE)}\` moved to **omp-telegram ${release}**. Sessions restart onto it as they go idle.${setup}`,
+		);
+	}
+
+	/** Luca's tap on a release card. `u` updates, `l` asks again at the next check, `s` skips the release, `o` stops checking. */
+	async function answerUpdateCallback(cfg: Config, callbackId: string, data: string, messageId: number): Promise<void> {
+		const [, release = "", action = ""] = data.split(":");
+		const card = readUpdateState().card;
+		const answer = async (text: string): Promise<void> => {
+			await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callbackId, text }, 10_000);
+		};
+		if (card === null || card.messageId !== messageId || card.release !== release) {
+			// A card the live one replaced loses its buttons, and the live card keeps them.
+			if (card === null || card.messageId !== messageId)
+				detach(() => stripKeyboard(messageId), "superseded release card");
+			await answer("That release card is superseded.");
+			return;
+		}
+		if (action === "u") {
+			queueUpdateWork(() => applyCardRelease(cfg, release), "release update");
+			await answer(`Updating to ${release}.`);
+		} else if (action === "l") {
+			queueUpdateWork(() => retireUpdateCard(cfg), "release card later");
+			await answer("The card comes back with the next daily check.");
+		} else if (action === "s") {
+			changeUpdateState({ skipped: release });
+			queueUpdateWork(
+				() =>
+					settleUpdateCard(cfg, card, `**omp-telegram ${release}** is skipped. A card comes back for a newer release.`),
+				"release skip",
+			);
+			await answer("Skipped.");
+		} else if (action === "o") {
+			patchConfig((record) => ({ ...record, updates: "off" }));
+			queueUpdateWork(
+				() =>
+					settleUpdateCard(
+						cfg,
+						card,
+						`Release checks are off, so **omp-telegram ${release}** and later releases raise no card. Setting \`updates\` to \`ask\` in \`notify-telegram.json\` turns them back on.`,
+					),
+				"release checks off",
+			);
+			await answer("Release checks are off.");
 		}
 	}
 
@@ -12163,6 +12404,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					graphTick();
 					watchTick();
 					launchRequestTick();
+					updateTick(cfg);
 					priorityTick();
 					detach(() => sweepMembers(), "member sweep");
 					detach(() => acceptStale(), "register acceptance");

@@ -26,6 +26,8 @@ const STRANGER = 999000111;
 
 const root = mkdtempSync(join(tmpdir(), "notify-suite-"));
 process.env.PI_CODING_AGENT_DIR = root;
+/** The clone the release check reads, which its own section builds, so no check reaches this repository's origin. */
+process.env.OMP_TELEGRAM_CLONE = join(root, "releases", "clone");
 delete process.env.TMUX;
 delete process.env.TMUX_PANE;
 /** Stands in for systemd's user manager for the whole suite, so no test reweights the scope the suite runs in. */
@@ -145,10 +147,15 @@ process.on("SIGTERM", () => {
 	{ mode: 0o755 },
 );
 process.env.OMP_TELEGRAM_GDBUS = fakeGdbus;
+/** The suite's config. Release checks stay off outside their own section, which turns them on in a clone it builds. */
 const writeConfig = (extra = {}) =>
 	writeFileSync(
 		join(root, "notify-telegram.json"),
-		JSON.stringify({ token: `12345:${"A".repeat(30)}`, chatId: CHAT, offset: 100, quietSeconds: 0, ...extra }, null, 2),
+		JSON.stringify(
+			{ token: `12345:${"A".repeat(30)}`, chatId: CHAT, offset: 100, quietSeconds: 0, updates: "off", ...extra },
+			null,
+			2,
+		),
 		{ mode: 0o600 },
 	);
 writeConfig();
@@ -219,7 +226,8 @@ globalThis.fetch = async (url, init) => {
 		return { ok: true, json: async () => ({ ok: true, result }) };
 	}
 	const body = JSON.parse(init.body);
-	api.calls.push({ method, body, at: Date.now() });
+	const call = { method, body, at: Date.now() };
+	api.calls.push(call);
 	// An outage of the Bot API answers every method with 502, as on 2026-11-19. A proxy in front of it may answer
 	// with an HTML page instead of JSON.
 	if (api.down === true) {
@@ -295,6 +303,7 @@ globalThis.fetch = async (url, init) => {
 						? {}
 						: { file_path: api.filePath }
 					: true;
+	call.result = result;
 	return { ok: true, json: async () => ({ ok: true, result }) };
 };
 
@@ -18366,6 +18375,7 @@ heading("shutdown delay inhibitor");
 			};
 			syncBuiltinESMExports();
 			delete process.env.OMP_TELEGRAM_GDBUS;
+			delete process.env.OMP_TELEGRAM_CLONE;
 			const { default: extension } = await import(${JSON.stringify(EXTENSION)});
 			const chain = new Proxy(() => chain, { get: () => chain, apply: () => chain });
 			const handlers = new Map();
@@ -25636,6 +25646,326 @@ heading("a member that looks finished");
 	rmSync(taskLock);
 	await settle(500);
 	check("a task made dormant during the check keeps its keys", keys().join() === `${ids.done} abandoned`);
+	clockSkew = 0;
+}
+
+heading("release checks on Telegram");
+{
+	const savedEnv = { ...process.env };
+	Object.assign(process.env, {
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_AUTHOR_NAME: "Release Suite",
+		GIT_AUTHOR_EMAIL: "release@example.invalid",
+		GIT_COMMITTER_NAME: "Release Suite",
+		GIT_COMMITTER_EMAIL: "release@example.invalid",
+		HOME: root,
+	});
+	const git = (dir, ...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+	const releaseRoot = join(root, "releases");
+	const origin = join(releaseRoot, "origin.git");
+	const publisher = join(releaseRoot, "publisher");
+	const clone = process.env.OMP_TELEGRAM_CLONE;
+	mkdirSync(releaseRoot);
+	execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+	execFileSync("git", ["init", "-q", "-b", "main", publisher]);
+	git(publisher, "remote", "add", "origin", origin);
+	const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+	const packageOf = (omp) => `${JSON.stringify({ ...manifest, engines: { ...manifest.engines, omp: `>=${omp}` } })}\n`;
+	writeFileSync(join(publisher, "package.json"), packageOf("18.18.3"));
+	writeFileSync(join(publisher, "setup.mjs"), "// setup\n");
+	const commit = (file, text, subject) => {
+		writeFileSync(join(publisher, file), text);
+		git(publisher, "add", "-A");
+		git(publisher, "commit", "-q", "-m", subject);
+	};
+	const release = (tag) => {
+		git(publisher, "tag", tag);
+		git(publisher, "push", "-q", "origin", "main", tag);
+	};
+	commit("NOTES.md", "first\n", "First release");
+	release("v0.1.0");
+	execFileSync("git", ["clone", "-q", origin, clone]);
+	const ompBin = join(releaseRoot, "bin");
+	const ompVersionFile = join(releaseRoot, "omp-version");
+	mkdirSync(ompBin);
+	writeFileSync(ompVersionFile, "omp/19.3.0\n");
+	writeFileSync(join(ompBin, "omp"), `#!/bin/sh\ncat ${ompVersionFile}\n`, { mode: 0o755 });
+	process.env.PATH = `${ompBin}:${process.env.PATH}`;
+
+	const waitFor = async (condition, ms = 5_000) => {
+		const deadline = baseNow() + ms;
+		while (!condition() && baseNow() < deadline) await settle(25);
+		return condition();
+	};
+	/** The release cards Telegram took, sent or edited. */
+	const cards = (tag) =>
+		api.calls.filter(
+			(c) =>
+				(c.method === "sendMessage" || c.method === "editMessageText") &&
+				c.result !== undefined &&
+				String(c.body.text ?? "").includes(`omp-telegram ${tag}`),
+		);
+	const sentCards = (tag) => cards(tag).filter((c) => c.method === "sendMessage");
+	const lastCardId = (tag) => sentCards(tag).at(-1)?.result.message_id;
+	const buttonsOf = (call) => (call?.body.reply_markup?.inline_keyboard ?? []).flat().map((b) => b.callback_data);
+	const deleted = (messageId) => called("deleteMessage").some((c) => c.body.message_id === messageId);
+	let releaseUpdate = 990_000;
+	const press = async (session, data, messageId) => {
+		releaseUpdate += 1;
+		const id = `release-${releaseUpdate}`;
+		api.queued = [
+			{
+				update_id: releaseUpdate,
+				callback_query: { id, data, from: { id: CHAT }, message: { message_id: messageId, chat: { id: CHAT } } },
+			},
+		];
+		await session.pump(100);
+		await waitFor(() => called("answerCallbackQuery").some((c) => c.body.callback_query_id === id));
+		return called("answerCallbackQuery").find((c) => c.body.callback_query_id === id)?.body.text ?? "";
+	};
+	const nextDay = () => jump(24 * 60 * 60_000 + 1_000);
+
+	clockSkew = 0;
+	writeConfig({ updates: undefined });
+	rmSync(sessionsDir, { recursive: true, force: true });
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	rmSync(join(root, "notify-telegram/dashboard.lock"), { force: true });
+	const firstId = "0d1b0e1e-0000-7000-8000-000000000001";
+	const holder = spawn(firstId, clone);
+	await holder.fire("session_start");
+	holder.heartbeat();
+	await settle(1_000);
+	check("a clone at the newest release gets no card", cards("v0.1.0").length === 0);
+
+	commit("NOTES.md", "second\n", "Describe the second release");
+	release("v0.2.0");
+	nextDay();
+	holder.heartbeat();
+	holder.heartbeat();
+	const sent = await waitFor(() => cards("v0.2.0").length > 0);
+	const card = cards("v0.2.0")[0];
+	check(
+		"a config without the updates setting still checks, and a clone behind a release gets one silent card",
+		sent &&
+			card.method === "sendMessage" &&
+			card.body.disable_notification === true &&
+			card.body.text.includes("Describe the second release") &&
+			buttonsOf(card).join() === "up:v0.2.0:u,up:v0.2.0:l,up:v0.2.0:s,up:v0.2.0:o",
+	);
+	check("the card names the clone from the home directory", card.body.text.includes("~/releases/clone"));
+	const cardId = lastCardId("v0.2.0");
+	holder.heartbeat();
+	await settle(500);
+	check("a check is not repeated within the day", cards("v0.2.0").length === 1);
+	nextDay();
+	holder.heartbeat();
+	await settle(1_000);
+	check("a daily check finding the same release leaves its card untouched", cards("v0.2.0").length === 1);
+
+	// The lock moves to another process, which keeps the day's cadence and the card.
+	await holder.fire("session_shutdown");
+	const secondId = "0d1b0e1e-0000-7000-8000-000000000002";
+	const successor = spawn(secondId, clone);
+	await successor.fire("session_start");
+	successor.heartbeat();
+	await settle(500);
+	check(
+		"a new lock holder keeps the day's cadence",
+		cards("v0.2.0").length === 1 &&
+			JSON.parse(readFileSync(join(root, "notify-telegram/poller.lock"), "utf8")).sessionId === secondId,
+	);
+	commit("package.json", packageOf("20.0.0"), "Need omp 20");
+	commit("setup.mjs", "// setup two\n", "Change setup");
+	release("v0.3.0");
+	api.failMethods = ["editMessageText"];
+	nextDay();
+	successor.heartbeat();
+	await settle(1_000);
+	api.failMethods = [];
+	check(
+		"an edit Telegram refuses for another reason sends no second card",
+		cards("v0.3.0").length === 0 && sentCards("v0.2.0").length === 1,
+	);
+	nextDay();
+	successor.heartbeat();
+	await waitFor(() => cards("v0.3.0").length > 0);
+	const edited = cards("v0.3.0")[0];
+	check(
+		"a newer release edits the live card instead of sending a second one",
+		edited?.method === "editMessageText" &&
+			edited.body.message_id === cardId &&
+			buttonsOf(edited).join() === "up:v0.3.0:u,up:v0.3.0:l,up:v0.3.0:s,up:v0.3.0:o",
+	);
+
+	const before = git(clone, "rev-parse", "HEAD");
+	const stale = await press(successor, "up:v0.2.0:u", cardId);
+	check(
+		"a tap naming an older release is answered as superseded and moves nothing",
+		/superseded/i.test(stale) && git(clone, "rev-parse", "HEAD") === before,
+	);
+	await press(successor, "up:v0.1.9:u", cardId + 1_000);
+	check(
+		"a superseded card that is not the live one loses its buttons, and the live card keeps them",
+		(await waitFor(() =>
+			called("editMessageReplyMarkup").some(
+				(c) => c.body.message_id === cardId + 1_000 && c.body.reply_markup.inline_keyboard.length === 0,
+			),
+		)) && !called("editMessageReplyMarkup").some((c) => c.body.message_id === cardId),
+	);
+
+	const refusedToast = await press(successor, "up:v0.3.0:u", cardId);
+	await waitFor(() => cards("v0.3.0").some((c) => c.body.text.includes("refused")));
+	const refusal = cards("v0.3.0").at(-1);
+	check(
+		"Update with an omp older than the release needs is refused on the card, which keeps its buttons",
+		refusedToast.length > 0 &&
+			refusal.body.text.includes("20.0.0") &&
+			refusal.body.text.includes("19.3.0") &&
+			buttonsOf(refusal).length === 4 &&
+			git(clone, "rev-parse", "HEAD") === before,
+	);
+
+	writeFileSync(ompVersionFile, "omp/20.0.0\n");
+	await press(successor, "up:v0.3.0:u", cardId);
+	await waitFor(() => cards("v0.3.0").some((c) => c.body.text.includes("moved to")));
+	const done = cards("v0.3.0").at(-1);
+	check(
+		"Update moves the clone to the release and says sessions restart onto it",
+		git(clone, "rev-parse", "HEAD") === git(clone, "rev-parse", "v0.3.0^{commit}") &&
+			git(clone, "symbolic-ref", "--short", "HEAD") === "main" &&
+			done.body.text.includes("moved to") &&
+			buttonsOf(done).length === 0,
+	);
+	check(
+		"a release changing setup.mjs asks for the boot unit to be reinstalled",
+		done.body.text.includes("node setup.mjs --boot-unit"),
+	);
+
+	commit("NOTES.md", "fourth\n", "Fourth release");
+	release("v0.4.0");
+	api.failMethods = ["sendMessage"];
+	nextDay();
+	successor.heartbeat();
+	await settle(1_000);
+	api.failMethods = [];
+	check("a card Telegram refuses leaves no card behind", cards("v0.4.0").length === 0);
+	nextDay();
+	successor.heartbeat();
+	await waitFor(() => cards("v0.4.0").length > 0);
+	check("the card after an update is a new message", cards("v0.4.0")[0]?.method === "sendMessage");
+	const fourthId = lastCardId("v0.4.0");
+	await press(successor, "up:v0.4.0:l", fourthId);
+	check("Later deletes the card", await waitFor(() => deleted(fourthId)));
+	nextDay();
+	successor.heartbeat();
+	check("the next day's check sends the card again after Later", await waitFor(() => sentCards("v0.4.0").length === 2));
+	await press(successor, "up:v0.4.0:s", lastCardId("v0.4.0"));
+	await waitFor(() => cards("v0.4.0").some((c) => c.body.text.includes("skipped")));
+	nextDay();
+	successor.heartbeat();
+	await settle(1_000);
+	check("a skipped release raises no card again", sentCards("v0.4.0").length === 2);
+
+	commit("NOTES.md", "fifth\n", "Fifth release");
+	release("v0.5.0");
+	nextDay();
+	successor.heartbeat();
+	check("a release newer than the skipped one raises a card", await waitFor(() => cards("v0.5.0").length > 0));
+	const fifthId = lastCardId("v0.5.0");
+	api.editRefusals = [fifthId];
+	commit("NOTES.md", "fifth and a half\n", "Fix the fifth release");
+	release("v0.5.1");
+	nextDay();
+	successor.heartbeat();
+	check(
+		"a newer release whose card Telegram lost goes out as a new card",
+		await waitFor(() => sentCards("v0.5.1").length === 1),
+	);
+	api.editRefusals = [];
+	const lostId = lastCardId("v0.5.1");
+	releaseUpdate += 2;
+	api.queued = [releaseUpdate - 1, releaseUpdate].map((updateId) => ({
+		update_id: updateId,
+		callback_query: {
+			id: `release-${updateId}`,
+			data: "up:v0.5.1:u",
+			from: { id: CHAT },
+			message: { message_id: lostId, chat: { id: CHAT } },
+		},
+	}));
+	await successor.pump(100);
+	await waitFor(() => cards("v0.5.1").some((c) => c.body.text.includes("moved to")));
+	await settle(500);
+	const moves = cards("v0.5.1").filter((c) => c.body.text.includes("moved to"));
+	check(
+		"two Update taps move the clone once, and a release keeping setup.mjs asks for nothing more",
+		git(clone, "rev-parse", "HEAD") === git(clone, "rev-parse", "v0.5.1^{commit}") &&
+			moves.length === 1 &&
+			!moves[0].body.text.includes("setup.mjs"),
+	);
+	commit("NOTES.md", "fifth and three quarters\n", "Fix the fifth release again");
+	release("v0.5.2");
+	nextDay();
+	successor.heartbeat();
+	await waitFor(() => cards("v0.5.2").length > 0);
+	const handId = lastCardId("v0.5.2");
+	api.deleteRefusals = [handId];
+	git(clone, "fetch", "-q", "origin", "tag", "v0.5.2");
+	git(clone, "merge", "-q", "--ff-only", "v0.5.2");
+	nextDay();
+	successor.heartbeat();
+	check(
+		"a clone updated by hand retires its card, stripping the buttons Telegram will not delete",
+		await waitFor(() =>
+			called("editMessageReplyMarkup").some(
+				(c) => c.body.message_id === handId && c.body.reply_markup.inline_keyboard.length === 0,
+			),
+		),
+	);
+	api.deleteRefusals = [];
+
+	commit("NOTES.md", "sixth\n", "Sixth release");
+	release("v0.6.0");
+	git(clone, "remote", "set-url", "origin", join(releaseRoot, "missing.git"));
+	nextDay();
+	successor.heartbeat();
+	check(
+		"an origin that does not answer is logged and raises no card",
+		(await waitFor(() => successor.warns.some((w) => w.m.includes("release check")))) && cards("v0.6.0").length === 0,
+	);
+	git(clone, "remote", "set-url", "origin", origin);
+	nextDay();
+	successor.heartbeat();
+	await waitFor(() => cards("v0.6.0").length > 0);
+	const sixthId = lastCardId("v0.6.0");
+	writeConfig({ updates: "off" });
+	successor.heartbeat();
+	check("turning updates off by hand deletes the live card", await waitFor(() => deleted(sixthId)));
+
+	writeConfig({ updates: "ask" });
+	nextDay();
+	successor.heartbeat();
+	await waitFor(() => sentCards("v0.6.0").length === 2);
+	const stopToast = await press(successor, "up:v0.6.0:o", lastCardId("v0.6.0"));
+	await waitFor(() => cards("v0.6.0").some((c) => c.body.text.includes("checks are off")));
+	check(
+		"Stop checking writes updates off and says how to turn checks back on",
+		stopToast.length > 0 &&
+			JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).updates === "off" &&
+			cards("v0.6.0").at(-1).body.text.includes("notify-telegram.json"),
+	);
+	commit("NOTES.md", "seventh\n", "Seventh release");
+	release("v0.7.0");
+	nextDay();
+	successor.heartbeat();
+	await settle(1_000);
+	check("with updates off no release raises a card", cards("v0.7.0").length === 0);
+
+	await successor.fire("session_shutdown");
+	for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+	Object.assign(process.env, savedEnv);
+	writeConfig();
 	clockSkew = 0;
 }
 
