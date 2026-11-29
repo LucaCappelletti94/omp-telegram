@@ -301,12 +301,19 @@ interface GqlPullRequest {
 	baseRepository: {
 		nameWithOwner: string;
 		defaultBranchRef: { name: string } | null;
-		pullRequests?: { nodes: (ParentMerge & { headRepository: { nameWithOwner: string } | null })[] };
+		pullRequests?: { nodes: ((ParentMerge & { headRepository: { nameWithOwner: string } | null }) | null)[] } | null;
 	} | null;
+	// GitHub answers a field it failed to resolve with null, down to single list items.
 	reviews: {
-		nodes: { id: string; author: { login: string } | null; state: string; body: string; submittedAt: string | null }[];
-	};
-	statusCheckRollup: { commit: { oid: string }; contexts: { nodes: WatchContext[] } } | null;
+		nodes: ({
+			id: string;
+			author: { login: string } | null;
+			state: string;
+			body: string;
+			submittedAt: string | null;
+		} | null)[];
+	} | null;
+	statusCheckRollup: { commit: { oid: string }; contexts: { nodes: (WatchContext | null)[] } | null } | null;
 }
 
 /** A GraphQL error. A query-level one, such as a rate limit, carries no path. */
@@ -335,19 +342,34 @@ export function parseWatchQuery(answer: WatchQueryAnswer, aliases: readonly stri
 	for (const alias of aliases) {
 		const pr = data[alias]?.pullRequest ?? null;
 		const error = errors.find((candidate) => candidate.path?.[0] === alias);
+		const mapped = pr === null ? null : watchPrOf(pr);
 		out.set(alias, {
-			data: pr === null ? null : watchPrOf(pr),
-			gone: error?.type === "NOT_FOUND",
-			error: error?.message ?? "",
+			data: mapped,
+			gone: pr === null && error?.type === "NOT_FOUND",
+			error:
+				error?.message ?? (pr !== null && mapped === null ? "GitHub returned part of the pull request as null" : ""),
 		});
 	}
 	return out;
 }
 
-/** Submitted reviews and the latest parent merge from the pull request's base repository. */
-function watchPrOf(pr: GqlPullRequest): WatchPrData {
+/** The items of a GraphQL list, or null when GitHub returned the list or one of its items as null. */
+function complete<T>(items: readonly (T | null)[] | null | undefined): T[] | null {
+	return Array.isArray(items) && !items.includes(null) ? (items as T[]) : null;
+}
+
+/**
+ * Submitted reviews and the latest parent merge from the pull request's base repository, or null when GitHub
+ * returned a list or a list item as null, since a poll over a missing review or check would misreport it.
+ */
+function watchPrOf(pr: GqlPullRequest): WatchPrData | null {
+	const reviewNodes = complete(pr.reviews?.nodes);
+	const contexts = pr.statusCheckRollup === null ? [] : complete(pr.statusCheckRollup.contexts?.nodes);
+	const merges = pr.baseRepository?.pullRequests;
+	const mergeNodes = merges === undefined ? [] : complete(merges?.nodes);
+	if (reviewNodes === null || contexts === null || mergeNodes === null) return null;
 	const reviews: WatchReview[] = [];
-	for (const review of pr.reviews.nodes) {
+	for (const review of reviewNodes) {
 		if (review.submittedAt === null) continue;
 		reviews.push({
 			id: review.id,
@@ -358,16 +380,13 @@ function watchPrOf(pr: GqlPullRequest): WatchPrData {
 		});
 	}
 	let parentMerge: ParentMerge | null = null;
-	const repository = pr.baseRepository;
-	if (repository !== null) {
-		for (const merge of repository.pullRequests?.nodes ?? []) {
-			if (
-				merge.headRepository !== null &&
-				merge.headRepository.nameWithOwner === repository.nameWithOwner &&
-				(parentMerge === null || Date.parse(merge.mergedAt) > Date.parse(parentMerge.mergedAt))
-			) {
-				parentMerge = { number: merge.number, mergedAt: merge.mergedAt, url: merge.url };
-			}
+	for (const merge of mergeNodes) {
+		if (
+			merge.headRepository !== null &&
+			merge.headRepository.nameWithOwner === pr.baseRepository?.nameWithOwner &&
+			(parentMerge === null || Date.parse(merge.mergedAt) > Date.parse(parentMerge.mergedAt))
+		) {
+			parentMerge = { number: merge.number, mergedAt: merge.mergedAt, url: merge.url };
 		}
 	}
 	return {
@@ -377,7 +396,7 @@ function watchPrOf(pr: GqlPullRequest): WatchPrData {
 		headRefOid: pr.headRefOid,
 		commitOid: pr.statusCheckRollup?.commit.oid ?? null,
 		reviews,
-		contexts: pr.statusCheckRollup?.contexts.nodes ?? [],
+		contexts,
 		base: pr.baseRefName,
 		baseOid: pr.baseRefOid,
 		defaultBranch: pr.baseRepository?.defaultBranchRef?.name ?? "",

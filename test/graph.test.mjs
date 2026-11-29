@@ -758,6 +758,27 @@ check(
 	"a base repository GitHub cannot show leaves the default branch unknown",
 	parsed.get("w1").data.defaultBranch === "",
 );
+const withNull = (mutate) => {
+	const answer = response();
+	mutate(answer.data.w0.pullRequest);
+	return parseWatchQuery(answer, ["w0", "w1"]);
+};
+for (const [part, mutate] of [
+	["a review", (pr) => pr.reviews.nodes.push(null)],
+	["the reviews", (pr) => (pr.reviews = null)],
+	["a check", (pr) => pr.statusCheckRollup.contexts.nodes.push(null)],
+	["the checks", (pr) => (pr.statusCheckRollup.contexts = null)],
+	["a parent merge", (pr) => (pr.baseRepository.pullRequests = { nodes: [null] })],
+]) {
+	const result = withNull(mutate);
+	check(
+		`${part} GitHub returned as null keeps that pull request's state and leaves the others parsed`,
+		result.get("w0").data === null &&
+			result.get("w0").gone === false &&
+			result.get("w0").error.length > 0 &&
+			result.get("w1").data.number === 8,
+	);
+}
 const parentAnswer = response();
 const sameRepositoryParent = { ...mergedParent, headRepository: { nameWithOwner: "base/project" } };
 parentAnswer.data.w0.pullRequest.baseRepository.pullRequests = { nodes: [sameRepositoryParent] };
