@@ -18375,6 +18375,7 @@ heading("shutdown delay inhibitor");
 			};
 			syncBuiltinESMExports();
 			delete process.env.OMP_TELEGRAM_GDBUS;
+			delete process.env.OMP_TELEGRAM_CLONE;
 			const { default: extension } = await import(${JSON.stringify(EXTENSION)});
 			const chain = new Proxy(() => chain, { get: () => chain, apply: () => chain });
 			const handlers = new Map();
@@ -25658,6 +25659,7 @@ heading("release checks on Telegram");
 		GIT_AUTHOR_EMAIL: "release@example.invalid",
 		GIT_COMMITTER_NAME: "Release Suite",
 		GIT_COMMITTER_EMAIL: "release@example.invalid",
+		HOME: root,
 	});
 	const git = (dir, ...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
 	const releaseRoot = join(root, "releases");
@@ -25696,10 +25698,12 @@ heading("release checks on Telegram");
 		while (!condition() && baseNow() < deadline) await settle(25);
 		return condition();
 	};
+	/** The release cards Telegram took, sent or edited. */
 	const cards = (tag) =>
 		api.calls.filter(
 			(c) =>
 				(c.method === "sendMessage" || c.method === "editMessageText") &&
+				c.result !== undefined &&
 				String(c.body.text ?? "").includes(`omp-telegram ${tag}`),
 		);
 	const sentCards = (tag) => cards(tag).filter((c) => c.method === "sendMessage");
@@ -25738,6 +25742,7 @@ heading("release checks on Telegram");
 	release("v0.2.0");
 	nextDay();
 	holder.heartbeat();
+	holder.heartbeat();
 	const sent = await waitFor(() => cards("v0.2.0").length > 0);
 	const card = cards("v0.2.0")[0];
 	check(
@@ -25748,10 +25753,15 @@ heading("release checks on Telegram");
 			card.body.text.includes("Describe the second release") &&
 			buttonsOf(card).join() === "up:v0.2.0:u,up:v0.2.0:l,up:v0.2.0:s,up:v0.2.0:o",
 	);
+	check("the card names the clone from the home directory", card.body.text.includes("~/releases/clone"));
 	const cardId = lastCardId("v0.2.0");
 	holder.heartbeat();
 	await settle(500);
 	check("a check is not repeated within the day", cards("v0.2.0").length === 1);
+	nextDay();
+	holder.heartbeat();
+	await settle(1_000);
+	check("a daily check finding the same release leaves its card untouched", cards("v0.2.0").length === 1);
 
 	// The lock moves to another process, which keeps the day's cadence and the card.
 	await holder.fire("session_shutdown");
@@ -25768,6 +25778,15 @@ heading("release checks on Telegram");
 	commit("package.json", packageOf("20.0.0"), "Need omp 20");
 	commit("setup.mjs", "// setup two\n", "Change setup");
 	release("v0.3.0");
+	api.failMethods = ["editMessageText"];
+	nextDay();
+	successor.heartbeat();
+	await settle(1_000);
+	api.failMethods = [];
+	check(
+		"an edit Telegram refuses for another reason sends no second card",
+		cards("v0.3.0").length === 0 && sentCards("v0.2.0").length === 1,
+	);
 	nextDay();
 	successor.heartbeat();
 	await waitFor(() => cards("v0.3.0").length > 0);
@@ -25825,6 +25844,12 @@ heading("release checks on Telegram");
 
 	commit("NOTES.md", "fourth\n", "Fourth release");
 	release("v0.4.0");
+	api.failMethods = ["sendMessage"];
+	nextDay();
+	successor.heartbeat();
+	await settle(1_000);
+	api.failMethods = [];
+	check("a card Telegram refuses leaves no card behind", cards("v0.4.0").length === 0);
 	nextDay();
 	successor.heartbeat();
 	await waitFor(() => cards("v0.4.0").length > 0);
@@ -25859,16 +25884,42 @@ heading("release checks on Telegram");
 	);
 	api.editRefusals = [];
 	const lostId = lastCardId("v0.5.1");
-	api.deleteRefusals = [lostId];
-	git(clone, "fetch", "-q", "origin", "tag", "v0.5.1");
-	git(clone, "merge", "-q", "--ff-only", "v0.5.1");
+	releaseUpdate += 2;
+	api.queued = [releaseUpdate - 1, releaseUpdate].map((updateId) => ({
+		update_id: updateId,
+		callback_query: {
+			id: `release-${updateId}`,
+			data: "up:v0.5.1:u",
+			from: { id: CHAT },
+			message: { message_id: lostId, chat: { id: CHAT } },
+		},
+	}));
+	await successor.pump(100);
+	await waitFor(() => cards("v0.5.1").some((c) => c.body.text.includes("moved to")));
+	await settle(500);
+	const moves = cards("v0.5.1").filter((c) => c.body.text.includes("moved to"));
+	check(
+		"two Update taps move the clone once, and a release keeping setup.mjs asks for nothing more",
+		git(clone, "rev-parse", "HEAD") === git(clone, "rev-parse", "v0.5.1^{commit}") &&
+			moves.length === 1 &&
+			!moves[0].body.text.includes("setup.mjs"),
+	);
+	commit("NOTES.md", "fifth and three quarters\n", "Fix the fifth release again");
+	release("v0.5.2");
+	nextDay();
+	successor.heartbeat();
+	await waitFor(() => cards("v0.5.2").length > 0);
+	const handId = lastCardId("v0.5.2");
+	api.deleteRefusals = [handId];
+	git(clone, "fetch", "-q", "origin", "tag", "v0.5.2");
+	git(clone, "merge", "-q", "--ff-only", "v0.5.2");
 	nextDay();
 	successor.heartbeat();
 	check(
 		"a clone updated by hand retires its card, stripping the buttons Telegram will not delete",
 		await waitFor(() =>
 			called("editMessageReplyMarkup").some(
-				(c) => c.body.message_id === lostId && c.body.reply_markup.inline_keyboard.length === 0,
+				(c) => c.body.message_id === handId && c.body.reply_markup.inline_keyboard.length === 0,
 			),
 		),
 	);

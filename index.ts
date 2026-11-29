@@ -10443,17 +10443,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** Run by the Telegram lock holder only. Checks for a release once a day, and retires the card once checks are off. */
-	function updateTick(): void {
+	function updateTick(cfg: Config): void {
 		if (updateWork !== null) return;
 		const wanted = updatesWanted();
 		const state = readUpdateState();
 		if (wanted ? Date.now() - state.checkedAt < UPDATE_CHECK_MS : state.card === null) return;
-		queueUpdateWork(() => (wanted ? checkRelease() : retireUpdateCard()), "release check");
+		queueUpdateWork(() => (wanted ? checkRelease(cfg) : retireUpdateCard(cfg)), "release check");
 	}
 
-	async function checkRelease(): Promise<void> {
-		const cfg = config;
-		if (cfg === null) return;
+	async function checkRelease(cfg: Config): Promise<void> {
 		changeUpdateState({ checkedAt: Date.now() });
 		const state = await inspectClone(RELEASE_CLONE, run);
 		if (state.kind === "unavailable") {
@@ -10463,7 +10461,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		if (state.kind !== "behind" || state.release === readUpdateState().skipped) {
-			await retireUpdateCard();
+			await retireUpdateCard(cfg);
 			return;
 		}
 		const text = releaseCardText(state, homeRelative(RELEASE_CLONE));
@@ -10529,10 +10527,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** Deletes the live release card, or strips its buttons when Telegram no longer lets it be deleted. */
-	async function retireUpdateCard(): Promise<void> {
-		const cfg = config;
+	async function retireUpdateCard(cfg: Config): Promise<void> {
 		const card = readUpdateState().card;
-		if (cfg === null || card === null) return;
+		if (card === null) return;
 		const deleted = await callTelegram<boolean>(
 			cfg,
 			"deleteMessage",
@@ -10588,7 +10585,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			queueUpdateWork(() => applyCardRelease(cfg, release), "release update");
 			await answer(`Updating to ${release}.`);
 		} else if (action === "l") {
-			queueUpdateWork(() => retireUpdateCard(), "release card later");
+			queueUpdateWork(() => retireUpdateCard(cfg), "release card later");
 			await answer("The card comes back with the next daily check.");
 		} else if (action === "s") {
 			changeUpdateState({ skipped: release });
@@ -12407,7 +12404,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					graphTick();
 					watchTick();
 					launchRequestTick();
-					updateTick();
+					updateTick(cfg);
 					priorityTick();
 					detach(() => sweepMembers(), "member sweep");
 					detach(() => acceptStale(), "register acceptance");
