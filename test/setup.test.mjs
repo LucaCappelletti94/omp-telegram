@@ -116,6 +116,23 @@ heading("a group message while waiting");
 	rmSync(run.agentDir, { recursive: true, force: true });
 }
 
+heading("the release check question");
+{
+	const route = async (method) => {
+		if (method === "getMe") return ok({ username: "test_bot" });
+		if (method === "getUpdates") return ok([privateMessage(3)]);
+		return ok(true);
+	};
+	const updatesOf = (agentDir) => JSON.parse(readFileSync(join(agentDir, "notify-telegram.json"), "utf8")).updates;
+	const accepted = await drive(route, yesToEverything);
+	check("setup asks whether to check for releases", accepted.code === 0 && updatesOf(accepted.agentDir) === "ask");
+	const declined = await drive(route, (prompt) => (prompt.includes("releases") ? "n" : yesToEverything(prompt)));
+	check("declining release checks writes updates off", declined.code === 0 && updatesOf(declined.agentDir) === "off");
+	const blank = await drive(route, (prompt) => (prompt.includes("releases") ? "" : yesToEverything(prompt)));
+	check("an empty answer keeps release checks on", updatesOf(blank.agentDir) === "ask");
+	for (const run of [accepted, declined, blank]) rmSync(run.agentDir, { recursive: true, force: true });
+}
+
 heading("the boot user unit");
 {
 	const route = async (method) => {
@@ -258,6 +275,7 @@ if (${JSON.stringify(command)} === "which") console.log("/home/dev/.local/bin/om
 			let output = "";
 			let tokenSent = false;
 			let bound = false;
+			let releasesAnswered = false;
 			const deadline = setTimeout(() => child.kill("SIGKILL"), 5_000);
 			child.stdout.on("data", (chunk) => {
 				output += chunk;
@@ -267,6 +285,10 @@ if (${JSON.stringify(command)} === "which") console.log("/home/dev/.local/bin/om
 				}
 				if (!bound && output.includes("Bind to them?")) {
 					bound = true;
+					child.stdin.write("y\n");
+				}
+				if (!releasesAnswered && output.includes("new omp-telegram releases")) {
+					releasesAnswered = true;
 					child.stdin.end("y\n");
 				}
 			});

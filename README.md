@@ -10,7 +10,7 @@ Parallel sessions share one bot. Every message opens with the session's badge an
 
 ## Setup
 
-Use `omp 18.18.3` or newer. Create a bot with [@BotFather](https://t.me/BotFather), then run the setup.
+Use `omp 18.18.3` or newer, the minimum `engines.omp` in `package.json` records. Create a bot with [@BotFather](https://t.me/BotFather), then run the setup.
 
 ```
 git clone https://github.com/LucaCappelletti94/omp-telegram
@@ -32,6 +32,7 @@ JSON config (`~/.omp/agent/notify-telegram.json`):
 - `streamDrafts: false`: turns off live draft streaming.
 - `pinnedDashboard: true`: a pinned message showing every live session, rewritten in place at most every `dashboardSeconds` (default 30) when the text changed. Failed pin attempts retry without reposting the board.
 - `userName`: what `ask` options call you, as in "Luca will review the diff". Learned from your Telegram first name on your first message or button press, and a name written here by hand is kept.
+- `updates` (default `"ask"`): once a day the session holding the Telegram connection compares this clone with the newest `vX.Y.Z` tag on its `origin`. A clone behind it, on `main` or detached at an older release, gets a silent card listing the new commits with Update, Later, Skip this release and Stop checking. Update moves the clone only when its tracked files are clean and the installed omp meets the release's `engines.omp`, and sessions restart onto the release as they go idle. `"off"` stops the checks.
 
 Setting `completion.notify` and `ask.notify` to `"off"` in `config.yml` stops omp's bell from flagging tmux windows. Edits apply to running sessions within about fifteen seconds, so no restart is needed.
 
