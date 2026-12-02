@@ -25744,6 +25744,132 @@ heading("release checks on Telegram");
 	clockSkew = 0;
 }
 
+heading("review reply sets");
+{
+	const sender = spawn("01a06099-0000-0000-0000-000000000000", "/home/dev/work/replies");
+	await sender.fire("session_start");
+	const one = spawn("01a06098-0000-0000-0000-000000000000", "/home/dev/work/reply-peer");
+	await one.fire("session_start");
+	const send = (params, session = sender) =>
+		session.tools.get("notify_replies").execute("reply-set", params, undefined, undefined, session.ctx);
+	const pr = "owner/project#42";
+	const first = {
+		thread: "src/lib.rs:12",
+		quote: "Preserve the error.\nInclude its cause.",
+		reply: "The error retains its cause.\n",
+	};
+	const second = {
+		thread: "https://github.com/owner/project/pull/42#discussion_r123",
+		quote: "Keep the allocation.",
+		reply: "The allocation remains shared.",
+	};
+	const document = () => new TextDecoder().decode(lastCall("sendDocument")?.bytes.f0);
+	const expected = (replies) =>
+		`# Replies on ${pr}\n\n${replies
+			.map(
+				(entry, index) =>
+					`## ${index + 1}. ${entry.thread}\n\n${entry.quote
+						.split("\n")
+						.map((line) => `> ${line}`)
+						.join("\n")}\n\n${entry.reply}`,
+			)
+			.join("\n\n")}`;
+	let result = await send({ pr, replies: [first] });
+	check(
+		"reply set first send preserves quote and reply bytes",
+		result.isError !== true && document() === expected([first]),
+	);
+	check(
+		"reply set names its file and count",
+		lastCall("sendDocument").files.f0 === "replies-project-42.md" &&
+			/owner\/project#42.*1 reply/.test(lastCall("sendDocument").body.caption) &&
+			result.content[0].text.includes(first.thread),
+	);
+	const changed = { ...first, reply: "The error includes the original cause." };
+	result = await send({ pr, replies: [changed] });
+	check(
+		"reply set replaces a known thread in place",
+		document() === expected([changed]) && result.content[0].text.includes("Replaced"),
+	);
+	result = await send({ pr, replies: [second] }, one);
+	check(
+		"reply set appends across sessions and sends the whole set",
+		document() === expected([changed, second]) && result.content[0].text.includes("Added"),
+	);
+	const directory = join(root, "notify-telegram/drafts/replies");
+	const stateFile = join(
+		directory,
+		readdirSync(directory).find((name) => name.endsWith(".json")),
+	);
+	check("reply set state is private", (statSync(stateFile).mode & 0o777) === 0o600);
+	const unchanged = readFileSync(stateFile, "utf8");
+	const beforeNoop = called("sendDocument").length;
+	result = await send({ pr, replies: [second] });
+	check(
+		"reply set no-op sends nothing and preserves age",
+		called("sendDocument").length === beforeNoop &&
+			/unchanged/i.test(result.content[0].text) &&
+			readFileSync(stateFile, "utf8") === unchanged,
+	);
+	result = await send({ pr, replies: [{ ...changed, reply: "" }] });
+	check(
+		"reply set removes a thread and sends remaining replies",
+		document() === expected([second]) && result.content[0].text.includes("Removed"),
+	);
+	const beforeRefusal = called("sendDocument").length;
+	for (const reply of ["That preserves it.", "this preserves it.", " IT preserves it."]) {
+		result = await send({ pr, replies: [{ ...second, reply }] });
+		check(
+			`reply set refuses backward-pointing opening ${reply.trim().split(" ")[0]}`,
+			result.isError === true && /reviewer's own words/.test(result.content[0].text),
+		);
+	}
+	result = await send({ pr: "../project#42", replies: [first] });
+	check("reply set refuses malformed PR references", result.isError === true);
+	result = await send({ pr, replies: [{ ...second, reply: "" }] });
+	check(
+		"reply set refuses an empty merge without changing stored replies",
+		result.isError === true &&
+			called("sendDocument").length === beforeRefusal &&
+			JSON.parse(readFileSync(stateFile, "utf8")).replies[0].reply === second.reply,
+	);
+	result = await send({ pr, action: "clear", replies: [] });
+	check(
+		"reply set clear drops retained replies without an empty document",
+		result.isError !== true &&
+			!existsSync(stateFile) &&
+			called("sendDocument").length === beforeRefusal &&
+			result.content[0].text.includes(second.thread),
+	);
+	result = await send({ pr, action: "clear", replies: [] });
+	check("reply set clear of an absent set is a no-op", /unchanged/i.test(result.content[0].text));
+	api.failMethods = ["sendDocument"];
+	result = await send({ pr, replies: [first] });
+	check(
+		"reply set failed upload reports a retryable error",
+		result.isError === true && /Retry/.test(result.content[0].text),
+	);
+	api.failMethods = [];
+	result = await send({ pr, replies: [first] });
+	check(
+		"reply set retries retained content after upload failure",
+		result.isError !== true && document() === expected([first]),
+	);
+	await Promise.all([send({ pr, replies: [changed] }), send({ pr, replies: [second] }, one)]);
+	const concurrent = JSON.parse(readFileSync(stateFile, "utf8")).replies;
+	check(
+		"reply set concurrent sessions preserve both updates",
+		JSON.stringify(concurrent) === JSON.stringify([changed, second]),
+	);
+	await send({ pr, action: "clear", replies: [] });
+	await send({ pr, replies: [first] });
+	jump(7 * 24 * 60 * 60_000 + 1);
+	await send({ pr: "owner/other#7", replies: [second] });
+	check("reply set prunes drafts untouched for seven days", !existsSync(stateFile));
+	await send({ pr: "owner/other#7", action: "clear", replies: [] });
+	await sender.fire("session_shutdown");
+	await one.fire("session_shutdown");
+}
 console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILURE(S)`);
 process.exit(fails === 0 ? 0 : 1);
 rmSync(root, { recursive: true, force: true });
