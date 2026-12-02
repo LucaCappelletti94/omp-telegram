@@ -18338,6 +18338,10 @@ check(
 	existsSync(vsBoard) && JSON.parse(readFileSync(vsBoard, "utf8")).code === stampOriginal,
 );
 
+// While the disk names other code, the current-code holder below runs a restart wave over every fixture session, and
+// all of them share this process and have no pane. A child of this process makes the wave skip them all as busy, so
+// no notice depends on whether one of the extension's short-lived commands happens to be running at its scan.
+const vsHeldChild = dummy("sleep", "600");
 writeFileSync(stampFiles()[1], Buffer.concat([renderBytes, Buffer.from("\n// version-skew stamp test\n")]));
 const stampNew = stampOf();
 check("the holder's stamp no longer matches the disk", record(vsPoller.id).codeStamp !== stampNew);
@@ -18390,6 +18394,7 @@ check(
 	JSON.parse(readFileSync(join(root, "notify-telegram/poller.lock"), "utf8")).sessionId === vsPoller.id,
 );
 await vsFresh.fire("session_shutdown");
+process.kill(-vsHeldChild.pid, "SIGKILL");
 
 heading("the restart wave of the current-code poller");
 const vsSessions = join(root, "sessions");
