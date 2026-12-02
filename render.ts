@@ -190,9 +190,13 @@ export function toTelegramHtml(source: string): string {
 	work = escapeHtml(work);
 	// Headings have no Telegram equivalent and otherwise render as literal hash marks.
 	work = work.replace(/^#{1,6}\s+(.+)$/gm, "<b>$1</b>");
+	// A link is matched in the same pass as a reference, so a reference inside a link label is never linked twice.
 	work = work.replace(
-		/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
-		(_match, label: string, url: string) => `<a href="${url.replaceAll('"', "&quot;")}">${label}</a>`,
+		/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(?<![\w./-])([A-Za-z0-9-]+\/[\w.-]+)#(\d+)(?!\w)/g,
+		(match, label: string | undefined, url: string | undefined, repo: string, number: string) =>
+			url === undefined
+				? stash(`<a href="https://github.com/${repo}/issues/${number}">${match}</a>`)
+				: `<a href="${url.replaceAll('"', "&quot;")}">${label}</a>`,
 	);
 	work = work.replace(/\*\*([^\n*]+)\*\*/g, "<b>$1</b>");
 	work = work.replace(/~~([^\n~]+)~~/g, "<s>$1</s>");
