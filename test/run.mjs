@@ -15816,11 +15816,27 @@ writeFileSync(vsTmuxLog, "");
 const vsLog = () => readFileSync(vsTmuxLog, "utf8");
 const vsLogReset = () => writeFileSync(vsTmuxLog, "");
 const dummies = [];
+/** Every process a stand-in starts inherits this variable, so a leftover one is found even after its parent died. */
+const fixtureMark = `OMP_TELEGRAM_TEST_FIXTURE=${process.pid}`;
+/** Starts a stand-in in its own process group, so cleanup reaches the processes it forks as well. */
 const dummy = (command, ...args) => {
-	const child = startProcess(command, args);
+	const child = startProcess(command, args, {
+		detached: true,
+		env: { ...process.env, OMP_TELEGRAM_TEST_FIXTURE: String(process.pid) },
+	});
 	dummies.push(child);
 	return child;
 };
+/** Processes still running that a stand-in started, its forked children included. */
+const fixturesLeft = () =>
+	readdirSync("/proc").filter((entry) => {
+		if (!/^\d+$/u.test(entry)) return false;
+		try {
+			return readFileSync(`/proc/${entry}/environ`, "utf8").split("\0").includes(fixtureMark);
+		} catch {
+			return false;
+		}
+	});
 
 const stampOriginal = stampOf();
 const renderBytes = readFileSync(stampFiles()[1]);
@@ -18432,9 +18448,14 @@ delete process.env.VS_TMUX_LOG;
 delete process.env.VS_CHILD_FILE;
 delete process.env.VS_SIGNAL_LOG;
 for (const child of dummies) {
-	if (child.exitCode === null) child.kill("SIGKILL");
+	try {
+		process.kill(-child.pid, "SIGKILL");
+	} catch (error) {
+		if (error.code !== "ESRCH") throw error;
+	}
 }
 await settle(200);
+check("no stand-in process outlives the restart tests", fixturesLeft().length === 0);
 vsPoller.heartbeat();
 await settle(100);
 await vsPoller.fire("session_shutdown");
