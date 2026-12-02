@@ -72,7 +72,7 @@ import {
 	wrapLeased,
 } from "./lease.ts";
 import { withFileLock, writeFileAtomic } from "./lock.ts";
-import { type Backstop, backstopStep, bordaPoints, byPriority, cappedSessions, cpuWeight } from "./priority.ts";
+import { bordaPoints, byPriority, cpuWeight } from "./priority.ts";
 import {
 	type AskOption,
 	type AskQuestion,
@@ -211,10 +211,6 @@ const LEASE_MODULE = new URL("./lease.ts", import.meta.url).pathname;
  * empty on a real machine and replaceable so tests can set a scope's load.
  */
 const SYSTEM_ROOT = process.env.OMP_TELEGRAM_SYSTEM_ROOT ?? "";
-/** One file per pane scope the poller capped with `MemoryHigh`, named by its systemd unit and holding the cap. */
-const MEMORY_HIGH_DIR = join(STATE_DIR, "memory-high-scopes");
-/** Whether a memory backstop episode is on and since when pressure has stayed calm, so a new poller carries on. */
-const BACKSTOP_FILE = join(STATE_DIR, "memory-backstop.json");
 /**
  * One file per pane scope the poller weighted, named by its systemd unit, so a scope whose session ended gets the
  * kernel default back. Each scope is tracked and forgotten on its own, so no writer rewrites another's entry.
@@ -10634,14 +10630,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const cfg = config;
 		if (cfg === null || priorityWork !== null || now - lastPriorityTick < PRIORITY_TICK_MS) return;
 		lastPriorityTick = now;
-		const work = applyPriority(cfg.leases).finally(() => {
+		const work = applyPriority().finally(() => {
 			priorityWork = null;
 		});
 		priorityWork = work;
 		detach(() => work, "priority");
 	}
 
-	async function applyPriority(policy: LeasePolicy): Promise<void> {
+	async function applyPriority(): Promise<void> {
 		const live = allRecords().filter(({ record }) => Date.now() - record.heartbeat <= LOCK_STALE_MS);
 		const ids = live.map(({ id }) => id);
 		const ballots = [...readBallots()];
@@ -10663,7 +10659,6 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		await markFocusWinner(live, focus.points, panes);
 		await followFocus(focus.points, marked);
 		await weightScopes(live, resources, marked);
-		await capScopes(live, resources, marked, policy);
 	}
 
 	/** Each tmux pane's window, whether the user marked that window, and whether it carries the vote's mark. */
@@ -10797,102 +10792,6 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			} else if (gone.has(unit)) {
 				removeStatePath(WEIGHTED_SCOPES_DIR, unit);
 			}
-		}
-	}
-
-	/**
-	 * The memory backstop. While an episode is on, each scope whose live sessions all sit in the lower half of the
-	 * resource vote gets `MemoryHigh` at 110 % of its use when first capped, recorded in `memory-high-scopes/` and
-	 * fixed for the episode so it cannot ratchet upward. Every tick sets the recorded cap again wherever the kernel
-	 * holds another value, so a cap a closing session lifted from a scope it shared comes back. A scope that leaves
-	 * that half, loses its sessions or outlives the episode gets its cap lifted. A unit the user manager no longer
-	 * loads is forgotten without a write.
-	 */
-	async function capScopes(
-		live: ReadonlyArray<{ id: string; record: SessionRecord }>,
-		resources: { points: ReadonlyMap<string, number> },
-		marked: ReadonlySet<string>,
-		policy: LeasePolicy,
-	): Promise<void> {
-		const saved = readJsonFile(BACKSTOP_FILE) as Partial<Backstop> | null;
-		const prev = {
-			active: saved?.active === true,
-			calmSince: typeof saved?.calmSince === "number" ? saved.calmSince : 0,
-		};
-		const episode = backstopStep(prev, readMachine().memory, policy.memoryPressure, Date.now());
-		if (episode.active !== prev.active || episode.calmSince !== prev.calmSince) {
-			writeFileAtomic(BACKSTOP_FILE, JSON.stringify(episode), 0o600);
-		}
-		const order = live.map(({ id }) => id).sort(byPriority(resources.points, marked, (a, b) => a.localeCompare(b)));
-		const capped = cappedSessions(order, marked);
-		// A scope is capped only when every live session in it is, so a lower-ranked session never caps a higher one.
-		const scopes = new Map<string, { path: string; capped: boolean }>();
-		for (const { id, record } of live) {
-			// Only a tmux pane gets a scope of its own, so any other cgroup may hold more than one omp's work.
-			const cgroup = record.tmuxPane.length > 0 ? cgroupOf(record.pid) : null;
-			if (cgroup === null) continue;
-			const allCapped = (scopes.get(cgroup.unit)?.capped ?? true) && capped.has(id);
-			scopes.set(cgroup.unit, { path: cgroup.path, capped: allCapped });
-		}
-		const tracked = new Set(existsSync(MEMORY_HIGH_DIR) ? readdirSync(MEMORY_HIGH_DIR).filter(isStateToken) : []);
-		const want = episode.active ? [...scopes].filter(([, scope]) => scope.capped) : [];
-		const lift = [...tracked].filter((unit) => !episode.active || scopes.get(unit)?.capped !== true);
-		const units = [...want.map(([unit]) => unit), ...lift];
-		if (units.length === 0) return;
-		const shown = await run(
-			"systemctl",
-			["--user", "show", "-p", "Id", "-p", "LoadState", "-p", "MemoryHigh", ...units],
-			5_000,
-		);
-		// A failed read proves nothing about any scope, so every listed one waits for the next tick.
-		if (!shown.ok) return;
-		const kernelCap = new Map<string, string | undefined>();
-		for (const block of shown.stdout.split("\n\n")) {
-			const id = /^Id=(.*)$/mu.exec(block)?.[1];
-			if (id !== undefined && /^LoadState=loaded$/mu.test(block)) {
-				kernelCap.set(id, /^MemoryHigh=(.*)$/mu.exec(block)?.[1]);
-			}
-		}
-		for (const [unit, scope] of want) {
-			// A closing process writes no further cap, so the lift its shutdown sends is the last word.
-			if (!sessionAlive) return;
-			if (!kernelCap.has(unit)) continue;
-			const set = kernelCap.get(unit);
-			const recorded = tracked.has(unit)
-				? (readJsonFile(join(MEMORY_HIGH_DIR, unit)) as { bytes?: unknown } | null)?.bytes
-				: undefined;
-			let bytes = typeof recorded === "number" ? recorded : Number.NaN;
-			if (!Number.isFinite(bytes)) {
-				let current = Number.NaN;
-				try {
-					current = Number.parseInt(
-						readFileSync(join(SYSTEM_ROOT, "/sys/fs/cgroup", scope.path, "memory.current"), "utf8"),
-						10,
-					);
-				} catch {}
-				if (!Number.isFinite(current)) continue;
-				bytes = Math.ceil((current * 11) / 10);
-				// Recorded before it is written, so a session closing meanwhile finds the cap and lifts it.
-				writePrivateJson(MEMORY_HIGH_DIR, unit, { bytes });
-			}
-			if (set === String(bytes)) continue;
-			const written = await run(
-				"systemctl",
-				["--user", "set-property", "--runtime", unit, `MemoryHigh=${bytes}`],
-				5_000,
-			);
-			// The recorded cap stays, so the next tick writes it again.
-			if (!written.ok) pi.logger.warn("memory cap write failed", { unit, bytes, stderr: written.stderr });
-		}
-		for (const unit of lift) {
-			if (!kernelCap.has(unit)) {
-				removeStatePath(MEMORY_HIGH_DIR, unit);
-				continue;
-			}
-			const lifted = await run("systemctl", ["--user", "set-property", "--runtime", unit, "MemoryHigh="], 5_000);
-			// A scope whose lift failed stays tracked, so the next tick tries again.
-			if (lifted.ok) removeStatePath(MEMORY_HIGH_DIR, unit);
-			else pi.logger.warn("memory cap lift failed", { unit, stderr: lifted.stderr });
 		}
 	}
 
@@ -13414,13 +13313,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		// No poller tick follows the last omp's exit, so the scope its shell keeps is given back its defaults here.
 		const ownUnit = cgroupOf(process.pid)?.unit;
 		if (registered && ownUnit !== undefined) {
-			// Markers are read after the pass in flight, which records a cap before writing it.
+			// The marker is read after the pass in flight, which records a weight before writing it.
 			if (priorityWork !== null) await Promise.race([priorityWork.catch(() => undefined), sleepMs(500)]);
-			const resets = [
-				...(existsSync(join(WEIGHTED_SCOPES_DIR, ownUnit)) ? ["CPUWeight="] : []),
-				...(existsSync(join(MEMORY_HIGH_DIR, ownUnit)) ? ["MemoryHigh="] : []),
-			];
-			if (resets.length > 0) await run("systemctl", ["--user", "set-property", "--runtime", ownUnit, ...resets], 1_000);
+			if (existsSync(join(WEIGHTED_SCOPES_DIR, ownUnit))) {
+				await run("systemctl", ["--user", "set-property", "--runtime", ownUnit, "CPUWeight="], 1_000);
+			}
 		}
 		releaseLock();
 		// Handing the board on rather than leaving the next owner to wait out a stale claim.
