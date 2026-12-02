@@ -1115,7 +1115,7 @@ const LAUNCH_REQUEST_STATES: readonly LaunchRequestState[] = [
 const WAITED_LAUNCH_STATES: readonly LaunchRequestState[] = ["pending", "launching", "failed"];
 
 interface RequestBase {
-	kind: "launch" | "pr" | "push";
+	kind: "launch" | "pr" | "push" | "session";
 	id: string;
 	requester: string;
 	owner: string;
@@ -1210,14 +1210,27 @@ interface PushRequest extends RequestBase {
 	next: string;
 }
 
-type ActionRequest = PrRequest | PushRequest;
+interface SessionRequest extends RequestBase {
+	kind: "session";
+	state: ActionRequestState;
+	title: string;
+	prompt: string;
+	dir: string;
+	worktree: { clone: string; base: string; branch: string } | null;
+	tmux: string;
+	tab: string;
+	document: boolean;
+	created: boolean;
+}
+
+type ActionRequest = PrRequest | PushRequest | SessionRequest;
 type RequestCard = LaunchRequest | ActionRequest;
 
 function parseRequestBase(raw: unknown): (RequestBase & Record<string, unknown>) | null {
 	if (raw === null || typeof raw !== "object") return null;
 	const request = raw as Record<string, unknown>;
 	const kind = request.kind === undefined ? "launch" : request.kind;
-	if (kind !== "launch" && kind !== "pr" && kind !== "push") return null;
+	if (kind !== "launch" && kind !== "pr" && kind !== "push" && kind !== "session") return null;
 	if (!isStateToken(request.id) || !isStateToken(request.requester)) return null;
 	for (const key of ["owner", "name", "error"]) {
 		if (typeof request[key] !== "string") return null;
@@ -1265,10 +1278,26 @@ function parsePushRequest(raw: unknown): PushRequest | null {
 	return request as unknown as PushRequest;
 }
 
+function parseSessionRequest(raw: unknown): SessionRequest | null {
+	const request = parseRequestBase(raw);
+	if (request === null) return null;
+	for (const key of ["title", "prompt", "dir", "tmux", "tab"]) if (typeof request[key] !== "string") return null;
+	if (!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState)) return null;
+	if (typeof request.document !== "boolean" || typeof request.created !== "boolean") return null;
+	if (request.worktree !== null) {
+		if (typeof request.worktree !== "object") return null;
+		const worktree = request.worktree as Record<string, unknown>;
+		if (["clone", "base", "branch"].some((key) => typeof worktree[key] !== "string")) return null;
+	}
+	return request as unknown as SessionRequest;
+}
+
 function parseRequest(raw: unknown): RequestCard | null {
 	if (raw === null || typeof raw !== "object") return null;
-	if ((raw as Record<string, unknown>).kind === "push") return parsePushRequest(raw);
-	return (raw as Record<string, unknown>).kind === "pr" ? parsePrRequest(raw) : parseLaunchRequest(raw);
+	const kind = (raw as Record<string, unknown>).kind;
+	if (kind === "push") return parsePushRequest(raw);
+	if (kind === "session") return parseSessionRequest(raw);
+	return kind === "pr" ? parsePrRequest(raw) : parseLaunchRequest(raw);
 }
 
 function readRequest(id: string): RequestCard | null {
@@ -2718,6 +2747,74 @@ function upstreamKickoff(
 	].join(" ");
 }
 
+/** Opens a named omp tab in the requester's tmux session. */
+async function openSessionWindow(
+	directory: string,
+	title: string,
+	tmuxSession: string,
+	command: string[],
+	environment: string[] = [],
+	timeout = 300_000,
+): Promise<RunResult> {
+	return run(
+		"tmux",
+		[
+			"new-window",
+			...(tmuxSession.length > 0 ? ["-t", `${tmuxSession}:`] : []),
+			"-c",
+			directory,
+			"-n",
+			title,
+			...environment.flatMap((entry) => ["-e", entry]),
+			"-P",
+			"-F",
+			"#{session_name}:#{window_index}",
+			"omp",
+			...command,
+		],
+		timeout,
+	);
+}
+
+function sessionPromptPath(request: SessionRequest): string {
+	return `.omp-session-${request.id}.md`;
+}
+
+async function validateSessionDestination(request: Pick<SessionRequest, "dir" | "worktree">): Promise<string> {
+	if (request.worktree === null) {
+		try {
+			if (statSync(request.dir).isDirectory()) return "";
+		} catch {}
+		return "Choose an existing directory for dir.";
+	}
+	const { clone, base, branch } = request.worktree;
+	if (!(await run("git", ["-C", clone, "rev-parse", "--git-dir"], 10_000)).ok)
+		return "Choose an existing git repository for clone.";
+	if (!(await run("git", ["check-ref-format", "--branch", branch], 10_000)).ok || branch.startsWith("-"))
+		return "Choose a valid new branch name.";
+	if (
+		base.startsWith("-") ||
+		!(await run("git", ["-C", clone, "rev-parse", "--verify", "--end-of-options", `${base}^{commit}`], 10_000)).ok
+	)
+		return "Choose a base that resolves to a commit in clone.";
+	if ((await run("git", ["-C", clone, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`], 10_000)).ok)
+		return "That branch already exists. Choose a new branch.";
+	if (existsSync(request.dir)) return "The target path already exists. Choose another branch or remove that path.";
+	return "";
+}
+
+async function rollbackSessionWorktree(request: SessionRequest): Promise<string> {
+	if (!request.created || request.worktree === null) return "";
+	const removed = await run(
+		"git",
+		["-C", request.worktree.clone, "worktree", "remove", "--force", request.dir],
+		10_000,
+	);
+	if (!removed.ok) return `Worktree cleanup failed. ${removed.stderr}`;
+	const deleted = await run("git", ["-C", request.worktree.clone, "branch", "-D", request.worktree.branch], 10_000);
+	return deleted.ok ? "" : `Branch cleanup failed. ${deleted.stderr}`;
+}
+
 /** Cuts the worktree off the base, carries the request in, and opens the tmux tab, rolling back on failure. */
 async function openWorktree(
 	a: LaunchArgs,
@@ -2766,24 +2863,13 @@ async function openWorktree(
 		at: Date.now(),
 	};
 	writePrivateJson(LAUNCHES_DIR, `${launch.id}.json`, launch);
-	// The tab opens in the requester's tmux session, which the poller that runs the launch may not sit in.
-	const windowArgs = [
-		"new-window",
-		...(tmuxSession.length > 0 ? ["-t", `${tmuxSession}:`] : []),
-		"-c",
+	const window = await openSessionWindow(
 		worktreePath,
-		"-n",
 		`${a.name}\u2191`,
-		"-e",
-		`${LAUNCH_ENV}=${launch.id}`,
-		"-P",
-		"-F",
-		"#{session_name}:#{window_index}",
-		"omp",
-		"@upstream/request.md",
-		kickoff,
-	];
-	const window = await run("tmux", windowArgs);
+		tmuxSession,
+		["@upstream/request.md", kickoff],
+		[`${LAUNCH_ENV}=${launch.id}`],
+	);
 	if (!window.ok) {
 		rmSync(join(LAUNCHES_DIR, `${launch.id}.json`), { force: true });
 		await rollback();
@@ -8368,7 +8454,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					: WAITED_LAUNCH_STATES.includes(request.state);
 			if (request.requester === sessionId && waiting) {
 				waits.push(
-					`the ${request.kind === "pr" ? "PR" : request.kind === "push" ? "push" : "launch"} card for ${request.owner}/${request.name}`,
+					request.kind === "session"
+						? `the fresh session card for ${request.title}`
+						: `the ${request.kind === "pr" ? "PR" : request.kind === "push" ? "push" : "launch"} card for ${request.owner}/${request.name}`,
 				);
 			}
 		}
@@ -11409,28 +11497,153 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				cfg,
 				request,
 				"declined",
-				`The ${request.kind === "push" ? "push" : "PR"} proposal for ${request.owner}/${request.name} was declined.`,
+				request.kind === "session"
+					? `The fresh session proposal "${request.title}" was declined.`
+					: `The ${request.kind === "push" ? "push" : "PR"} proposal for ${request.owner}/${request.name} was declined.`,
 			);
-			toast = request.kind === "push" ? "Not pushing." : "Not opening the PR.";
+			toast =
+				request.kind === "session"
+					? "Not launching yet."
+					: request.kind === "push"
+						? "Not pushing."
+						: "Not opening the PR.";
 		} else if (action === "l") {
 			const running = await changeRequest(request, {
 				state: "running",
 				stateAt: Date.now(),
 				launchPid: process.pid,
 				error: "",
+				...(request.kind === "session" ? { created: false } : {}),
 			});
 			if (running === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
 			else {
 				detach(async () => {
 					await redrawRequestCard(cfg, running);
 					if (running.kind === "push") await runPushRequest(cfg, running);
+					else if (running.kind === "session") await runSessionRequest(cfg, running);
 					else await runPrRequest(cfg, running);
 				}, "card action");
 				toast =
-					request.kind === "push" ? "Rechecking the remote before pushing." : "Rechecking the head before opening.";
+					request.kind === "session"
+						? "Rechecking the destination before launching."
+						: request.kind === "push"
+							? "Rechecking the remote before pushing."
+							: "Rechecking the head before opening.";
 			}
 		} else toast = "Unknown proposal action.";
 		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text: toast }, 10_000);
+	}
+
+	function sessionCardBody(request: SessionRequest): string {
+		const location =
+			request.worktree === null
+				? `Directory \`${request.dir}\``
+				: `Clone \`${request.worktree.clone}\`\nBase \`${request.worktree.base}\` · branch \`${request.worktree.branch}\`\nDirectory \`${request.dir}\``;
+		const fence = fenceFor(request.prompt);
+		const prompt = request.document
+			? "The prompt is in the Markdown document above."
+			: `${fence}\n${request.prompt}\n${fence}`;
+		const state =
+			request.state === "done"
+				? `Opened in tmux \`${request.tab}\`.`
+				: request.state === "failed"
+					? `Failed. ${clip(request.error, 400)}`
+					: `State \`${request.state}\`.`;
+		return `🧭 **Fresh session proposal**\n${request.title}\n${location}\n${state}\n\n${prompt}`;
+	}
+
+	async function runSessionRequest(cfg: Config, running: SessionRequest): Promise<void> {
+		let request = running;
+		let promptWritten = false;
+		let tab: string;
+		try {
+			const refusal = await validateSessionDestination(request);
+			if (refusal) throw new Error(refusal);
+			if (request.worktree !== null) {
+				mkdirSync(dirname(request.dir), { recursive: true });
+				const added = await run(
+					"git",
+					[
+						"-C",
+						request.worktree.clone,
+						"worktree",
+						"add",
+						"-b",
+						request.worktree.branch,
+						request.dir,
+						request.worktree.base,
+					],
+					10_000,
+				);
+				if (!added.ok) throw new Error(`git worktree add failed. ${added.stderr}`);
+				request = { ...request, created: true };
+				writePrivateJson(REQUESTS_DIR, `${request.id}.json`, request);
+			}
+			const promptPath = sessionPromptPath(request);
+			writeFileSync(join(request.dir, promptPath), request.prompt, { mode: 0o600, flag: "wx" });
+			promptWritten = true;
+			const common = await run(
+				"git",
+				["-C", request.dir, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+				10_000,
+			);
+			if (common.ok) {
+				excludePath(common.stdout, `/${promptPath}`);
+				if (!(await run("git", ["-C", request.dir, "check-ignore", "--quiet", "--", promptPath], 10_000)).ok)
+					throw new Error("Could not exclude the prompt file. Make the git exclude file writable and retry.");
+			}
+			const opened = await openSessionWindow(
+				request.dir,
+				request.title,
+				request.tmux,
+				[`@${promptPath}`],
+				[],
+				ACTION_REQUEST_TIMEOUT_MS,
+			);
+			if (!opened.ok) throw new Error(`tmux new-window failed. ${opened.stderr}`);
+			tab = opened.stdout;
+		} catch (error) {
+			const cleanup = await rollbackSessionWorktree(request);
+			if (!request.created && promptWritten) rmSync(join(request.dir, sessionPromptPath(request)), { force: true });
+			const failure = clip(`${String(error)}${cleanup ? ` ${cleanup}` : ""}`, 400);
+			await settleActionRequest(cfg, request, "failed", `Fresh session "${request.title}" failed. ${failure}`, {
+				error: failure,
+			});
+			return;
+		}
+		await settleActionRequest(cfg, request, "done", `Fresh session "${request.title}" opened in tmux \`${tab}\`.`, {
+			tab,
+			error: "",
+		});
+	}
+
+	async function recoverSessionRequest(cfg: Config, request: SessionRequest): Promise<void> {
+		const claimed = await changeRequest(request, { launchPid: process.pid, stateAt: Date.now() });
+		if (claimed === null) return;
+		request = claimed;
+		const windows = await run(
+			"tmux",
+			["list-panes", "-a", "-F", "#{session_name}:#{window_index}\t#{pane_start_command}"],
+			10_000,
+		);
+		if (!windows.ok) {
+			const error = "Could not inspect tmux after an interrupted launch. Inspect the tabs before retrying.";
+			await settleActionRequest(cfg, request, "failed", error, { error });
+			return;
+		}
+		const opened = windows.stdout.split("\n").find((line) => line.includes(`@${sessionPromptPath(request)}`));
+		if (opened) {
+			const tab = opened.split("\t")[0];
+			await settleActionRequest(cfg, request, "done", `Fresh session "${request.title}" opened in tmux \`${tab}\`.`, {
+				tab,
+				error: "",
+			});
+			return;
+		}
+		const cleanup = await rollbackSessionWorktree(request);
+		if (!request.created) rmSync(join(request.dir, sessionPromptPath(request)), { force: true });
+		const error = clip(`The launch was interrupted before a tab opened.${cleanup ? ` ${cleanup}` : ""}`, 400);
+		await settleActionRequest(cfg, request, "failed", error, { error });
 	}
 
 	/** The card's buttons while its request waits on a tap. A running launch shows none until it settles. */
@@ -11440,7 +11653,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return [
 				[
 					{
-						text: request.kind === "push" ? "Push" : "Open the PR",
+						text: request.kind === "push" ? "Push" : request.kind === "session" ? "Launch" : "Open the PR",
 						callback_data: `u:${request.id}:l`,
 						style: open ? "success" : undefined,
 						...(!open ? { disabled: {} } : {}),
@@ -11489,7 +11702,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				? prCardBody(request)
 				: request.kind === "push"
 					? pushCardBody(request)
-					: launchCardBody(request);
+					: request.kind === "session"
+						? sessionCardBody(request)
+						: launchCardBody(request);
 		return request.head.length > 0 ? `${request.head}\n\n${body}` : body;
 	}
 
@@ -11503,7 +11718,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			{
 				chat_id: cfg.chatId,
 				message_id: messageId,
-				text: toTelegramHtml(request.kind === "pr" ? requestText(request) : fitToTelegram(requestText(request), "")),
+				text: toTelegramHtml(
+					request.kind !== "launch" ? requestText(request) : fitToTelegram(requestText(request), ""),
+				),
 				parse_mode: "HTML",
 				reply_markup: { inline_keyboard: requestButtons(request) },
 			},
@@ -11526,9 +11743,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			state: request.state,
 			text,
 			summary:
-				request.kind !== "launch"
-					? `${request.kind === "push" ? "Push" : "PR"} proposal for ${request.owner}/${request.name} ${request.state}`
-					: launchSummary(request.owner, request.name, request.state as LaunchOutcomeState),
+				request.kind === "session"
+					? `Fresh session proposal for ${request.title} ${request.state}`
+					: request.kind !== "launch"
+						? `${request.kind === "push" ? "Push" : "PR"} proposal for ${request.owner}/${request.name} ${request.state}`
+						: launchSummary(request.owner, request.name, request.state as LaunchOutcomeState),
 		};
 		writePrivateJson(
 			join(PENDING_DIR, requester),
@@ -11559,7 +11778,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			kind: "inbox",
 			at: Date.now(),
 			updateId,
-			summary: `your reply to the ${request.kind === "pr" ? "PR proposal" : request.kind === "push" ? "push proposal" : "upstream launch request"} for ${request.owner}/${request.name}: ${clip(text, 60)}`,
+			summary:
+				request.kind === "session"
+					? `your reply to the fresh session proposal for ${request.title}: ${clip(text, 60)}`
+					: `your reply to the ${request.kind === "pr" ? "PR proposal" : request.kind === "push" ? "push proposal" : "upstream launch request"} for ${request.owner}/${request.name}: ${clip(text, 60)}`,
 			entry,
 		};
 		writePrivateJson(join(PENDING_DIR, requester), `i-${updateId}.json`, item);
@@ -11705,6 +11927,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					) {
 						detach(async () => {
 							if (request.kind === "pr") await recoverPrRequest(cfg, request);
+							else if (request.kind === "session") await recoverSessionRequest(cfg, request);
 							else {
 								const claimed = await changeRequest(request, { launchPid: process.pid, stateAt: Date.now() });
 								if (claimed !== null) await runPushRequest(cfg, claimed, true);
@@ -11720,7 +11943,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 									cfg,
 									request,
 									"expired",
-									`The ${request.kind === "push" ? "push" : "PR"} proposal expired after seven days.`,
+									`The ${request.kind === "session" ? "fresh session" : request.kind === "push" ? "push" : "PR"} proposal expired after seven days.`,
 								),
 							"action expiry",
 						);
@@ -13124,6 +13347,168 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			writeSessionRecord(ctx);
 			return {
 				content: [{ type: "text", text: `Nothing pushed yet. Proposal ${request.id} awaits Push or Not yet.` }],
+				details: { id: request.id, state: "pending", card: sent.message_id },
+			};
+		},
+	});
+
+	registerTool({
+		name: "notify_session",
+		label: "Fresh Session Proposal",
+		description:
+			"Propose a fresh omp session through a Telegram Launch or Not yet card. `action` defaults to `propose`, or use `retract` with the returned `id`. Propose requires a short `title` naming the tab and card, the complete first-message `prompt`, and exactly one of `dir` (an existing directory) or `worktree` with `clone` (a local git repository), `base` (a commit ref) and `branch` (a new branch). Worktrees open under ~/github/<clone basename>.worktrees/<branch with slashes replaced by hyphens>. Long prompts arrive as Markdown documents before the card. Launch rechecks the destination, creates the worktree when requested, and opens omp in the requester's tmux session with the prompt in a private excluded file. Refuses missing fields, invalid destinations or refs, existing branches or target paths, oversized card headers, unavailable Telegram, and replacement of a running proposal. Correct the input or wait for the running result before retrying. Only the requester can retract a pending or failed proposal. Proposals expire after seven days.",
+		approval: "read",
+		strict: true,
+		parameters: z.object({
+			action: z.enum(["propose", "retract"]).optional(),
+			id: z.string().optional(),
+			title: z.string().optional(),
+			prompt: z.string().optional(),
+			dir: z.string().optional(),
+			worktree: z.object({ clone: z.string(), base: z.string(), branch: z.string() }).optional(),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const input = params as {
+				action?: string;
+				id?: string;
+				title?: string;
+				prompt?: string;
+				dir?: string;
+				worktree?: { clone: string; base: string; branch: string };
+			};
+			const fail = (message: string) => ({
+				content: [{ type: "text" as const, text: `Error: ${message}` }],
+				isError: true,
+			});
+			if (config === null) return fail("Pair Telegram before proposing a session.");
+			const cfg = config;
+			if (input.action === "retract") {
+				const request = readRequest(input.id ?? "");
+				if (request === null || request.kind !== "session") return fail("Pass the id of a recorded session proposal.");
+				if (request.requester !== sessionId)
+					return fail("Only the requesting session can retract this proposal. Ask that session to retract it.");
+				if (request.state !== "pending" && request.state !== "failed")
+					return fail(`This proposal is ${request.state}. Only pending or failed proposals can retract.`);
+				const retracted = await changeRequest(request, { state: "retracted", stateAt: Date.now() });
+				if (retracted === null)
+					return fail("The proposal changed while retracting. Read its current card before retrying.");
+				await deleteRequestCard(cfg, retracted);
+				return {
+					content: [{ type: "text", text: `Retracted session proposal ${request.id}.` }],
+					details: { id: request.id, retracted: true },
+				};
+			}
+			const title = input.title?.trim() ?? "";
+			const prompt = input.prompt ?? "";
+			if (!title || !prompt.trim()) return fail("Supply a short title and the complete nonempty prompt.");
+			if ((input.dir !== undefined) === (input.worktree !== undefined))
+				return fail("Supply exactly one of dir or worktree.");
+			if (input.dir !== undefined && !input.dir.trim()) return fail("Choose an existing directory for dir.");
+			const worktree =
+				input.worktree === undefined ? null : { ...input.worktree, clone: resolve(ctx.cwd, input.worktree.clone) };
+			if (worktree !== null && (!input.worktree?.clone.trim() || !worktree.base.trim() || !worktree.branch.trim()))
+				return fail("Supply clone, base and a new branch in worktree.");
+			const directory =
+				worktree === null
+					? resolve(ctx.cwd, input.dir as string)
+					: join(homedir(), "github", `${basename(worktree.clone)}.worktrees`, worktree.branch.replaceAll("/", "-"));
+			const refusal = await validateSessionDestination({ dir: directory, worktree });
+			if (refusal) return fail(refusal);
+			const matching = () =>
+				allRequests().filter(
+					(request): request is SessionRequest =>
+						request.kind === "session" && request.requester === sessionId && request.dir === directory,
+				);
+			const now = Date.now();
+			const request: SessionRequest = {
+				kind: "session",
+				id: randomUUID(),
+				requester: sessionId,
+				owner: "",
+				name: title,
+				title,
+				prompt,
+				dir: directory,
+				worktree,
+				tmux: launchSpec.tmuxSession,
+				tab: "",
+				document: false,
+				created: false,
+				state: "pending",
+				at: now,
+				stateAt: now,
+				error: "",
+				head: messageHead(ctx),
+				launchPid: 0,
+				messageId: null,
+			};
+			request.document =
+				parsedLength(toTelegramHtml(requestText({ ...request, state: "failed", error: "x".repeat(400) }))) >
+				TELEGRAM_TEXT_MAX;
+			if (
+				parsedLength(toTelegramHtml(requestText({ ...request, state: "failed", error: "x".repeat(400) }))) >
+				TELEGRAM_TEXT_MAX
+			)
+				return fail(
+					"The card header exceeds Telegram's limit. Shorten the title or destination paths and propose again.",
+				);
+			mkdirSync(REQUESTS_DIR, { recursive: true, mode: 0o700 });
+			const superseded = await withFileLock(join(REQUESTS_DIR, "proposals.lock"), 10_000, () => {
+				const previous = matching();
+				if (previous.some((entry) => entry.state === "running")) return null;
+				writePrivateJson(REQUESTS_DIR, `${request.id}.json`, request);
+				const replaced = previous.filter((entry) => entry.state === "pending" || entry.state === "failed");
+				for (const entry of replaced)
+					writePrivateJson(REQUESTS_DIR, `${entry.id}.json`, { ...entry, state: "superseded", stateAt: now });
+				return replaced;
+			});
+			if (superseded === null)
+				return fail("The proposal for this directory is running. Wait for its result before proposing again.");
+			for (const previous of superseded)
+				detach(() => redrawRequestCard(cfg, { ...previous, state: "superseded" }), "superseded session card");
+			saveOwnNode(ctx);
+			if (request.document) {
+				const document = await uploadTelegram(
+					cfg,
+					"sendDocument",
+					{ chat_id: cfg.chatId, caption: `Fresh session prompt for ${title}` },
+					[{ field: "document", name: `session-${request.id}.md`, data: Buffer.from(prompt) }],
+				);
+				if (document === null) {
+					removeStatePath(REQUESTS_DIR, `${request.id}.json`);
+					return fail("Telegram could not send the prompt. Check the bot connection and propose again.");
+				}
+			}
+			const sent = await callTelegram<TelegramMessage>(
+				cfg,
+				"sendMessage",
+				{
+					chat_id: cfg.chatId,
+					text: toTelegramHtml(requestText(request)),
+					parse_mode: "HTML",
+					reply_markup: { inline_keyboard: requestButtons(request) },
+				},
+				15_000,
+			);
+			if (sent === null) {
+				removeStatePath(REQUESTS_DIR, `${request.id}.json`);
+				return fail("Telegram could not send the proposal card. Check the bot connection and propose again.");
+			}
+			const current = readRequest(request.id);
+			if (current !== null) {
+				writePrivateJson(REQUESTS_DIR, `${request.id}.json`, { ...current, messageId: sent.message_id });
+				if (current.state !== "pending")
+					detach(() => redrawRequestCard(cfg, { ...current, messageId: sent.message_id }), "session card");
+			}
+			lastNotifiedAt = Date.now();
+			writeSessionRecord(ctx);
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Nothing opened yet. Session proposal ${request.id} awaits Launch or Not yet on Telegram.`,
+					},
+				],
 				details: { id: request.id, state: "pending", card: sent.message_id },
 			};
 		},

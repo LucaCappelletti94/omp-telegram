@@ -12444,6 +12444,704 @@ heading("notify_push");
 	writeConfig();
 }
 
+heading("notify_session");
+{
+	const previousPath = process.env.PATH;
+	const previousHome = process.env.HOME;
+	const previousTmux = process.env.TMUX;
+	const previousPane = process.env.TMUX_PANE;
+	const sessionRoot = join(root, "fresh-session");
+	const commandsFile = join(root, "fresh-windows.jsonl");
+	const failureFile = join(root, "fresh-window-failure");
+	const sessionBin = join(root, "fresh-bin");
+	const gitFailureFile = join(root, "fresh-git-failure.json");
+	const recoveryFailureFile = join(root, "fresh-recovery-failure");
+	const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+	mkdirSync(sessionRoot);
+	mkdirSync(sessionBin);
+	writeFileSync(commandsFile, "");
+	writeFileSync(
+		join(sessionBin, "tmux"),
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "new-window") {
+ fs.appendFileSync(${JSON.stringify(commandsFile)}, JSON.stringify(args) + "\\n");
+ if (fs.existsSync(${JSON.stringify(failureFile)})) { console.error("window refused"); process.exit(1); }
+ console.log("fresh:7");
+} else if (args[0] === "list-panes") {
+ if (fs.existsSync(${JSON.stringify(recoveryFailureFile)})) { console.error("tmux unavailable"); process.exit(1); }
+ for (const line of fs.readFileSync(${JSON.stringify(commandsFile)}, "utf8").trim().split("\\n").filter(Boolean)) {
+  const command = JSON.parse(line);
+  console.log("fresh:7\\t" + command.slice(command.indexOf("omp")).join(" "));
+ }
+} else if (args[0] === "display-message") console.log("requester\\t3\\t0");
+`,
+		{ mode: 0o755 },
+	);
+	writeFileSync(
+		join(sessionBin, "git"),
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const failures = fs.existsSync(${JSON.stringify(gitFailureFile)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(gitFailureFile)}, "utf8")) : [];
+const operation = args.slice(2, 4).join(" ");
+if (failures.includes(operation)) { console.error(operation + " refused"); process.exit(1); }
+const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
+process.exit(result.status ?? 1);
+`,
+		{ mode: 0o755 },
+	);
+	process.env.PATH = `${sessionBin}:${previousPath}`;
+	process.env.HOME = sessionRoot;
+	process.env.TMUX = "/tmp/fresh-tmux,1,0";
+	process.env.TMUX_PANE = "%1";
+	const clone = join(sessionRoot, "clone");
+	mkdirSync(clone);
+	const git = (...args) =>
+		execFileSync("git", ["-C", clone, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+	git("init", "-b", "main");
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Initial");
+	writeConfig();
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const requester = spawn("01a070f0-0000-0000-0000-000000000001", clone);
+	await requester.fire("session_start");
+	requester.heartbeat();
+	await settle(100);
+	check("notify_session registers a strict proposal tool", requester.tools.get("notify_session")?.strict === true);
+	const invoke = (params) =>
+		requester.tools.get("notify_session").execute("fresh-proposal", params, undefined, undefined, requester.ctx);
+	const fields = { dir: clone, title: "Fresh work", prompt: "Read this exact ``` prompt.\n'$(touch unwanted)' 雪\n" };
+	const requests = join(root, "notify-telegram/graph/requests");
+	const requestOf = (id) => JSON.parse(readFileSync(join(requests, `${id}.json`), "utf8"));
+	const store = (request) => writeFileSync(join(requests, `${request.id}.json`), JSON.stringify(request));
+	let sequence = 8_200_000;
+	const tap = async (id, action) => {
+		api.queued = [
+			{
+				update_id: ++sequence,
+				callback_query: {
+					id: `fresh-${sequence}`,
+					data: `u:${id}:${action}`,
+					from: { id: CHAT },
+					message: { message_id: requestOf(id).messageId, chat: { id: CHAT } },
+				},
+			},
+		];
+		await requester.pump(150);
+	};
+	const waitState = async (id, state) => {
+		const deadline = performance.now() + 4000;
+		while (requestOf(id).state !== state && performance.now() < deadline) await settle(30);
+		return requestOf(id);
+	};
+	const cardOf = (id) =>
+		called("sendMessage").find((call) => JSON.stringify(call.body.reply_markup ?? "").includes(`u:${id}:`))?.body;
+	for (const [label, input] of [
+		["missing prompt", { ...fields, prompt: "" }],
+		["missing title", { ...fields, title: "" }],
+		["omitted prompt", { dir: clone, title: fields.title }],
+		["omitted title", { dir: clone, prompt: fields.prompt }],
+		["blank directory", { ...fields, dir: " " }],
+		...["clone", "base", "branch"].map((key) => [
+			`blank worktree ${key}`,
+			{ title: fields.title, prompt: fields.prompt, worktree: { clone, base: "main", branch: "blank", [key]: " " } },
+		]),
+		["missing destination", { title: fields.title, prompt: fields.prompt }],
+		["both destinations", { ...fields, worktree: { clone, base: "main", branch: "both" } }],
+		["missing directory", { ...fields, dir: join(root, "absent") }],
+		["file directory", { ...fields, dir: commandsFile }],
+		[
+			"nonrepository clone",
+			{ title: fields.title, prompt: fields.prompt, worktree: { clone: sessionRoot, base: "main", branch: "bad" } },
+		],
+		[
+			"missing base",
+			{ title: fields.title, prompt: fields.prompt, worktree: { clone, base: "missing", branch: "bad" } },
+		],
+		[
+			"existing branch",
+			{ title: fields.title, prompt: fields.prompt, worktree: { clone, base: "main", branch: "main" } },
+		],
+		[
+			"invalid branch",
+			{ title: fields.title, prompt: fields.prompt, worktree: { clone, base: "main", branch: "../escape" } },
+		],
+	])
+		check(`session proposal refuses ${label}`, (await invoke(input)).isError === true);
+	const proposed = await invoke(fields);
+	const id = proposed.details.id;
+	check(
+		"session proposal stays pending and renders copyable prompt",
+		requestOf(id).state === "pending" && cardOf(id).text.includes("<pre>") && readFileSync(commandsFile, "utf8") === "",
+	);
+	await tap(id, "l");
+	await waitState(id, "done");
+	const window = JSON.parse(readFileSync(commandsFile, "utf8").trim().split("\n").at(-1));
+	const promptArgument = window.find((argument) => argument.startsWith("@"));
+	check(
+		"directory launch carries exact prompt through an excluded file",
+		requestOf(id).state === "done" &&
+			requestOf(id).tab === "fresh:7" &&
+			readFileSync(join(clone, promptArgument.slice(1)), "utf8") === fields.prompt &&
+			git("check-ignore", promptArgument.slice(1)) === promptArgument.slice(1) &&
+			!window.includes(fields.prompt),
+	);
+	check(
+		"fresh tab opens in the recorded requester tmux session",
+		requestOf(id).tmux === "requester" && window[window.indexOf("-t") + 1] === "requester:",
+	);
+	await requester.pump(100);
+	check(
+		"session launch reports the opened tab to requester",
+		requester.customs.some((entry) => String(entry.message.content).includes("fresh:7")),
+	);
+	const plain = await invoke({ ...fields, dir: sessionRoot });
+	await tap(plain.details.id, "l");
+	await waitState(plain.details.id, "done");
+	check(
+		"session launch supports a directory outside git",
+		requestOf(plain.details.id).state === "done" &&
+			readFileSync(join(sessionRoot, `.omp-session-${plain.details.id}.md`), "utf8") === fields.prompt,
+	);
+	const removedDirectory = join(sessionRoot, "removed");
+	mkdirSync(removedDirectory);
+	const removed = await invoke({ ...fields, dir: removedDirectory });
+	rmSync(removedDirectory, { recursive: true });
+	await tap(removed.details.id, "l");
+	await waitState(removed.details.id, "failed");
+	check("session launch rechecks directory existence", requestOf(removed.details.id).state === "failed");
+	check(
+		"session proposal refuses an oversized header",
+		(await invoke({ ...fields, title: "x".repeat(5000) })).isError === true,
+	);
+	check(
+		"session retraction requires a recorded id",
+		(await invoke({ action: "retract", id: "absent" })).isError === true,
+	);
+	await tap(id, "l");
+	check("closed session card answers with its state", lastCall("answerCallbackQuery").body.text.includes("done"));
+	const worktreeFields = {
+		title: "Branch work",
+		prompt: fields.prompt,
+		worktree: { clone, base: "main", branch: "feature/fresh" },
+	};
+	const worktreeProposal = await invoke(worktreeFields);
+	await tap(worktreeProposal.details.id, "l");
+	await waitState(worktreeProposal.details.id, "done");
+	const target = join(sessionRoot, "github/clone.worktrees/feature-fresh");
+	check(
+		"worktree launch creates the requested branch and target",
+		existsSync(target) &&
+			git("show-ref", "--verify", "refs/heads/feature/fresh").length > 0 &&
+			requestOf(worktreeProposal.details.id).state === "done",
+	);
+	const rollback = await invoke({ ...worktreeFields, worktree: { ...worktreeFields.worktree, branch: "rollback" } });
+	writeFileSync(failureFile, "");
+	await tap(rollback.details.id, "l");
+	await waitState(rollback.details.id, "failed");
+	check(
+		"failed session launch rolls back its worktree and branch",
+		!existsSync(join(sessionRoot, "github/clone.worktrees/rollback")) &&
+			!git("branch", "--list", "rollback") &&
+			requestOf(rollback.details.id).error.includes("window refused"),
+	);
+	rmSync(failureFile);
+	await tap(rollback.details.id, "l");
+	await waitState(rollback.details.id, "done");
+	check("failed session card retries successfully", requestOf(rollback.details.id).state === "done");
+	const first = await invoke(fields);
+	const second = await invoke(fields);
+	check("session reproposal supersedes pending card", requestOf(first.details.id).state === "superseded");
+	await tap(second.details.id, "c");
+	check("not yet declines a session proposal", requestOf(second.details.id).state === "declined");
+	const retract = await invoke(fields);
+	check(
+		"requester retracts pending session proposal",
+		!(await invoke({ action: "retract", id: retract.details.id })).isError &&
+			requestOf(retract.details.id).state === "retracted",
+	);
+	check(
+		"closed session proposal cannot retract",
+		(await invoke({ action: "retract", id: retract.details.id })).isError === true,
+	);
+	const running = await invoke(fields);
+	store({ ...requestOf(running.details.id), state: "running", launchPid: process.pid });
+	await tap(running.details.id, "l");
+	check(
+		"running session launch tap reports already running",
+		lastCall("answerCallbackQuery").body.text.includes("already running"),
+	);
+	await tap(running.details.id, "c");
+	check(
+		"running session ignores taps and refuses replacement and retraction",
+		requestOf(running.details.id).state === "running" &&
+			lastCall("answerCallbackQuery").body.text.includes("running") &&
+			(await invoke(fields)).isError === true &&
+			(await invoke({ action: "retract", id: running.details.id })).isError === true,
+	);
+	store({ ...requestOf(running.details.id), state: "failed" });
+	await tap(running.details.id, "c");
+	check("failed session can be declined", requestOf(running.details.id).state === "declined");
+	const long = await invoke({ ...fields, prompt: "雪".repeat(5000) });
+	const document = called("sendDocument").find((call) => call.files?.document === `session-${long.details.id}.md`);
+	check(
+		"session document preserves the complete prompt before its card",
+		new TextDecoder().decode(document?.bytes.document) === "雪".repeat(5000) &&
+			api.calls.indexOf(document) < api.calls.findIndex((call) => call.body === cardOf(long.details.id)),
+	);
+	check(
+		"long session prompt arrives as document before card",
+		requestOf(long.details.id).document &&
+			called("sendDocument").some((call) => call.body.caption?.includes("Fresh session")) &&
+			!cardOf(long.details.id).text.includes("<pre>"),
+	);
+	store({ ...requestOf(long.details.id), at: Date.now() - 8 * 86400000 });
+	requester.heartbeat();
+	await waitState(long.details.id, "expired");
+	check("pending session proposal expires after seven days", requestOf(long.details.id).state === "expired");
+	const interrupted = await invoke(fields);
+	store({ ...requestOf(interrupted.details.id), state: "running", stateAt: Date.now() - 300001, launchPid: 99999999 });
+	requester.heartbeat();
+	await waitState(interrupted.details.id, "failed");
+	check(
+		"interrupted session launch without a tab settles failed",
+		requestOf(interrupted.details.id).state === "failed",
+	);
+	await tap(interrupted.details.id, "l");
+	await waitState(interrupted.details.id, "done");
+	store({ ...requestOf(interrupted.details.id), state: "running", stateAt: Date.now() - 300001, launchPid: 99999999 });
+	requester.heartbeat();
+	await waitState(interrupted.details.id, "done");
+	check(
+		"interrupted session launch recovers its opened tab",
+		requestOf(interrupted.details.id).state === "done" && requestOf(interrupted.details.id).tab === "fresh:7",
+	);
+	const routed = await invoke(fields);
+	for (const state of ["pending", "running", "failed", "done"]) {
+		store({ ...requestOf(routed.details.id), state, stateAt: Date.now() });
+		api.queued = [
+			{
+				update_id: ++sequence,
+				message: {
+					message_id: sequence,
+					chat: { id: CHAT },
+					text: `fresh reply ${state}`,
+					reply_to_message: { message_id: requestOf(routed.details.id).messageId },
+				},
+			},
+		];
+		await requester.pump(150);
+		await requester.pump(100);
+		check(
+			`text reply routes while session card is ${state}`,
+			requester.steers.some((steer) => steerText(steer).includes(`fresh reply ${state}`)) &&
+				requestOf(routed.details.id).state === state,
+		);
+	}
+	for (const outcome of ["retracted", "superseded", "expired"]) {
+		const failed = await invoke(fields);
+		store({ ...requestOf(failed.details.id), state: "failed" });
+		if (outcome === "retracted") await invoke({ action: "retract", id: failed.details.id });
+		if (outcome === "superseded") await invoke(fields);
+		if (outcome === "expired") {
+			store({ ...requestOf(failed.details.id), at: Date.now() - 8 * 86400000 });
+			requester.heartbeat();
+		}
+		await waitState(failed.details.id, outcome);
+		check(`failed session card supports ${outcome}`, requestOf(failed.details.id).state === outcome);
+	}
+	const reserved = join(sessionRoot, "github/clone.worktrees/reserved");
+	mkdirSync(reserved, { recursive: true });
+	check(
+		"session proposal refuses existing target path",
+		(await invoke({ ...worktreeFields, worktree: { ...worktreeFields.worktree, branch: "reserved" } })).isError ===
+			true,
+	);
+	const changed = await invoke({ ...worktreeFields, worktree: { ...worktreeFields.worktree, branch: "changed" } });
+	git("branch", "changed");
+	await tap(changed.details.id, "l");
+	await waitState(changed.details.id, "failed");
+	check(
+		"session launch rechecks a branch created after proposal",
+		requestOf(changed.details.id).state === "failed" &&
+			!existsSync(join(sessionRoot, "github/clone.worktrees/changed")),
+	);
+	const collision = await invoke(fields);
+	const collisionPath = join(clone, `.omp-session-${collision.details.id}.md`);
+	writeFileSync(collisionPath, "User content");
+	await tap(collision.details.id, "l");
+	await waitState(collision.details.id, "failed");
+	check(
+		"session launch preserves an existing prompt path",
+		readFileSync(collisionPath, "utf8") === "User content" && requestOf(collision.details.id).state === "failed",
+	);
+	const foreign = spawn("01a070f0-0000-0000-0000-000000000003", root);
+	await foreign.fire("session_start");
+	const forbidden = await foreign.tools
+		.get("notify_session")
+		.execute("foreign", { action: "retract", id: collision.details.id }, undefined, undefined, foreign.ctx);
+	check(
+		"another session cannot retract a session proposal",
+		forbidden.isError && requestOf(collision.details.id).state === "failed",
+	);
+	await foreign.fire("session_shutdown");
+	check(
+		"session retraction without an id explains the required proposal",
+		(await invoke({ action: "retract" })).content[0].text.includes("recorded session proposal"),
+	);
+	const unpairedPath = join(root, "notify-telegram.json");
+	const pairedConfig = readFileSync(unpairedPath, "utf8");
+	unlinkSync(unpairedPath);
+	const unpaired = spawn("01a070f0-0000-0000-0000-000000000005", root);
+	await unpaired.fire("session_start");
+	const noConfig = await unpaired.tools
+		.get("notify_session")
+		.execute("unpaired", fields, undefined, undefined, unpaired.ctx);
+	check(
+		"unpaired session proposal asks to pair Telegram",
+		noConfig.isError && noConfig.content[0].text.includes("Pair Telegram"),
+	);
+	writeFileSync(unpairedPath, pairedConfig);
+	await unpaired.fire("session_shutdown");
+
+	const damaged = await invoke(fields);
+	const valid = requestOf(damaged.details.id);
+	for (const [label, changes] of [
+		["unknown kind", { kind: "unknown" }],
+		["invalid base fields", { name: null }],
+		...["title", "prompt", "dir", "tmux", "tab"].map((key) => [`nontext ${key}`, { [key]: null }]),
+		["unknown state", { state: "unknown" }],
+		["invalid document flag", { document: null }],
+		["invalid creation flag", { created: null }],
+		["nonobject worktree", { worktree: "elsewhere" }],
+		["missing worktree", { worktree: undefined }],
+		...["clone", "base", "branch"].map((key) => [
+			`invalid worktree ${key}`,
+			{ worktree: { clone, base: "main", branch: "damaged", [key]: null } },
+		]),
+	]) {
+		store({ ...valid, ...changes });
+		await tap(valid.id, "l");
+		check(
+			`corrupt session card refuses ${label} without launching`,
+			lastCall("answerCallbackQuery").body.text.includes("closed") &&
+				requestOf(valid.id).state === (changes.state ?? valid.state),
+		);
+	}
+	store(valid);
+	await invoke({ action: "retract", id: valid.id });
+
+	const proposalsLock = join(requests, "proposals.lock");
+	const retractRace = await invoke(fields);
+	holdFreshLock(proposalsLock);
+	const retracting = invoke({ action: "retract", id: retractRace.details.id });
+	await settle(30);
+	store({ ...requestOf(retractRace.details.id), state: "running" });
+	unlinkSync(proposalsLock);
+	const racedRetraction = await retracting;
+	check(
+		"session retraction preserves an action claimed while it waited",
+		racedRetraction.isError &&
+			racedRetraction.content[0].text.includes("changed while retracting") &&
+			requestOf(retractRace.details.id).state === "running",
+	);
+	store({ ...requestOf(retractRace.details.id), state: "done" });
+
+	const delayedCard = Promise.withResolvers();
+	api.sendMessageGate = delayedCard.promise;
+	const delayedProposal = invoke({ ...fields, title: "Delayed fresh card" });
+	const cardDeadline = performance.now() + 2000;
+	while (
+		!called("sendMessage").some((call) => call.body.text.includes("Delayed fresh card")) &&
+		performance.now() < cardDeadline
+	)
+		await settle(10);
+	const delayedRequest = readdirSync(requests)
+		.filter((name) => name.endsWith(".json"))
+		.map((name) => JSON.parse(readFileSync(join(requests, name), "utf8")))
+		.find((request) => request.title === "Delayed fresh card");
+	store({ ...delayedRequest, state: "declined" });
+	api.sendMessageGate = null;
+	delayedCard.resolve();
+	const delayed = await delayedProposal;
+	await settle(100);
+	check(
+		"late session card delivery renders its settled state",
+		called("editMessageText").some(
+			(call) =>
+				call.body.message_id === delayed.details.card &&
+				call.body.text.includes("declined") &&
+				call.body.reply_markup.inline_keyboard.flat().every((button) => button.disabled),
+		),
+	);
+
+	for (const method of ["sendDocument", "sendMessage"]) {
+		const before = readdirSync(requests).filter((name) => name.endsWith(".json"));
+		api.failMethods = [method];
+		const unsent = await invoke({ ...fields, prompt: method === "sendDocument" ? "x".repeat(5000) : fields.prompt });
+		api.failMethods = [];
+		check(
+			`session proposal reports ${method} refusal without leaving an actionable request`,
+			unsent.isError &&
+				unsent.content[0].text.includes(
+					method === "sendDocument" ? "could not send the prompt" : "could not send the proposal card",
+				) &&
+				readdirSync(requests).filter((name) => name.endsWith(".json")).length === before.length,
+		);
+	}
+
+	const directoryFailure = await invoke(fields);
+	writeFileSync(failureFile, "");
+	await tap(directoryFailure.details.id, "l");
+	await waitState(directoryFailure.details.id, "failed");
+	rmSync(failureFile);
+	check(
+		"failed directory launch removes its private prompt",
+		requestOf(directoryFailure.details.id).error.includes("window refused") &&
+			!existsSync(join(clone, `.omp-session-${directoryFailure.details.id}.md`)),
+	);
+
+	const excludeFile = join(clone, ".git/info/exclude");
+	const excludeBackup = readFileSync(excludeFile, "utf8");
+	unlinkSync(excludeFile);
+	mkdirSync(excludeFile);
+	const exclusion = await invoke(fields);
+	await tap(exclusion.details.id, "l");
+	await waitState(exclusion.details.id, "failed");
+	rmSync(excludeFile, { recursive: true });
+	writeFileSync(excludeFile, excludeBackup);
+	check(
+		"session launch refuses an unexcludable prompt and removes it",
+		requestOf(exclusion.details.id).error.includes("Could not exclude") &&
+			!existsSync(join(clone, `.omp-session-${exclusion.details.id}.md`)),
+	);
+
+	for (const operation of ["worktree add", "worktree remove", "branch -D"]) {
+		const branch = `failure-${operation.replaceAll(" ", "-")}`;
+		const failedWorktree = await invoke({ ...worktreeFields, worktree: { ...worktreeFields.worktree, branch } });
+		writeFileSync(gitFailureFile, JSON.stringify([operation]));
+		writeFileSync(failureFile, "");
+		await tap(failedWorktree.details.id, "l");
+		await waitState(failedWorktree.details.id, "failed");
+		rmSync(gitFailureFile);
+		rmSync(failureFile);
+		const failedRequest = requestOf(failedWorktree.details.id);
+		check(
+			`session launch reports ${operation} failure with recovery details`,
+			failedRequest.state === "failed" &&
+				failedRequest.error.includes(
+					operation === "worktree add"
+						? "worktree add failed"
+						: operation === "worktree remove"
+							? "Worktree cleanup failed"
+							: "Branch cleanup failed",
+				),
+		);
+		if (existsSync(failedRequest.dir)) git("worktree", "remove", "--force", failedRequest.dir);
+		if (git("branch", "--list", branch)) git("branch", "-D", branch);
+	}
+
+	const unreadableRecovery = await invoke(fields);
+	store({
+		...requestOf(unreadableRecovery.details.id),
+		state: "running",
+		stateAt: Date.now() - 300001,
+		launchPid: 99999999,
+	});
+	writeFileSync(recoveryFailureFile, "");
+	requester.heartbeat();
+	await waitState(unreadableRecovery.details.id, "failed");
+	rmSync(recoveryFailureFile);
+	check(
+		"session recovery asks for tab inspection when tmux is unavailable",
+		requestOf(unreadableRecovery.details.id).error.includes("Inspect the tabs before retrying"),
+	);
+
+	const recoveryCleanup = await invoke({
+		...worktreeFields,
+		worktree: { ...worktreeFields.worktree, branch: "recovery-cleanup" },
+	});
+	const recoveryRequest = requestOf(recoveryCleanup.details.id);
+	git("worktree", "add", "-b", "recovery-cleanup", recoveryRequest.dir, "main");
+	store({ ...recoveryRequest, state: "running", created: true, stateAt: Date.now() - 300001, launchPid: 99999999 });
+	writeFileSync(gitFailureFile, JSON.stringify(["worktree remove"]));
+	requester.heartbeat();
+	await waitState(recoveryRequest.id, "failed");
+	rmSync(gitFailureFile);
+	check(
+		"interrupted session reports worktree cleanup failure",
+		requestOf(recoveryRequest.id).error.includes("Worktree cleanup failed") && existsSync(recoveryRequest.dir),
+	);
+	git("worktree", "remove", "--force", recoveryRequest.dir);
+	git("branch", "-D", "recovery-cleanup");
+
+	const contestedRecovery = await invoke(fields);
+	store({
+		...requestOf(contestedRecovery.details.id),
+		state: "running",
+		stateAt: Date.now() - 300001,
+		launchPid: 99999999,
+	});
+	holdFreshLock(proposalsLock);
+	requester.heartbeat();
+	await settle(30);
+	store({ ...requestOf(contestedRecovery.details.id), state: "done", tab: "other:9" });
+	unlinkSync(proposalsLock);
+	await settle(100);
+	check(
+		"session recovery preserves another holder's completed launch",
+		requestOf(contestedRecovery.details.id).state === "done" &&
+			requestOf(contestedRecovery.details.id).tab === "other:9",
+	);
+	const ended = await invoke(fields);
+	await requester.fire("session_shutdown");
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const holder = spawn("01a070f0-0000-0000-0000-000000000004", root);
+	await holder.fire("session_start");
+	holder.heartbeat();
+	for (const kind of ["session", "pr", "push", "launch"]) {
+		const stored = requestOf(ended.details.id);
+		const request =
+			kind === "session"
+				? stored
+				: kind === "pr"
+					? {
+							...stored,
+							kind,
+							owner: "account",
+							name: "project",
+							base: "main",
+							branch: "feature",
+							body: "Reviewed body",
+							sha: "a".repeat(40),
+							currentSha: "",
+							template: "",
+							url: "",
+							labels: [],
+							fork: false,
+							shared: false,
+						}
+					: kind === "push"
+						? {
+								...stored,
+								kind,
+								owner: "account",
+								name: "project",
+								worktree: clone,
+								remote: "origin",
+								remoteUrl: "https://github.com/account/project",
+								destination: "https://github.com/account/project",
+								branch: "feature",
+								sha: "a".repeat(40),
+								remoteSha: "b".repeat(40),
+								currentSha: "",
+								commits: [],
+								count: 1,
+								force: false,
+								shared: false,
+								next: "Review",
+							}
+						: {
+								...stored,
+								kind,
+								owner: "account",
+								name: "project",
+								slug: "fix",
+								problem: "Fix input",
+								doc: "Request",
+								docPath: "request.md",
+								branch: "",
+								tmuxWindow: 3,
+							};
+		store({ ...request, requester: holder.id });
+		await holder.fire("input");
+		await holder.tools
+			.get("notify_status")
+			.execute(
+				`wait-${kind}`,
+				{ summary: `Waiting for ${kind} decision.`, urgency: "green", effect: "none" },
+				undefined,
+				undefined,
+				holder.ctx,
+			);
+		await holder.fire("session_stop");
+		await settle(100);
+		const status = lastCall("sendMessage").body;
+		check(
+			`turn end names the pending ${kind} card and offers no close`,
+			status.text.includes(
+				kind === "session"
+					? `the fresh session card for ${stored.title}`
+					: `the ${kind === "pr" ? "PR" : kind} card for account/project`,
+			) && !(status.reply_markup?.inline_keyboard ?? []).flat().some((button) => button.text.startsWith("Close")),
+		);
+		store(request);
+		api.queued = [
+			{
+				update_id: ++sequence,
+				message: {
+					message_id: sequence,
+					chat: { id: CHAT },
+					text: `Offline ${kind} reply`,
+					reply_to_message: { message_id: stored.messageId },
+				},
+			},
+		];
+		await holder.pump(150);
+		check(
+			`ended requester holds a named ${kind} card reply`,
+			readdirSync(join(root, "notify-telegram/graph/pending", requester.id)).some((name) => {
+				const item = JSON.parse(readFileSync(join(root, "notify-telegram/graph/pending", requester.id, name), "utf8"));
+				return (
+					item.kind === "inbox" &&
+					item.summary.includes(`Offline ${kind} reply`) &&
+					item.summary.includes(
+						kind === "session"
+							? "fresh session proposal"
+							: kind === "pr"
+								? "PR proposal"
+								: kind === "push"
+									? "push proposal"
+									: "upstream launch request",
+					)
+				);
+			}),
+		);
+		store(stored);
+	}
+	api.queued = [
+		{
+			update_id: ++sequence,
+			callback_query: {
+				id: `fresh-${sequence}`,
+				data: `u:${ended.details.id}:c`,
+				from: { id: CHAT },
+				message: { message_id: requestOf(ended.details.id).messageId, chat: { id: CHAT } },
+			},
+		},
+	];
+	await holder.pump(250);
+	check(
+		"ended requester holds session outcome for resume",
+		requestOf(ended.details.id).state === "declined" &&
+			readdirSync(join(root, "notify-telegram/graph/pending", requester.id)).some((name) =>
+				readFileSync(join(root, "notify-telegram/graph/pending", requester.id, name), "utf8").includes(
+					ended.details.id,
+				),
+			),
+	);
+	await holder.fire("session_shutdown");
+	process.env.PATH = previousPath;
+	if (previousHome === undefined) delete process.env.HOME;
+	else process.env.HOME = previousHome;
+	if (previousTmux === undefined) delete process.env.TMUX;
+	else process.env.TMUX = previousTmux;
+	if (previousPane === undefined) delete process.env.TMUX_PANE;
+	else process.env.TMUX_PANE = previousPane;
+}
+
 heading("notify_pr");
 {
 	const proposalBin = join(root, "proposal-bin");
