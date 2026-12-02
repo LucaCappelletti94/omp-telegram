@@ -541,6 +541,229 @@ const singleQuestion = {
 	],
 };
 
+heading("review documents");
+{
+	const directory = join(root, "review-worktree");
+	mkdirSync(directory);
+	execFileSync("git", ["init", "-q", directory]);
+	writeFileSync(join(directory, ".git/info/exclude"), "# retained without trailing newline");
+	const nested = join(directory, "src");
+	mkdirSync(nested);
+	const review = spawn("01a06109-0000-0000-0000-000000000000", nested);
+	await review.fire("session_start");
+	const tool = review.tools.get("notify_review");
+	check("review document tool is registered", tool !== undefined);
+	if (!tool) throw new Error("notify_review is missing");
+	const send = (params, context = review.ctx) =>
+		tool.execute("review-document", { pr: "owner/repo#42", notes: [], ...params }, undefined, undefined, context);
+	const path = join(directory, "reviews/pr-42.md");
+	const approved = await send({ verdict: "Approve" });
+	check(
+		"Approve alone writes and sends its verdict",
+		approved.isError !== true && readFileSync(path, "utf8") === "Approve",
+	);
+	check(
+		"review result names the path and snippet delivery",
+		approved.content[0].text.includes(path) && approved.content[0].text.includes("snippet"),
+	);
+	check("review snippet uses Markdown language", lastCall("sendMessage").body.text.includes('language-md">Approve'));
+	const refused = await send({ verdict: "Approve", notes: [{ path: "src/lib.ts", line: 2, text: "Required fix." }] });
+	check("Approve with notes is refused", refused.isError === true && /defects/.test(refused.content[0].text));
+	check("Approve with summary is refused", (await send({ verdict: "Approve", summary: "Comment" })).isError === true);
+	check("Request changes without defects is refused", (await send({ verdict: "Request changes" })).isError === true);
+	const suggestion = "```ts\nreplacement\n```\n";
+	await send({
+		verdict: "Request changes",
+		notes: [{ path: "src/lib.ts", line: "2-4", text: "Preserve the value.", suggestion }],
+	});
+	const expected = `Request changes\n\n### src/lib.ts:2-4\nPreserve the value.\n\n\`\`\`\`suggestion\n${suggestion}\n\`\`\`\``;
+	check("Request changes preserves note locations and suggestions", readFileSync(path, "utf8") === expected);
+	await send({ verdict: "Request changes", summary: "The public API loses data." });
+	check(
+		"summary-only send-back is delivered",
+		readFileSync(path, "utf8") === "Request changes\n\nThe public API loses data.",
+	);
+	const exclude = readFileSync(join(directory, ".git/info/exclude"), "utf8");
+	check(
+		"repeated reviews add the exclude line once",
+		exclude.split("\n").filter((line) => line === "/reviews/").length === 1,
+	);
+	check(
+		"review exclude preserves existing entries",
+		exclude.startsWith("# retained without trailing newline\n/reviews/\n"),
+	);
+	check(
+		"review outside git is refused",
+		(await send({ verdict: "Approve" }, { ...review.ctx, cwd: root })).isError === true,
+	);
+	const oversized = await send({ verdict: "Request changes", summary: "Required fix. ".repeat(400) });
+	check(
+		"oversize review is delivered as a document",
+		oversized.isError !== true &&
+			oversized.content[0].text.includes("document") &&
+			lastCall("sendDocument") !== undefined,
+	);
+	check(
+		"review document upload preserves the saved bytes",
+		Buffer.from(lastCall("sendDocument").bytes.f0).toString("utf8") === readFileSync(path, "utf8"),
+	);
+	execFileSync("git", [
+		"-C",
+		directory,
+		"-c",
+		"user.name=Test",
+		"-c",
+		"user.email=test@example.com",
+		"-c",
+		"commit.gpgsign=false",
+		"commit",
+		"--allow-empty",
+		"-qm",
+		"Fixture",
+	]);
+	const linked = join(root, "review-linked");
+	execFileSync("git", ["-C", directory, "worktree", "add", "--detach", linked], { stdio: "pipe" });
+	await send({ verdict: "Approve" }, { ...review.ctx, cwd: linked });
+	check(
+		"linked worktree review uses its own top level",
+		readFileSync(join(linked, "reviews/pr-42.md"), "utf8") === "Approve",
+	);
+	check(
+		"linked worktree shares the common exclude without duplication",
+		readFileSync(join(directory, ".git/info/exclude"), "utf8") === exclude,
+	);
+	api.failMethods = ["sendDocument"];
+	const rejected = await send({ verdict: "Request changes", summary: "Defect. ".repeat(600) });
+	api.failMethods = [];
+	check(
+		"rejected review upload reports the retained path",
+		rejected.isError === true && rejected.content[0].text.includes(path) && existsSync(path),
+	);
+	await send({
+		verdict: "Request changes",
+		notes: [{ path: "src/lib.ts", line: 7, text: "Restore the missing value." }],
+	});
+	check(
+		"numeric review locations retain the required defect",
+		readFileSync(path, "utf8") === "Request changes\n\n### src/lib.ts:7\nRestore the missing value.",
+	);
+	const savedReview = readFileSync(path, "utf8");
+	const sendsBeforeInvalid = called("sendMessage").length;
+	const invalidReference = await send({ pr: "repo#42", verdict: "Approve" });
+	check(
+		"invalid review reference leaves the saved review and chat untouched",
+		invalidReference.isError === true &&
+			/owner\/repo#N/.test(invalidReference.content[0].text) &&
+			readFileSync(path, "utf8") === savedReview &&
+			called("sendMessage").length === sendsBeforeInvalid,
+	);
+	for (const [label, note] of [
+		["blank path", { path: " " }],
+		["multiline path", { path: "src/lib.ts\nanother.ts" }],
+		["blank defect", { text: " " }],
+		["zero line", { line: 0 }],
+		["fractional line", { line: 1.5 }],
+		["unsafe line", { line: Number.MAX_SAFE_INTEGER + 1 }],
+		["malformed range", { line: "2-x" }],
+		["descending range", { line: "4-2" }],
+		["unsafe range", { line: "1-9007199254740992" }],
+	]) {
+		const invalid = await send({
+			verdict: "Request changes",
+			notes: [{ path: "src/lib.ts", line: 1, text: "Required defect.", ...note }],
+		});
+		check(
+			`review rejects ${label} without overwriting or sending`,
+			invalid.isError === true &&
+				/Correct the note/.test(invalid.content[0].text) &&
+				readFileSync(path, "utf8") === savedReview &&
+				called("sendMessage").length === sendsBeforeInvalid,
+		);
+	}
+	const excludeFile = join(directory, ".git/info/exclude");
+	unlinkSync(excludeFile);
+	await send({ verdict: "Approve" });
+	check("review creates a missing exclude file before delivery", readFileSync(excludeFile, "utf8") === "/reviews/\n");
+	const beforeStorageFailure = called("sendMessage").length;
+	for (const [operation, code] of [
+		["readFileSync", "EACCES"],
+		["writeFileSync", "ENOSPC"],
+	]) {
+		writeFileSync(excludeFile, "# preserved\n");
+		const original = fs[operation];
+		fs[operation] = (target, ...args) => {
+			if (String(target) === excludeFile) throw Object.assign(new Error(code), { code });
+			return original(target, ...args);
+		};
+		syncBuiltinESMExports();
+		let failure;
+		try {
+			failure = await send({ verdict: "Request changes", summary: "Must not replace approval." });
+		} finally {
+			fs[operation] = original;
+			syncBuiltinESMExports();
+		}
+		check(
+			`review refuses ${code} on exclusion without overwriting or sending`,
+			failure.isError === true &&
+				failure.content[0].text.includes("Cannot update") &&
+				readFileSync(excludeFile, "utf8") === "# preserved\n" &&
+				readFileSync(path, "utf8") === "Approve" &&
+				called("sendMessage").length === beforeStorageFailure,
+		);
+	}
+	const gitBin = join(root, "review-git-bin");
+	mkdirSync(gitBin);
+	const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+	writeFileSync(
+		join(gitBin, "git"),
+		`#!/bin/sh\ncase "$*" in *--git-common-dir*) echo 'git metadata unavailable' >&2; exit 1 ;; esac\nexec "${realGit}" "$@"\n`,
+		{ mode: 0o755 },
+	);
+	const originalPath = process.env.PATH;
+	process.env.PATH = `${gitBin}:${originalPath}`;
+	let missingCommon;
+	try {
+		missingCommon = await send({ verdict: "Request changes", summary: "Must not replace approval." });
+	} finally {
+		process.env.PATH = originalPath;
+	}
+	check(
+		"unavailable common git metadata preserves the review and sends nothing",
+		missingCommon.isError === true &&
+			/common git directory/.test(missingCommon.content[0].text) &&
+			readFileSync(path, "utf8") === "Approve" &&
+			called("sendMessage").length === beforeStorageFailure,
+	);
+	const configPath = join(root, "notify-telegram.json");
+	const savedConfig = readFileSync(configPath, "utf8");
+	writeFileSync(configPath, "");
+	const unconfigured = spawn("01a06110-0000-0000-0000-000000000000", nested);
+	try {
+		await unconfigured.fire("session_start");
+	} finally {
+		writeFileSync(configPath, savedConfig);
+	}
+	const noTelegram = await unconfigured.tools
+		.get("notify_review")
+		.execute(
+			"review-without-telegram",
+			{ pr: "owner/repo#42", verdict: "Approve", notes: [] },
+			undefined,
+			undefined,
+			unconfigured.ctx,
+		);
+	check(
+		"unconfigured review refuses delivery without changing the saved file",
+		noTelegram.isError === true &&
+			/Configure Telegram/.test(noTelegram.content[0].text) &&
+			readFileSync(path, "utf8") === "Approve" &&
+			called("sendMessage").length === beforeStorageFailure,
+	);
+	await unconfigured.fire("session_shutdown");
+	await review.fire("session_shutdown");
+}
+
 // ---------------------------------------------------------------- registration
 heading("registration and startup");
 const one = spawn("01a03406-6e80-75e3-8321-3c2a242a59b6", "/home/dev/work/subql");
