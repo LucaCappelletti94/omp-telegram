@@ -16,6 +16,7 @@ import {
 	packRows,
 	parsedLength,
 	plainStamps,
+	preparedPrUrl,
 	relativeTime,
 	stanceOf,
 	TELEGRAM_TEXT_MAX,
@@ -30,6 +31,46 @@ const check = (label, ok) => {
 	console.log(`${ok ? "PASS" : "FAIL"}  ${label}`);
 	if (!ok) fails++;
 };
+
+heading("prepared PR URLs");
+{
+	const fields = {
+		repo: "owner/repo",
+		base: "release/1",
+		head: "fork:fix/a",
+		title: "Fix & test",
+		body: "a\n```md\n雪",
+		labels: ["bug", "needs review"],
+	};
+	const prepared = preparedPrUrl(fields);
+	const parsed = new URL(prepared.url);
+	check(
+		"prepared PR URL encodes refs and preserves title body and labels",
+		parsed.pathname === "/owner/repo/compare/release%2F1...fork%3Afix%2Fa" &&
+			parsed.searchParams.get("body") === fields.body &&
+			parsed.searchParams.get("title") === fields.title &&
+			parsed.searchParams.get("labels") === "bug,needs review" &&
+			parsed.searchParams.get("quick_pull") === "1" &&
+			!prepared.pasteBody,
+	);
+	const empty = preparedPrUrl({ ...fields, body: "", labels: [] });
+	const overhead = empty.url.length;
+	check(
+		"prepared PR URL retains body at exactly 6000 characters",
+		!preparedPrUrl({ ...fields, labels: [], body: "a".repeat(6000 - overhead) }).pasteBody,
+	);
+	const long = preparedPrUrl({ ...fields, labels: [], body: "a".repeat(6001 - overhead) });
+	check(
+		"prepared PR URL drops only body above 6000 characters",
+		long.pasteBody &&
+			!new URL(long.url).searchParams.has("body") &&
+			new URL(long.url).searchParams.get("title") === fields.title,
+	);
+	check(
+		"prepared PR URL measures encoded Unicode length",
+		preparedPrUrl({ ...fields, body: "雪".repeat(700) }).pasteBody,
+	);
+}
 
 heading("markdown to telegram html");
 check("bold, italic and strikethrough render", toTelegramHtml("**b** *i* ~~s~~") === "<b>b</b> <i>i</i> <s>s</s>");

@@ -325,6 +325,12 @@ Date.now = () => baseNow() + clockSkew;
 const jump = (ms) => {
 	clockSkew += ms;
 };
+/** Creates a lock file whose age the skewed clock reads as fresh, so the extension waits on it instead of breaking it. */
+const holdFreshLock = (path) => {
+	writeFileSync(path, "");
+	const now = Date.now() / 1000;
+	utimesSync(path, now, now);
+};
 const called = (method) => api.calls.filter((c) => c.method === method);
 /** What the user wrote in a steered message, which follows the reference block a reply carries. */
 const steerText = (steer) => (typeof steer?.text === "string" ? steer.text : (steer?.text?.at(-1)?.text ?? ""));
@@ -420,7 +426,7 @@ const deadPid = await new Promise((resolve) => {
 const killProcessOf = (id) =>
 	writeFileSync(join(sessionsDir, `${id}.json`), JSON.stringify({ ...record(id), pid: deadPid }));
 
-const spawn = (id, cwd, title = "") => {
+const spawn = (id, cwd, title = "", extension = mod) => {
 	if (process.env.PATH.split(":").find((dir) => existsSync(join(dir, "busctl"))) !== systemdBin)
 		throw new Error("Every fixture must resolve busctl to the suite stub");
 	const handlers = new Map();
@@ -469,7 +475,7 @@ const spawn = (id, cwd, title = "") => {
 			aborts += 1;
 		},
 	};
-	mod.default(pi);
+	extension.default(pi);
 	return {
 		get id() {
 			return current;
@@ -11991,6 +11997,857 @@ check(
 	"a fresh temp and the session record survive the sweep",
 	existsSync(freshTmp) && existsSync(join(sessionsDir, `${sweeper.id}.json`)),
 );
+
+heading("notify_pr");
+{
+	const proposalBin = join(root, "proposal-bin");
+	mkdirSync(proposalBin);
+	const remoteFile = join(root, "proposal-remote.json");
+	const commandsFile = join(root, "proposal-commands.jsonl");
+	const remote = {
+		sha: "a".repeat(40),
+		open: [],
+		labels: ["bug", "maybe backport"],
+		fork: false,
+		templates: [".github/PULL_REQUEST_TEMPLATE.md"],
+		login: "account",
+		createError: "",
+		missing: false,
+		branchMissing: false,
+	};
+	const saveRemote = () => writeFileSync(remoteFile, JSON.stringify(remote));
+	saveRemote();
+	writeFileSync(commandsFile, "");
+	writeFileSync(
+		join(proposalBin, "gh"),
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const remote = JSON.parse(fs.readFileSync(${JSON.stringify(remoteFile)}, "utf8"));
+fs.appendFileSync(${JSON.stringify(commandsFile)}, JSON.stringify(args) + "\\n");
+const send = value => console.log(JSON.stringify(value));
+if (remote.malformed === args[0] + ":" + args[1]) { console.log("{"); process.exit(0); }
+if (remote.swap?.command === args[0]) fs.writeFileSync(remote.swap.path, JSON.stringify(remote.swap.record));
+if (args[0] === "api" && args[1] === "user") {
+ if (remote.loginFailure) { console.error("not authenticated"); process.exit(1); }
+ console.log(remote.login);
+}
+else if (args[0] === "api" && args[1].includes("/branches/")) {
+ if (remote.branchMissing) process.exit(1);
+ send({ commit: { sha: remote.sha } });
+} else if (args[0] === "api" && args[1].includes("/forks")) {
+ send([remote.forks ?? [{ full_name: "account/renamed-project", owner: { login: "account" } }]]);
+} else if (args[0] === "api" && args[1].includes("/contents")) {
+ const folder = args[1].split("/contents")[1].replace(/^\\//, "");
+ send(remote.templates.filter(path => path.startsWith(folder ? folder + "/" : "")).map(path => {
+  const suffix = path.slice(folder ? folder.length + 1 : 0), name = suffix.split("/")[0];
+  return { name, path: (folder ? folder + "/" : "") + name, type: suffix.includes("/") ? "dir" : "file" };
+ }));
+} else if (args[0] === "api" && args[1] === "graphql") {
+ send({ data: { w0: { pullRequest: { state: "OPEN", headRefOid: remote.sha, isDraft: false, mergeable: "MERGEABLE", reviews: { nodes: [] }, commits: { nodes: [] } } } } });
+} else if (args[0] === "api" && args[1].startsWith("repos/")) {
+ if (remote.missing) process.exit(1);
+ send({ fork: remote.fork, default_branch: "main", source: remote.source });
+} else if (args[0] === "label") send(remote.labels.map(name => ({ name })));
+else if (args[0] === "pr" && args[1] === "list") {
+ if (remote.listFailure) { console.error("GitHub is unavailable"); process.exit(1); }
+ send(Array.isArray(remote.open) ? remote.open.map(pr => ({ headRepositoryOwner: { login: "account" }, ...pr })) : remote.open);
+}
+else if (args[0] === "pr" && args[1] === "create") {
+ if (remote.createError) { console.error(remote.createError); process.exit(1); }
+ fs.writeFileSync(${JSON.stringify(join(root, "proposal-body.md"))}, fs.readFileSync(args[args.indexOf("--body-file") + 1]));
+ console.log(remote.createOutput ?? "https://github.com/account/project/pull/42");
+} else process.exit(2);
+`,
+		{ mode: 0o755 },
+	);
+	const oldPath = process.env.PATH;
+	process.env.PATH = `${proposalBin}:${oldPath}`;
+	writeConfig({ github: { ownOwners: ["team"] } });
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const requester = spawn("01a070e0-0000-0000-0000-000000000001", root);
+	await requester.fire("session_start");
+	requester.heartbeat();
+	await settle(100);
+	const invoke = (params) =>
+		requester.tools.get("notify_pr").execute("proposal", params, undefined, undefined, requester.ctx);
+	const fields = {
+		repo: "account/project",
+		base: "main",
+		head: "feature",
+		title: "Handle quoted input",
+		body: "Preserve ``` fences and 雪.\n",
+		labels: ["bug"],
+	};
+	const requests = join(root, "notify-telegram/graph/requests");
+	const requestOf = (id) => JSON.parse(readFileSync(join(requests, `${id}.json`), "utf8"));
+	const commandLog = () =>
+		readFileSync(commandsFile, "utf8")
+			.trim()
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line));
+	let sequence = 8_100_000;
+	const tap = async (id, action) => {
+		api.queued = [
+			{
+				update_id: ++sequence,
+				callback_query: {
+					id: `proposal-${sequence}`,
+					data: `u:${id}:${action}`,
+					from: { id: CHAT },
+					message: { message_id: requestOf(id).messageId, chat: { id: CHAT } },
+				},
+			},
+		];
+		await requester.pump(300);
+		await requester.pump(100);
+	};
+	const waitState = async (id, state) => {
+		const deadline = performance.now() + 4000;
+		while (requestOf(id).state !== state && performance.now() < deadline) await settle(30);
+		return requestOf(id);
+	};
+	const cardOf = (id) =>
+		called("sendMessage").find((call) => (JSON.stringify(call.body.reply_markup) ?? "").includes(`u:${id}:`))?.body;
+	const lastEdit = (id) =>
+		called("editMessageText")
+			.filter((call) => call.body.message_id === requestOf(id).messageId)
+			.at(-1)?.body;
+	check("notify_pr registers a strict proposal tool", requester.tools.get("notify_pr")?.strict === true);
+	const proposed = await invoke(fields);
+	const id = proposed.details.id;
+	check(
+		"PR proposal remains pending without creating a PR",
+		requestOf(id).state === "pending" &&
+			!commandLog().some((args) => args[1] === "create") &&
+			proposed.content[0].text.includes("Nothing opened"),
+	);
+	check(
+		"PR card names remote sha template and copyable body",
+		cardOf(id).text.includes("aaaaaaa") &&
+			cardOf(id).text.includes(".github/PULL_REQUEST_TEMPLATE.md") &&
+			cardOf(id).text.includes("<pre>") &&
+			cardOf(id).text.includes("```") &&
+			!cardOf(id).text.includes("SHARED REPO"),
+	);
+	check(
+		"PR callbacks fit Telegram's 64-byte limit",
+		cardOf(id)
+			.reply_markup.inline_keyboard.flat()
+			.every((button) => Buffer.byteLength(button.callback_data) <= 64),
+	);
+	await tap(id, "l");
+	await waitState(id, "done");
+	check(
+		"PR open tap creates the vetted body with explicit repository base head and labels",
+		requestOf(id).state === "done" &&
+			readFileSync(join(root, "proposal-body.md"), "utf8") === fields.body &&
+			commandLog().some(
+				(args) =>
+					args[1] === "create" &&
+					args.includes("--repo") &&
+					args.includes("--base") &&
+					args.includes("--head") &&
+					args.includes("--label"),
+			),
+	);
+	await settle(150);
+	check(
+		"PR success adds a requester watch and shows its link",
+		readdirSync(join(root, "notify-telegram/graph/watches", requester.id)).length > 0 &&
+			lastEdit(id)?.text.includes("/pull/42"),
+	);
+	await tap(id, "l");
+	check("closed PR card answers with its state", lastCall("answerCallbackQuery").body.text.includes("done"));
+	const shared = await invoke({ ...fields, repo: "other/project", head: "account:feature" });
+	check(
+		"shared repository card warns whose name goes public",
+		cardOf(shared.details.id).text.includes("SHARED REPO") && cardOf(shared.details.id).text.includes("public under"),
+	);
+	check(
+		"fork head lookup follows the fork's actual repository name",
+		commandLog().some((args) => args[1] === "repos/account/renamed-project/branches/feature"),
+	);
+	check(
+		"fork duplicate lookup passes an unqualified branch to gh",
+		commandLog()
+			.filter((args) => args[1] === "list")
+			.every((args) => !args[args.indexOf("--head") + 1].includes(":")),
+	);
+	await tap(shared.details.id, "c");
+	check("Not yet declines the proposal", requestOf(shared.details.id).state === "declined");
+	const ownTeam = await invoke({ ...fields, repo: "team/project" });
+	check("configured owners count as own repositories", !cardOf(ownTeam.details.id).text.includes("SHARED REPO"));
+	const superseding = await invoke({ ...fields, repo: "team/project" });
+	check(
+		"second proposal supersedes a pending card",
+		requestOf(ownTeam.details.id).state === "superseded" && requestOf(superseding.details.id).state === "pending",
+	);
+	remote.sha = "b".repeat(40);
+	saveRemote();
+	await tap(superseding.details.id, "l");
+	check(
+		"moved remote head closes stale with both shas",
+		requestOf(superseding.details.id).state === "stale" &&
+			lastEdit(superseding.details.id)?.text.includes("aaaaaaa") &&
+			lastEdit(superseding.details.id)?.text.includes("bbbbbbb"),
+	);
+	remote.sha = "a".repeat(40);
+	saveRemote();
+	const duplicate = await invoke({ ...fields, head: "existing" });
+	remote.open = [{ number: 7, url: "https://github.com/account/project/pull/7" }];
+	saveRemote();
+	await tap(duplicate.details.id, "l");
+	check(
+		"PR found during recheck settles done without another create",
+		requestOf(duplicate.details.id).state === "done" &&
+			requestOf(duplicate.details.id).url.endsWith("/7") &&
+			commandLog().filter((args) => args[1] === "create").length === 1,
+	);
+	check("proposal refuses an already open PR and names it", (await invoke(fields)).content[0].text.includes("/pull/7"));
+	remote.open = [];
+	remote.missing = true;
+	saveRemote();
+	check("proposal refuses a missing repository", (await invoke(fields)).isError === true);
+	remote.missing = false;
+	remote.branchMissing = true;
+	saveRemote();
+	check("proposal refuses an unpushed head", (await invoke(fields)).isError === true);
+	remote.branchMissing = false;
+	saveRemote();
+	const badLabel = await invoke({ ...fields, labels: ["absent"] });
+	check(
+		"proposal refuses unknown labels and names valid labels",
+		badLabel.isError && badLabel.content[0].text.includes("maybe backport"),
+	);
+	const failed = await invoke({ ...fields, head: "retry" });
+	remote.createError = "permission denied";
+	saveRemote();
+	await tap(failed.details.id, "l");
+	await waitState(failed.details.id, "failed");
+	check(
+		"PR create failure retains retry buttons and names error",
+		requestOf(failed.details.id).state === "failed" &&
+			lastEdit(failed.details.id)?.text.includes("permission denied") &&
+			lastEdit(failed.details.id)?.reply_markup.inline_keyboard.flat().length === 2,
+	);
+	remote.createError = "";
+	saveRemote();
+	await tap(failed.details.id, "l");
+	await waitState(failed.details.id, "done");
+	check("failed PR proposal retries to done", requestOf(failed.details.id).state === "done");
+	const retracted = await invoke({ ...fields, head: "retract" });
+	check(
+		"requester retracts pending proposal",
+		!(await invoke({ action: "retract", id: retracted.details.id })).isError &&
+			requestOf(retracted.details.id).state === "retracted",
+	);
+	check("closed proposal cannot retract", (await invoke({ action: "retract", id })).isError === true);
+	const running = await invoke({ ...fields, head: "running" });
+	writeFileSync(
+		join(requests, `${running.details.id}.json`),
+		JSON.stringify({ ...requestOf(running.details.id), state: "running", stateAt: Date.now(), launchPid: process.pid }),
+	);
+	await tap(running.details.id, "l");
+	check(
+		"running PR action tap reports already running",
+		lastCall("answerCallbackQuery").body.text.includes("already running"),
+	);
+	await tap(running.details.id, "c");
+	check(
+		"running PR ignores Not yet and refuses replacement and retract",
+		requestOf(running.details.id).state === "running" &&
+			(await invoke({ ...fields, head: "running" })).isError &&
+			(await invoke({ action: "retract", id: running.details.id })).isError,
+	);
+	writeFileSync(
+		join(requests, `${running.details.id}.json`),
+		JSON.stringify({ ...requestOf(running.details.id), stateAt: Date.now() - 300_001, launchPid: 99999999 }),
+	);
+	requester.heartbeat();
+	await waitState(running.details.id, "failed");
+	check(
+		"interrupted PR action rechecks and settles failed when no PR exists",
+		requestOf(running.details.id).state === "failed",
+	);
+	const expired = await invoke({ ...fields, head: "expiry" });
+	writeFileSync(
+		join(requests, `${expired.details.id}.json`),
+		JSON.stringify({ ...requestOf(expired.details.id), at: Date.now() - 8 * 86400_000 }),
+	);
+	requester.heartbeat();
+	await waitState(expired.details.id, "expired");
+	check("PR proposal expires after seven days", requestOf(expired.details.id).state === "expired");
+	const large = await invoke({ ...fields, head: "large", body: "雪".repeat(5000) });
+	const uploaded = called("sendDocument").find((call) => call.files?.document === `pr-${large.details.id}.md`);
+	check(
+		"large PR body is delivered as a document before its card",
+		uploaded !== undefined &&
+			new TextDecoder().decode(uploaded.bytes.document) === "雪".repeat(5000) &&
+			api.calls.indexOf(uploaded) < api.calls.findIndex((call) => call.body === cardOf(large.details.id)) &&
+			cardOf(large.details.id).text.includes("document") &&
+			cardOf(large.details.id).text.includes("Paste"),
+	);
+	check(
+		"GitHub login is cached across proposals",
+		commandLog().filter((args) => args[0] === "api" && args[1] === "user").length === 1,
+	);
+	remote.templates = ["docs/pull_request_template/bug.md"];
+	remote.fork = true;
+	saveRemote();
+	const directory = await invoke({ ...fields, head: "template-directory" });
+	check(
+		"PR card detects template directories and fork destinations",
+		cardOf(directory.details.id).text.includes("docs/pull_request_template/bug.md") &&
+			cardOf(directory.details.id).text.includes("(fork)"),
+	);
+	remote.fork = false;
+	remote.createError = "retry me";
+	saveRemote();
+	for (const outcome of ["declined", "retracted", "superseded", "stale", "done", "expired"]) {
+		const proposal = await invoke({ ...fields, head: `failed-${outcome}` });
+		await tap(proposal.details.id, "l");
+		await waitState(proposal.details.id, "failed");
+		remote.createError = "";
+		saveRemote();
+		if (outcome === "declined") await tap(proposal.details.id, "c");
+		if (outcome === "retracted") await invoke({ action: "retract", id: proposal.details.id });
+		if (outcome === "superseded") await invoke({ ...fields, head: `failed-${outcome}` });
+		if (outcome === "stale") {
+			remote.sha = "c".repeat(40);
+			saveRemote();
+			await tap(proposal.details.id, "l");
+			remote.sha = "a".repeat(40);
+			saveRemote();
+		}
+		if (outcome === "done") {
+			remote.open = [{ number: 9, url: "https://github.com/account/project/pull/9" }];
+			saveRemote();
+			await tap(proposal.details.id, "l");
+			remote.open = [];
+			saveRemote();
+		}
+		if (outcome === "expired") {
+			writeFileSync(
+				join(requests, `${proposal.details.id}.json`),
+				JSON.stringify({ ...requestOf(proposal.details.id), at: Date.now() - 8 * 86400_000 }),
+			);
+			requester.heartbeat();
+		}
+		await waitState(proposal.details.id, outcome);
+		check(`failed PR card supports ${outcome}`, requestOf(proposal.details.id).state === outcome);
+		remote.createError = "retry me";
+		saveRemote();
+	}
+	remote.createError = "";
+	saveRemote();
+	const interruptedDone = await invoke({ ...fields, head: "interrupted-done" });
+	writeFileSync(
+		join(requests, `${interruptedDone.details.id}.json`),
+		JSON.stringify({
+			...requestOf(interruptedDone.details.id),
+			state: "running",
+			stateAt: Date.now() - 300_001,
+			launchPid: 99999999,
+		}),
+	);
+	remote.open = [{ number: 10, url: "https://github.com/account/project/pull/10" }];
+	saveRemote();
+	requester.heartbeat();
+	await waitState(interruptedDone.details.id, "done");
+	check(
+		"interrupted PR action finds the opened PR and watches it",
+		requestOf(interruptedDone.details.id).url.endsWith("/10"),
+	);
+	remote.open = [];
+	saveRemote();
+	const routed = await invoke({ ...fields, head: "replies" });
+	for (const state of ["pending", "running", "failed", "done"]) {
+		writeFileSync(
+			join(requests, `${routed.details.id}.json`),
+			JSON.stringify({ ...requestOf(routed.details.id), state, stateAt: Date.now() }),
+		);
+		api.queued = [
+			{
+				update_id: ++sequence,
+				message: {
+					message_id: sequence,
+					chat: { id: CHAT },
+					text: `proposal reply ${state}`,
+					reply_to_message: { message_id: requestOf(routed.details.id).messageId },
+				},
+			},
+		];
+		await requester.pump(150);
+		await requester.pump(150);
+		check(
+			`text reply routes to requester while PR card is ${state}`,
+			requester.steers.some((steer) => steerText(steer).includes(`proposal reply ${state}`)) &&
+				requestOf(routed.details.id).state === state,
+		);
+	}
+	const sendsBeforeInvalid = called("sendMessage").length;
+	const commandsBeforeInvalid = commandLog().length;
+	for (const [label, change, message] of [
+		["unknown action", { action: "publish" }, "Use action propose or retract"],
+		["missing repository", { repo: undefined }, "Pass repo as owner/name"],
+		["malformed repository", { repo: "owner/name/extra" }, "Pass repo as owner/name"],
+		["missing base", { base: "" }, "Supply base, head, title"],
+		["missing head", { head: "" }, "Supply base, head, title"],
+		["missing title", { title: "" }, "Supply base, head, title"],
+		["missing body", { body: undefined }, "Supply base, head, title"],
+		["blank body", { body: " \n" }, "Supply base, head, title"],
+		["non-array labels", { labels: "bug" }, "Supply labels as an array"],
+		["non-string label", { labels: [7] }, "Supply labels as an array"],
+		["empty label", { labels: [" "] }, "Supply labels as an array"],
+		["flag-shaped base", { base: "--help" }, "Use valid branch names"],
+		["invalid head characters", { head: "bad head" }, "Use valid branch names"],
+		["qualified base", { base: "owner:main" }, "Use valid branch names"],
+		["multiply qualified head", { head: "owner:other:branch" }, "Use valid branch names"],
+	]) {
+		const refused = await invoke({ ...fields, ...change });
+		check(
+			`PR proposal refuses ${label} with corrective guidance`,
+			refused.isError && refused.content[0].text.includes(message),
+		);
+	}
+	check(
+		"invalid PR inputs contact neither GitHub nor Telegram",
+		sendsBeforeInvalid === called("sendMessage").length && commandsBeforeInvalid === commandLog().length,
+	);
+	for (const unknownId of [undefined, "missing-proposal"]) {
+		const refused = await invoke({ action: "retract", id: unknownId });
+		check(
+			"PR retract requires a recorded proposal id",
+			refused.isError && refused.content[0].text.includes("Pass the id"),
+		);
+	}
+	const stored = await invoke({ ...fields, head: "corrupt-card" });
+	const storedPath = join(requests, `${stored.details.id}.json`);
+	const storedRequest = requestOf(stored.details.id);
+	const createsBeforeCorruption = commandLog().filter((args) => args[1] === "create").length;
+	for (const [label, change] of [
+		["missing message head", { head: undefined }],
+		["missing common owner", { owner: 7 }],
+		["invalid proposal title", { title: 7 }],
+		["invalid proposal state", { state: "invented" }],
+		["non-array labels", { labels: null }],
+		["non-string label", { labels: [7] }],
+		["invalid fork flag", { fork: null }],
+		["invalid shared flag", { shared: null }],
+		["invalid document flag", { document: null }],
+		["invalid launch-specific slug", { kind: "launch", slug: 7 }],
+	]) {
+		writeFileSync(storedPath, JSON.stringify({ ...storedRequest, ...change }));
+		await tap(stored.details.id, "l");
+		check(
+			`corrupt request with ${label} cannot open a PR`,
+			lastCall("answerCallbackQuery").body.text.includes("closed") &&
+				commandLog().filter((args) => args[1] === "create").length === createsBeforeCorruption,
+		);
+	}
+	const launchRecord = {
+		...storedRequest,
+		kind: "launch",
+		slug: "valid",
+		problem: "problem",
+		doc: "request",
+		docPath: "request.md",
+		tmux: "",
+		tab: "",
+		tmuxWindow: null,
+	};
+	writeFileSync(storedPath, JSON.stringify(launchRecord));
+	const wrongKind = await invoke({ action: "retract", id: stored.details.id });
+	check(
+		"PR retract leaves a launch card untouched",
+		wrongKind.isError &&
+			wrongKind.content[0].text.includes("Pass the id") &&
+			requestOf(stored.details.id).state === "pending",
+	);
+	writeFileSync(storedPath, JSON.stringify(storedRequest));
+	await tap(stored.details.id, "unknown");
+	check(
+		"unknown PR card action leaves approval pending",
+		lastCall("answerCallbackQuery").body.text === "Unknown proposal action." &&
+			requestOf(stored.details.id).state === "pending",
+	);
+
+	remote.malformed = "api:repos/account/project";
+	saveRemote();
+	const malformed = await invoke(fields);
+	check(
+		"malformed GitHub response refuses the proposal with retry guidance",
+		malformed.isError &&
+			malformed.content[0].text.includes("unreadable data") &&
+			malformed.content[0].text.includes("propose again"),
+	);
+	delete remote.malformed;
+	remote.fork = null;
+	saveRemote();
+	const missingMetadata = await invoke(fields);
+	check(
+		"missing repository metadata refuses a proposal",
+		missingMetadata.isError && missingMetadata.content[0].text.includes("did not find that repository"),
+	);
+	remote.fork = false;
+	for (const invalidSha of ["", "not-a-commit"]) {
+		remote.sha = invalidSha;
+		saveRemote();
+		const missingHead = await invoke(fields);
+		check(
+			"invalid remote head asks for a pushed branch",
+			missingHead.isError && missingHead.content[0].text.includes("Push it before proposing"),
+		);
+	}
+	remote.sha = "a".repeat(40);
+	for (const invalidList of [
+		{ error: "bad response" },
+		[{ url: "not-a-pr" }],
+		[{ url: "https://github.com/account/project/pull/3", headRepositoryOwner: null }],
+	]) {
+		remote.open = invalidList;
+		saveRemote();
+		const unreadableList = await invoke(fields);
+		check(
+			"unreadable PR list never permits duplicate creation",
+			unreadableList.isError && unreadableList.content[0].text.includes("unreadable PR list"),
+		);
+	}
+	remote.open = [];
+	remote.forks = [];
+	saveRemote();
+	const noFork = await invoke({ ...fields, repo: "other/project", head: "account:feature" });
+	check(
+		"head outside the fork network is refused",
+		noFork.isError && noFork.content[0].text.includes("no fork of this repository"),
+	);
+	delete remote.forks;
+	remote.source = { full_name: "account/source-project" };
+	remote.templates = [];
+	saveRemote();
+	const ancestor = await invoke({ ...fields, repo: "other/project", head: "account:ancestor", labels: [] });
+	check(
+		"fork destination accepts a head in its source repository",
+		!ancestor.isError && commandLog().some((args) => args[1] === "repos/account/source-project/branches/ancestor"),
+	);
+	check(
+		"card explicitly names absent labels and template",
+		cardOf(ancestor.details.id).text.includes("Labels: none") &&
+			cardOf(ancestor.details.id).text.includes("Template: none"),
+	);
+	delete remote.source;
+	remote.templates = [".github/PULL_REQUEST_TEMPLATE.md"];
+	saveRemote();
+	const hugeHeader = await invoke({ ...fields, head: "huge-header", title: "title".repeat(1000) });
+	check(
+		"oversized PR header is refused without truncating the proposal",
+		hugeHeader.isError &&
+			hugeHeader.content[0].text.includes("header exceeds Telegram") &&
+			!readdirSync(requests).some(
+				(name) =>
+					name.endsWith(".json") && JSON.parse(readFileSync(join(requests, name), "utf8")).branch === "huge-header",
+			),
+	);
+
+	writeConfig({ github: { ownOwners: "team" } });
+	requester.heartbeat();
+	const invalidOwners = await invoke({ ...fields, repo: "team/project", head: "invalid-owners" });
+	check(
+		"invalid ownOwners configuration cannot hide shared-repository warning",
+		cardOf(invalidOwners.details.id).text.includes("SHARED REPO"),
+	);
+	writeConfig({ github: { ownOwners: ["team"] } });
+	requester.heartbeat();
+	writeFileSync(join(root, "notify-telegram.json"), "{}");
+	const unconfigured = spawn("01a070e0-0000-0000-0000-000000000004", root);
+	await unconfigured.fire("session_start");
+	const noTelegram = await unconfigured.tools
+		.get("notify_pr")
+		.execute("unpaired", fields, undefined, undefined, unconfigured.ctx);
+	check(
+		"unpaired session is told to pair Telegram before proposing",
+		noTelegram.isError && noTelegram.content[0].text.includes("Pair Telegram"),
+	);
+	await unconfigured.fire("session_shutdown");
+	writeConfig({ github: { ownOwners: ["team"] } });
+	remote.loginFailure = true;
+	saveRemote();
+	const isolated = await import(`${EXTENSION}?proposal-login-failure`);
+	const unauthenticated = spawn("01a070e0-0000-0000-0000-000000000005", root, "", isolated);
+	await unauthenticated.fire("session_start");
+	const unknownOwner = await unauthenticated.tools
+		.get("notify_pr")
+		.execute("unknown-owner", { ...fields, head: "unknown-owner" }, undefined, undefined, unauthenticated.ctx);
+	check(
+		"failed GitHub login keeps the shared-repository warning",
+		!unknownOwner.isError && cardOf(unknownOwner.details.id).text.includes("SHARED REPO"),
+	);
+	await unauthenticated.fire("session_shutdown");
+	delete remote.loginFailure;
+	saveRemote();
+
+	for (const [method, head, body, message] of [
+		["sendDocument", "rejected-document", "body".repeat(2000), "could not send the PR body"],
+		["sendMessage", "rejected-card", fields.body, "could not send the proposal card"],
+	]) {
+		api.failMethods = [method];
+		const rejected = await invoke({ ...fields, head, body });
+		api.failMethods = [];
+		check(
+			`rejected ${method} leaves no actionable proposal`,
+			rejected.isError &&
+				rejected.content[0].text.includes(message) &&
+				!readdirSync(requests).some(
+					(name) => name.endsWith(".json") && JSON.parse(readFileSync(join(requests, name), "utf8")).branch === head,
+				),
+		);
+	}
+	const noUrl = await invoke({ ...fields, head: "missing-create-url" });
+	remote.createOutput = "created without a link";
+	saveRemote();
+	await tap(noUrl.details.id, "l");
+	await waitState(noUrl.details.id, "failed");
+	check(
+		"creation without a PR URL keeps a failed retryable card",
+		requestOf(noUrl.details.id).state === "failed" &&
+			requestOf(noUrl.details.id).error.includes("did not return the opened PR URL") &&
+			lastEdit(noUrl.details.id)
+				.reply_markup.inline_keyboard.flat()
+				.every((button) => button.disabled === undefined),
+	);
+	delete remote.createOutput;
+	saveRemote();
+	const interruptedFailure = await invoke({ ...fields, head: "recovery-unavailable" });
+	writeFileSync(
+		join(requests, `${interruptedFailure.details.id}.json`),
+		JSON.stringify({
+			...requestOf(interruptedFailure.details.id),
+			state: "running",
+			stateAt: Date.now() - 300_001,
+			launchPid: 99999999,
+		}),
+	);
+	remote.listFailure = true;
+	saveRemote();
+	requester.heartbeat();
+	await waitState(interruptedFailure.details.id, "failed");
+	check(
+		"GitHub outage during recovery leaves an explained retryable failure",
+		requestOf(interruptedFailure.details.id).state === "failed" &&
+			requestOf(interruptedFailure.details.id).error.includes("GitHub is unavailable"),
+	);
+	delete remote.listFailure;
+	saveRemote();
+
+	const waiting = await invoke({ ...fields, head: "still-waiting" });
+	await requester.tools
+		.get("notify_status")
+		.execute(
+			"proposal-wait",
+			{ summary: "Proposal awaits approval.", urgency: "green", effect: "none" },
+			undefined,
+			undefined,
+			requester.ctx,
+		);
+	await requester.fire("session_stop");
+	await settle(100);
+	check(
+		"pending proposal prevents a misleading close-only completion",
+		called("sendMessage").some(
+			(call) =>
+				call.body.text?.includes("Still waiting on") &&
+				call.body.text.includes("the PR card for account/project") &&
+				!(call.body.reply_markup?.inline_keyboard ?? []).flat().some((button) => button.text.includes("Close")),
+		),
+	);
+	await invoke({ action: "retract", id: waiting.details.id });
+
+	const lateRunning = await invoke({ ...fields, head: "validation-race" });
+	remote.swap = {
+		command: "label",
+		path: join(requests, `${lateRunning.details.id}.json`),
+		record: { ...requestOf(lateRunning.details.id), state: "running", stateAt: Date.now(), launchPid: process.pid },
+	};
+	saveRemote();
+	const refusedReplacement = await invoke({ ...fields, head: "validation-race" });
+	check(
+		"approval during validation refuses the replacement proposal",
+		refusedReplacement.isError &&
+			refusedReplacement.content[0].text.includes("is running") &&
+			requestOf(lateRunning.details.id).state === "running",
+	);
+	delete remote.swap;
+	saveRemote();
+	writeFileSync(
+		join(requests, `${lateRunning.details.id}.json`),
+		JSON.stringify({ ...requestOf(lateRunning.details.id), state: "done" }),
+	);
+
+	const behindRequestLock = async (operation, change) => {
+		const lock = join(requests, "proposals.lock");
+		const originalStat = fs.statSync;
+		let entered = false;
+		fs.statSync = (path, ...args) => {
+			if (path === lock) entered = true;
+			return originalStat(path, ...args);
+		};
+		syncBuiltinESMExports();
+		holdFreshLock(lock);
+		const result = operation();
+		try {
+			const deadline = performance.now() + 2000;
+			while (!entered && performance.now() < deadline) await settle(5);
+			if (!entered) throw new Error("Proposal operation did not reach its request lock");
+			change();
+		} finally {
+			fs.statSync = originalStat;
+			syncBuiltinESMExports();
+			rmSync(lock, { force: true });
+		}
+		return await result;
+	};
+	for (const action of ["l", "c"]) {
+		const racing = await invoke({ ...fields, head: `concurrent-${action}` });
+		const path = join(requests, `${racing.details.id}.json`);
+		await behindRequestLock(
+			() => tap(racing.details.id, action),
+			() => writeFileSync(path, JSON.stringify({ ...requestOf(racing.details.id), state: "superseded" })),
+		);
+		check(
+			`superseded proposal cannot be ${action === "l" ? "opened" : "declined"} by a waiting tap`,
+			requestOf(racing.details.id).state === "superseded" &&
+				!commandLog().some((args) => args[1] === "create" && args.includes(`concurrent-${action}`)),
+		);
+	}
+	const removedDuringTap = await invoke({ ...fields, head: "removed-during-tap" });
+	await behindRequestLock(
+		() => tap(removedDuringTap.details.id, "l"),
+		() => rmSync(join(requests, `${removedDuringTap.details.id}.json`)),
+	);
+	check(
+		"removed proposal answers a waiting approval as closed",
+		lastCall("answerCallbackQuery").body.text.includes("closed") &&
+			!commandLog().some((args) => args[1] === "create" && args.includes("removed-during-tap")),
+	);
+	const racedRetraction = await invoke({ ...fields, head: "retract-race" });
+	const refusedRetraction = await behindRequestLock(
+		() => invoke({ action: "retract", id: racedRetraction.details.id }),
+		() =>
+			writeFileSync(
+				join(requests, `${racedRetraction.details.id}.json`),
+				JSON.stringify({ ...requestOf(racedRetraction.details.id), state: "running" }),
+			),
+	);
+	check(
+		"retraction cannot cancel a concurrently approved proposal",
+		refusedRetraction.isError &&
+			refusedRetraction.content[0].text.includes("changed while retracting") &&
+			requestOf(racedRetraction.details.id).state === "running",
+	);
+	writeFileSync(
+		join(requests, `${racedRetraction.details.id}.json`),
+		JSON.stringify({ ...requestOf(racedRetraction.details.id), state: "done" }),
+	);
+	const recoveryRace = await invoke({ ...fields, head: "recovery-race" });
+	const recoveryPath = join(requests, `${recoveryRace.details.id}.json`);
+	writeFileSync(
+		recoveryPath,
+		JSON.stringify({
+			...requestOf(recoveryRace.details.id),
+			state: "running",
+			stateAt: Date.now() - 300_001,
+			launchPid: 99999999,
+		}),
+	);
+	const listsBeforeRecovery = commandLog().filter((args) => args[0] === "pr" && args[1] === "list").length;
+	await behindRequestLock(
+		async () => {
+			requester.heartbeat();
+			await settle(100);
+		},
+		() =>
+			writeFileSync(
+				recoveryPath,
+				JSON.stringify({ ...requestOf(recoveryRace.details.id), stateAt: Date.now(), launchPid: process.pid }),
+			),
+	);
+	await settle(50);
+	check(
+		"recovery leaves a request claimed by another holder alone",
+		requestOf(recoveryRace.details.id).state === "running" &&
+			commandLog().filter((args) => args[0] === "pr" && args[1] === "list").length === listsBeforeRecovery,
+	);
+	writeFileSync(recoveryPath, JSON.stringify({ ...requestOf(recoveryRace.details.id), state: "done" }));
+
+	const sendGate = Promise.withResolvers();
+	api.sendMessageGate = sendGate.promise;
+	const heldProposal = invoke({ ...fields, head: "held-send" });
+	const sentDeadline = performance.now() + 4000;
+	let heldRecord;
+	while (heldRecord === undefined && performance.now() < sentDeadline) {
+		heldRecord = readdirSync(requests)
+			.filter((name) => name.endsWith(".json"))
+			.map((name) => JSON.parse(readFileSync(join(requests, name), "utf8")))
+			.find((request) => request.branch === "held-send");
+		if (heldRecord === undefined) await settle(10);
+	}
+	if (heldRecord === undefined) throw new Error("Held proposal was not written");
+	await invoke({ action: "retract", id: heldRecord.id });
+	sendGate.resolve();
+	api.sendMessageGate = null;
+	await heldProposal;
+	await settle(100);
+	check(
+		"proposal retracted during delivery arrives with disabled buttons",
+		requestOf(heldRecord.id).state === "retracted" &&
+			lastEdit(heldRecord.id)
+				?.reply_markup.inline_keyboard.flat()
+				.every((button) => button.disabled !== undefined),
+	);
+
+	const foreign = spawn("01a070e0-0000-0000-0000-000000000002", root);
+	await foreign.fire("session_start");
+	const forbidden = await foreign.tools
+		.get("notify_pr")
+		.execute("foreign", { action: "retract", id: large.details.id }, undefined, undefined, foreign.ctx);
+	check(
+		"another session cannot retract a PR proposal",
+		forbidden.isError && requestOf(large.details.id).state === "pending",
+	);
+	await foreign.fire("session_shutdown");
+	const ended = await invoke({ ...fields, head: "ended" });
+	await requester.fire("session_shutdown");
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const holder = spawn("01a070e0-0000-0000-0000-000000000003", root);
+	await holder.fire("session_start");
+	holder.heartbeat();
+	api.queued = [
+		{
+			update_id: ++sequence,
+			callback_query: {
+				id: `proposal-${sequence}`,
+				data: `u:${ended.details.id}:c`,
+				from: { id: CHAT },
+				message: { message_id: requestOf(ended.details.id).messageId, chat: { id: CHAT } },
+			},
+		},
+	];
+	await holder.pump(250);
+	check(
+		"ended requester holds PR outcome for resume",
+		requestOf(ended.details.id).state === "declined" &&
+			readdirSync(join(root, "notify-telegram/graph/pending", requester.id)).some((name) =>
+				readFileSync(join(root, "notify-telegram/graph/pending", requester.id, name), "utf8").includes(
+					ended.details.id,
+				),
+			),
+	);
+	await holder.fire("session_shutdown");
+	process.env.PATH = oldPath;
+	writeConfig();
+}
 
 // ------------------------------------------------------------ upstream_launch
 heading("upstream_launch");

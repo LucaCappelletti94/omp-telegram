@@ -33,6 +33,7 @@ JSON config (`~/.omp/agent/notify-telegram.json`):
 - `pinnedDashboard: true`: a pinned message showing every live session, rewritten in place at most every `dashboardSeconds` (default 30) when the text changed. Failed pin attempts retry without reposting the board.
 - `userName`: what `ask` options call you, as in "Luca will review the diff". Learned from your Telegram first name on your first message or button press, and a name written here by hand is kept.
 - `updates` (default `"ask"`): once a day the session holding the Telegram connection compares this clone with the newest `vX.Y.Z` tag on its `origin`. A clone behind it, on `main` or detached at an older release, gets a silent card listing the new commits with Update, Later, Skip this release and Stop checking. Update moves the clone only when its tracked files are clean and the installed omp meets the release's `engines.omp`, and sessions restart onto the release as they go idle. `"off"` stops the checks.
+- `github.ownOwners` is a string array of repository owners treated as your own, alongside the authenticated `gh` login. Other repositories carry `SHARED REPO` on proposal cards.
 
 Setting `completion.notify` and `ask.notify` to `"off"` in `config.yml` stops omp's bell from flagging tmux windows. Edits apply to running sessions within about fifteen seconds, so no restart is needed.
 
@@ -49,6 +50,7 @@ Setting `completion.notify` and `ask.notify` to `"off"` in `config.yml` stops om
 - `notify_replies` merges review replies across sessions and sends the whole set as one Markdown document, retaining drafts for seven days after their last change.
 - `notify_review` saves a verdict and required changes in ignored `reviews/pr-N.md` files and delivers each review as a copyable `md` block or a document.
 - Agents use `notify_message` to list their sent message IDs, edit text or file captions, and delete messages. Edits keep the session head and buttons. Active `ask` messages must be answered or cancelled before editing or deletion.
+- `notify_pr` sends a vetted PR proposal with its pushed commit, template, labels and prepared creation link. Open the PR rechecks the head, opens the stored text and watches the result. Not yet declines, and an oversized body arrives as a Markdown document.
 - While a turn runs, the answer streams into an ephemeral draft bubble with the same head and the tool activity.
 - `/stop` aborts the running turn: sent bare it reaches the one session mid-turn and offers a button per session when several are, sent as a reply it stops the session that message belongs to.
 - Turn-end summaries report tokens and cost per model, with green summaries offering close-only and close-and-clear actions for the session and its tmux pane. Clearing removes that session's tracked messages and uniquely routed user messages, leaving other sessions and shared messages alone. Telegram's [48-hour deletion limit](https://core.telegram.org/bots/api/methods/deletemessage.md) applies, and anything left behind is reported.
