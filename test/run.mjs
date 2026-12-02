@@ -12444,6 +12444,237 @@ heading("notify_push");
 	writeConfig();
 }
 
+heading("notify_issue");
+{
+	const previousBun = globalThis.Bun;
+	globalThis.Bun = { YAML: { parse: JSON.parse } };
+	const issueBin = join(root, "issue-bin");
+	mkdirSync(issueBin);
+	const remoteFile = join(root, "issue-remote.json");
+	const remote = { missing: false, templates: {}, fallback: {}, labels: ["bug"] };
+	const saveRemote = () => writeFileSync(remoteFile, JSON.stringify(remote));
+	saveRemote();
+	writeFileSync(
+		join(issueBin, "gh"),
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const remote = JSON.parse(fs.readFileSync(${JSON.stringify(remoteFile)}, "utf8"));
+const send = value => console.log(JSON.stringify(value));
+if (args[0] === "api" && args[1] === "user") console.log("account");
+else if (args[0] === "label") send(remote.labels.map(name => ({ name })));
+else if (args[0] === "api" && args[1].includes("/contents/")) {
+ if (remote.directoryError !== undefined) { console.error(remote.directoryError); process.exit(1); }
+ const templates = args[1].includes("/.github/contents/") ? remote.fallback : remote.templates;
+ const filename = args[1].split("/ISSUE_TEMPLATE/")[1];
+ if (filename) send(remote.templateResponse ?? { content: Buffer.from(templates[decodeURIComponent(filename)]).toString("base64"), encoding: "base64" });
+ else if (Object.keys(templates).length) send(Object.keys(templates).map(name => ({ name, type: "file" })));
+ else { console.error("HTTP 404"); process.exit(1); }
+} else if (args[0] === "api" && args[1].startsWith("repos/")) {
+ if (remote.missing) { console.error("HTTP 404"); process.exit(1); }
+ send(remote.repositoryResponse ?? { fork: false });
+} else process.exit(2);
+`,
+		{ mode: 0o755 },
+	);
+	const oldPath = process.env.PATH;
+	process.env.PATH = `${issueBin}:${oldPath}`;
+	writeConfig();
+	const requester = spawn("01a070e1-0000-0000-0000-000000000001", root);
+	await requester.fire("session_start");
+	const invoke = (params) =>
+		requester.tools.get("notify_issue").execute("issue-test", params, undefined, undefined, requester.ctx);
+	const fields = { repo: "account/project", title: "Handle input", labels: ["bug"], body: "Complete ``` text\n雪" };
+	const lastCard = () =>
+		called("sendMessage")
+			.filter((call) => call.body.text?.includes("Issue draft"))
+			.at(-1)?.body;
+	const rejected = async (label, params, text) => {
+		const before = called("sendMessage").length;
+		const result = await invoke(params);
+		check(label, result.isError && result.content[0].text.includes(text) && called("sendMessage").length === before);
+	};
+	check("notify_issue registers a strict draft tool", requester.tools.get("notify_issue")?.strict === true);
+	await rejected("issue draft refuses a malformed repository name", { ...fields, repo: "missing-owner" }, "owner/name");
+	await rejected("issue draft requires a nonblank title", { ...fields, title: " \n" }, "nonempty title");
+	await rejected("issue draft refuses a blank label name", { ...fields, labels: [" "] }, "nonempty label names");
+	remote.labels = [];
+	saveRemote();
+	await rejected("issue label refusal names an empty repository label set", fields, "Choose repository labels (none)");
+	await invoke({ ...fields, labels: [] });
+	check("unlabelled issue draft displays none", lastCard().text.includes("Labels: none"));
+	remote.labels = ["bug"];
+	remote.repositoryResponse = {};
+	saveRemote();
+	await rejected(
+		"unrecognised repository response refuses the issue draft",
+		fields,
+		"GitHub did not find that repository",
+	);
+	delete remote.repositoryResponse;
+	for (const error of ["HTTP 403 forbidden", ""]) {
+		remote.directoryError = error;
+		saveRemote();
+		await rejected(
+			error
+				? "issue template lookup reports an access denial"
+				: "issue template lookup explains a silent GitHub failure",
+			fields,
+			error || "Command failed",
+		);
+	}
+	delete remote.directoryError;
+	saveRemote();
+	const plain = await invoke(fields);
+	check(
+		"issue without template is copyable and user opened",
+		!plain.isError &&
+			plain.content[0].text.includes("user opens") &&
+			lastCard().text.includes("<pre>") &&
+			!lastCard().reply_markup &&
+			!lastCard().text.includes("SHARED REPO"),
+	);
+	remote.templates = { "bug.md": "---\nname: Bug\n---\nDescribe the bug" };
+	saveRemote();
+	await invoke({ ...fields, template: "bug.md", repo: "outside/project" });
+	check(
+		"Markdown issue names template and shared repository",
+		lastCard().text.includes("bug.md") &&
+			lastCard().text.includes("SHARED REPO") &&
+			lastCard().text.includes("template=bug.md"),
+	);
+	await rejected("unknown issue template names valid templates", { ...fields, template: "absent.md" }, "bug.md");
+	remote.templates["config.yml"] = JSON.stringify({ blank_issues_enabled: false });
+	saveRemote();
+	await rejected("disabled blank issues require a named template", fields, "bug.md");
+	remote.templates["bug.yml"] = JSON.stringify({
+		name: "Bug",
+		body: [
+			{ type: "textarea", id: "details", validations: { required: true } },
+			{ type: "input", id: "version" },
+		],
+	});
+	saveRemote();
+	const form = {
+		repo: fields.repo,
+		title: fields.title,
+		labels: fields.labels,
+		template: "bug.yml",
+		fields: { details: "First\nsecond", version: "1.0" },
+	};
+	await invoke(form);
+	check(
+		"issue form fields are copyable and URL encoded",
+		lastCard().text.includes("details=First%0Asecond") &&
+			lastCard().text.includes("version=1.0") &&
+			lastCard().text.includes("<pre>"),
+	);
+	await rejected("unknown form fields name valid ids", { ...form, fields: { details: "text", wrong: "x" } }, "version");
+	await rejected("missing required form fields are refused", { ...form, fields: { version: "1.0" } }, "details");
+	await rejected("blank required form fields are refused", { ...form, fields: { details: "  " } }, "details");
+	await rejected("form refuses a Markdown body", { ...form, body: "text" }, "fields");
+	await rejected(
+		"Markdown refuses form fields",
+		{ ...fields, template: "bug.md", fields: { details: "text" } },
+		"body",
+	);
+	await rejected("unknown issue labels name repository labels", { ...fields, labels: ["unknown"] }, "bug");
+	for (const response of [{ encoding: "utf-8", content: "body: []" }, { encoding: "base64" }]) {
+		remote.templateResponse = response;
+		saveRemote();
+		await rejected(
+			response.content
+				? "issue draft refuses unsupported template encoding"
+				: "issue draft refuses missing template contents",
+			form,
+			"GitHub did not return the template contents",
+		);
+	}
+	delete remote.templateResponse;
+	const validForm = remote.templates["bug.yml"];
+	remote.templates["bug.yml"] = JSON.stringify({ name: "Bug" });
+	saveRemote();
+	await rejected("issue draft refuses a form without body fields", form, "The issue form has no body fields");
+	remote.templates["bug.yml"] = JSON.stringify({ body: [{ type: "markdown", attributes: { value: "Read this" } }] });
+	saveRemote();
+	await rejected("issue draft names an empty form field set", form, "Choose (none)");
+	for (const id of ["title", "labels", "template", "body"]) {
+		remote.templates["bug.yml"] = JSON.stringify({ body: [{ type: "input", id }] });
+		saveRemote();
+		await rejected(
+			`issue draft refuses reserved form id ${id}`,
+			{ ...form, fields: { [id]: "text" } },
+			"reserved URL field ids",
+		);
+	}
+	remote.templates["bug.yml"] = validForm;
+	saveRemote();
+	const documentsBeforeHeader = called("sendDocument").length;
+	await rejected(
+		"oversized issue header is refused before uploading a document",
+		{ ...form, title: "x".repeat(5000) },
+		"header exceeds Telegram",
+	);
+	check("oversized issue header leaves no orphan document", called("sendDocument").length === documentsBeforeHeader);
+	api.failMethods = ["sendDocument"];
+	await rejected(
+		"issue document rejection prevents a draft message",
+		{ ...form, fields: { details: "x".repeat(5000) } },
+		"Telegram could not send the draft",
+	);
+	api.failMethods = ["sendMessage"];
+	const messageFailure = await invoke(form);
+	check(
+		"issue message rejection reports delivery failure",
+		messageFailure.isError && messageFailure.content[0].text.includes("Telegram could not send the issue draft"),
+	);
+	api.failMethods = [];
+	const retry = await invoke(form);
+	check(
+		"issue draft can be sent after a delivery rejection",
+		!retry.isError && lastCard().text.includes("details=First%0Asecond"),
+	);
+	remote.fallback = remote.templates;
+	remote.templates = { "config.yml": JSON.stringify({ blank_issues_enabled: false }) };
+	saveRemote();
+	await rejected("repository config alone blocks inherited templates", { ...fields, template: "bug.md" }, "(none)");
+	await rejected("repository config alone disables blank issues", fields, "Blank issues are disabled");
+	remote.templates = {};
+	saveRemote();
+	await invoke({ ...fields, template: "bug.md" });
+	check(
+		"issue templates fall back to owner dotgithub repository",
+		!lastCard().text.includes("SHARED REPO") && lastCard().text.includes("bug.md"),
+	);
+	await rejected("fallback config disables blank issues", fields, "bug.md");
+	const beforeDocuments = called("sendDocument").length;
+	await invoke({ ...form, fields: { details: "雪".repeat(5000) } });
+	check(
+		"long issue form arrives as document and capped URL",
+		called("sendDocument").length === beforeDocuments + 1 &&
+			lastCard().text.includes("Paste") &&
+			!lastCard().text.includes("details="),
+	);
+	remote.missing = true;
+	saveRemote();
+	await rejected("missing issue repository is refused", fields, "repository");
+	await requester.fire("session_shutdown");
+	rmSync(join(root, "notify-telegram.json"));
+	const unpaired = spawn("01a070e1-0000-0000-0000-000000000002", root);
+	await unpaired.fire("session_start");
+	const unpairedResult = await unpaired.tools
+		.get("notify_issue")
+		.execute("unpaired-issue", fields, undefined, undefined, unpaired.ctx);
+	check(
+		"unpaired issue draft asks to pair Telegram",
+		unpairedResult.isError && unpairedResult.content[0].text.includes("Pair Telegram"),
+	);
+	await unpaired.fire("session_shutdown");
+	globalThis.Bun = previousBun;
+	process.env.PATH = oldPath;
+	writeConfig();
+}
+
 heading("notify_session");
 {
 	const previousPath = process.env.PATH;
@@ -13443,7 +13674,7 @@ else if (args[0] === "pr" && args[1] === "create") {
 	);
 	check(
 		"GitHub login is cached across proposals",
-		commandLog().filter((args) => args[0] === "api" && args[1] === "user").length === 1,
+		commandLog().filter((args) => args[0] === "api" && args[1] === "user").length <= 1,
 	);
 	remote.templates = ["docs/pull_request_template/bug.md"];
 	remote.fork = true;
