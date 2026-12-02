@@ -13,9 +13,11 @@ import {
 	fenceFor,
 	fitToTelegram,
 	isMarkupFailure,
+	PREPARED_GITHUB_URL_MAX,
 	packRows,
 	parsedLength,
 	plainStamps,
+	preparedGithubUrl,
 	preparedPrUrl,
 	relativeTime,
 	stanceOf,
@@ -56,12 +58,12 @@ heading("prepared PR URLs");
 	const empty = preparedPrUrl({ ...fields, body: "", labels: [] });
 	const overhead = empty.url.length;
 	check(
-		"prepared PR URL retains body at exactly 6000 characters",
-		!preparedPrUrl({ ...fields, labels: [], body: "a".repeat(6000 - overhead) }).pasteBody,
+		"prepared PR URL retains body at the cap",
+		!preparedPrUrl({ ...fields, labels: [], body: "a".repeat(PREPARED_GITHUB_URL_MAX - overhead) }).pasteBody,
 	);
-	const long = preparedPrUrl({ ...fields, labels: [], body: "a".repeat(6001 - overhead) });
+	const long = preparedPrUrl({ ...fields, labels: [], body: "a".repeat(PREPARED_GITHUB_URL_MAX + 1 - overhead) });
 	check(
-		"prepared PR URL drops only body above 6000 characters",
+		"prepared PR URL drops only body above the cap",
 		long.pasteBody &&
 			!new URL(long.url).searchParams.has("body") &&
 			new URL(long.url).searchParams.get("title") === fields.title,
@@ -69,6 +71,42 @@ heading("prepared PR URLs");
 	check(
 		"prepared PR URL measures encoded Unicode length",
 		preparedPrUrl({ ...fields, body: "雪".repeat(700) }).pasteBody,
+	);
+}
+
+heading("prepared issue URLs");
+{
+	const path = "owner/repo/issues/new";
+	const prepared = preparedGithubUrl(
+		path,
+		{ template: "bug.yml", title: "雪 & bug", labels: "bug", details: "line\ntext" },
+		["details"],
+	);
+	const parsed = new URL(prepared.url);
+	check(
+		"issue URL preserves template and form fields",
+		parsed.pathname === `/${path}` &&
+			parsed.searchParams.get("details") === "line\ntext" &&
+			parsed.searchParams.get("template") === "bug.yml",
+	);
+	const long = preparedGithubUrl(path, { title: "Bug", details: "雪".repeat(700) }, ["details"]);
+	check(
+		"issue URL drops oversized form contents",
+		long.url.length <= PREPARED_GITHUB_URL_MAX && long.pasteBody && !new URL(long.url).searchParams.has("details"),
+	);
+	const metadata = preparedGithubUrl(path, { title: "x".repeat(7000), body: "text" }, ["body"]);
+	check(
+		"prepared URL caps oversized metadata with a bare destination",
+		metadata.url === `https://github.com/${path}` && metadata.pasteBody,
+	);
+	const empty = preparedGithubUrl(path, { body: "" }, ["body"]);
+	check(
+		"issue URL retains body at the cap",
+		!preparedGithubUrl(path, { body: "x".repeat(PREPARED_GITHUB_URL_MAX - empty.url.length) }, ["body"]).pasteBody,
+	);
+	check(
+		"issue URL drops body above the cap",
+		preparedGithubUrl(path, { body: "x".repeat(PREPARED_GITHUB_URL_MAX + 1 - empty.url.length) }, ["body"]).pasteBody,
 	);
 }
 

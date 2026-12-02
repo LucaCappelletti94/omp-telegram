@@ -7,6 +7,21 @@
 export const TELEGRAM_TEXT_MAX = 4096;
 export const TRUNCATION_NOTE = "\n\n(truncated, full text at the terminal)";
 export const BUTTON_TEXT_MAX = 60;
+/** Stays below measured GitHub failures of HTTP 500 near 7,000 characters and HTTP 414 from 8,192. */
+export const PREPARED_GITHUB_URL_MAX = 6000;
+
+export function preparedGithubUrl(
+	path: string,
+	parameters: Record<string, string>,
+	contentKeys: string[],
+): { url: string; pasteBody: boolean } {
+	const destination = `https://github.com/${path}`;
+	const query = new URLSearchParams(parameters);
+	const pasteBody = `${destination}?${query}`.length > PREPARED_GITHUB_URL_MAX;
+	if (pasteBody) for (const key of contentKeys) query.delete(key);
+	const url = `${destination}?${query}`;
+	return { url: url.length > PREPARED_GITHUB_URL_MAX ? destination : url, pasteBody };
+}
 
 export function preparedPrUrl(proposal: {
 	repo: string;
@@ -16,16 +31,11 @@ export function preparedPrUrl(proposal: {
 	body: string;
 	labels: string[];
 }): { url: string; pasteBody: boolean } {
-	const compare = `https://github.com/${proposal.repo}/compare/${encodeURIComponent(proposal.base)}...${encodeURIComponent(proposal.head)}`;
-	const query = new URLSearchParams({
-		quick_pull: "1",
-		title: proposal.title,
-		body: proposal.body,
-		labels: proposal.labels.join(","),
-	});
-	const pasteBody = `${compare}?${query}`.length > 6000;
-	if (pasteBody) query.delete("body");
-	return { url: `${compare}?${query}`, pasteBody };
+	return preparedGithubUrl(
+		`${proposal.repo}/compare/${encodeURIComponent(proposal.base)}...${encodeURIComponent(proposal.head)}`,
+		{ quick_pull: "1", title: proposal.title, body: proposal.body, labels: proposal.labels.join(",") },
+		["body"],
+	);
 }
 
 /**

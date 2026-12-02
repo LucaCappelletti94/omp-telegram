@@ -90,6 +90,7 @@ import {
 	packRows,
 	parsedLength,
 	plainStamps,
+	preparedGithubUrl,
 	preparedPrUrl,
 	relativeTime,
 	type StatusOption,
@@ -2253,6 +2254,70 @@ async function githubJson<T>(args: string[]): Promise<T> {
 	} catch {
 		throw new Error("GitHub returned unreadable data");
 	}
+}
+
+async function invalidGithubLabels(repo: string, labels: string[]): Promise<string> {
+	const available = await githubJson<Array<{ name: string }>>([
+		"label",
+		"list",
+		"-R",
+		repo,
+		"--limit",
+		"1000",
+		"--json",
+		"name",
+	]);
+	const valid = available.map((label) => label.name);
+	const unknown = labels.filter((label) => !valid.includes(label));
+	return unknown.length > 0
+		? `Unknown labels ${unknown.join(", ")}. Choose repository labels ${valid.join(", ") || "(none)"}.`
+		: "";
+}
+
+function parseIssueYaml(source: string): unknown {
+	return (globalThis as typeof globalThis & { Bun: { YAML: { parse(text: string): unknown } } }).Bun.YAML.parse(source);
+}
+
+async function issueTemplates(repo: string): Promise<{ repo: string; names: string[]; blank: boolean }> {
+	type Entry = { name: string; type: string };
+	const entries = async (repository: string): Promise<Entry[]> => {
+		const result = await run(
+			"gh",
+			["api", `repos/${repository}/contents/.github/ISSUE_TEMPLATE`],
+			ACTION_REQUEST_TIMEOUT_MS,
+		);
+		if (!result.ok) {
+			if (/HTTP 404/u.test(result.stderr)) return [];
+			throw new Error(clip(result.stderr, 400));
+		}
+		return JSON.parse(result.stdout) as Entry[];
+	};
+	let source = repo;
+	let files = await entries(source);
+	if (files.length === 0) {
+		source = `${repo.split("/")[0]}/.github`;
+		files = await entries(source);
+	}
+	const configuration = files.find((entry) => entry.type === "file" && /^config\.ya?ml$/iu.test(entry.name));
+	const settings = configuration
+		? (parseIssueYaml(await issueTemplateText(source, configuration.name)) as { blank_issues_enabled?: boolean } | null)
+		: null;
+	const names = files
+		.filter(
+			(entry) => entry.type === "file" && /\.(md|ya?ml)$/iu.test(entry.name) && !/^config\.ya?ml$/iu.test(entry.name),
+		)
+		.map((entry) => entry.name);
+	return { repo: source, names, blank: settings?.blank_issues_enabled !== false };
+}
+
+async function issueTemplateText(repo: string, template: string): Promise<string> {
+	const file = await githubJson<{ content: string; encoding: string }>([
+		"api",
+		`repos/${repo}/contents/.github/ISSUE_TEMPLATE/${encodeURIComponent(template)}`,
+	]);
+	if (file.encoding !== "base64" || typeof file.content !== "string")
+		throw new Error("GitHub did not return the template contents");
+	return Buffer.from(file.content, "base64").toString("utf8");
 }
 
 async function prHeadSha(repo: string, head: string): Promise<string> {
@@ -13515,6 +13580,133 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	});
 
 	registerTool({
+		name: "notify_issue",
+		label: "Issue Draft",
+		description:
+			"Send an issue draft for the user to open, with no action buttons. Supply `repo` as owner/name, a nonempty `title`, and `labels` as an array of existing nonempty repository label names, which may be empty. Optional `template` is a file name in `.github/ISSUE_TEMPLATE`, falling back to the owner's `.github` repository only when the local directory is absent or empty. Supply a nonempty `body` for Markdown templates or a blank issue, or `fields` as a map of form ids to string values for a `YAML` form, never both. Refuses missing repositories, unknown labels or templates, blank issues disabled by `config.yml`, unknown form ids, missing or blank required fields, forms using reserved URL ids `title`/`labels`/`template`/`body`, mismatched `body`/`fields`, invalid templates, and headers too large for Telegram. Correct the named input and retry. Shared repositories are marked SHARED REPO. Prepared URLs over 6000 characters omit draft content, or all query parameters if necessary. Oversized content arrives as a Markdown document before the message. Pair Telegram first and check `gh` authentication or the bot connection if validation or delivery fails. The user opens the issue.",
+		approval: "read",
+		strict: true,
+		parameters: z.object({
+			repo: z.string(),
+			template: z.string().optional(),
+			title: z.string(),
+			labels: z.array(z.string()),
+			body: z.string().optional(),
+			fields: z.record(z.string(), z.string()).optional(),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const input = params as {
+				repo: string;
+				template?: string;
+				title: string;
+				labels: string[];
+				body?: string;
+				fields?: Record<string, string>;
+			};
+			const fail = (message: string) => ({
+				content: [{ type: "text" as const, text: `Error: ${message}` }],
+				isError: true,
+			});
+			if (config === null) return fail("Pair Telegram before sending an issue draft.");
+			const repo = input.repo.trim();
+			if (!/^[\w.-]+\/[\w.-]+$/u.test(repo)) return fail("Pass repo as owner/name.");
+			if (!input.title.trim()) return fail("Supply a nonempty title.");
+			if (input.labels.some((label) => !label.trim())) return fail("Supply nonempty label names or an empty array.");
+			const template = input.template ?? "";
+			let content: string;
+			let prepared: { url: string; pasteBody: boolean };
+			let shared: boolean;
+			try {
+				const repository = await githubJson<{ fork: boolean }>(["api", `repos/${repo}`]);
+				if (typeof repository.fork !== "boolean")
+					return fail("GitHub did not find that repository. Check repo and gh authentication.");
+				const labelError = await invalidGithubLabels(repo, input.labels);
+				if (labelError) return fail(labelError);
+				const templates = await issueTemplates(repo);
+				if (template && !templates.names.includes(template))
+					return fail(`Unknown template ${template}. Choose ${templates.names.join(", ") || "(none)"}.`);
+				if (!template && !templates.blank)
+					return fail(`Blank issues are disabled. Choose a template from ${templates.names.join(", ") || "(none)"}.`);
+				const query: Record<string, string> = { title: input.title, labels: input.labels.join(",") };
+				if (template) query.template = template;
+				let contentKeys: string[];
+				if (/\.ya?ml$/iu.test(template)) {
+					if (input.body !== undefined || input.fields === undefined)
+						return fail("Supply fields for an issue form and omit body.");
+					const form = parseIssueYaml(await issueTemplateText(templates.repo, template)) as {
+						body?: Array<{ id?: string; validations?: { required?: boolean } }>;
+					};
+					if (!Array.isArray(form?.body))
+						return fail("The issue form has no body fields. Choose a valid repository template.");
+					const entries = form.body.filter((entry) => typeof entry?.id === "string");
+					const ids = entries.map((entry) => entry.id as string);
+					const unknown = Object.keys(input.fields).filter((id) => !ids.includes(id));
+					if (unknown.length)
+						return fail(`Unknown form fields ${unknown.join(", ")}. Choose ${ids.join(", ") || "(none)"}.`);
+					const missing = entries
+						.filter((entry) => entry.validations?.required === true && !input.fields?.[entry.id as string]?.trim())
+						.map((entry) => entry.id);
+					if (missing.length) return fail(`Supply required form fields ${missing.join(", ")}.`);
+					if (ids.some((id) => ["title", "labels", "template", "body"].includes(id)))
+						return fail("The form uses reserved URL field ids. Choose a template with distinct ids.");
+					contentKeys = Object.keys(input.fields);
+					for (const [id, value] of Object.entries(input.fields)) query[id] = value;
+					content = entries
+						.filter((entry) => Object.hasOwn(input.fields as object, entry.id as string))
+						.map((entry) => `## ${entry.id}\n\n${input.fields?.[entry.id as string]}`)
+						.join("\n\n");
+				} else {
+					if (input.fields !== undefined || input.body === undefined || !input.body.trim())
+						return fail("Supply a nonempty body for a Markdown or blank issue and omit fields.");
+					content = input.body;
+					query.body = content;
+					contentKeys = ["body"];
+				}
+				prepared = preparedGithubUrl(`${repo}/issues/new`, query, contentKeys);
+				shared = !(await ownsGithubRepository(config, repo.split("/")[0] as string));
+			} catch (error) {
+				return fail(
+					`Could not validate the issue draft. ${String(error)}. Check the repository, template and gh authentication, then retry.`,
+				);
+			}
+			const header = [
+				messageHead(ctx),
+				"",
+				`📝 **Issue draft**${shared ? " · SHARED REPO" : ""}`,
+				`[${repo}](https://github.com/${repo})`,
+				`Template: ${template || "none"}`,
+				`Title: ${input.title}`,
+				`Labels: ${input.labels.join(", ") || "none"}`,
+				`[Open the prepared creation page](${prepared.url})`,
+				...(prepared.pasteBody ? ["Paste the draft into the creation page."] : []),
+				"The user opens the issue.",
+			].join("\n");
+			const fence = fenceFor(content);
+			let message = `${header}\n\n${fence}\n${content}\n${fence}`;
+			if (parsedLength(toTelegramHtml(message)) > TELEGRAM_TEXT_MAX) {
+				message = `${header}\n\nDraft attached as a Markdown document.`;
+				if (parsedLength(toTelegramHtml(message)) > TELEGRAM_TEXT_MAX)
+					return fail("The issue header exceeds Telegram's message limit. Shorten the title or labels and retry.");
+				const document = await uploadTelegram(
+					config,
+					"sendDocument",
+					{ chat_id: config.chatId, caption: `Issue draft for ${repo}` },
+					[{ field: "document", name: `issue-${randomUUID()}.md`, data: Buffer.from(content) }],
+				);
+				if (document === null) return fail("Telegram could not send the draft. Check the bot connection and retry.");
+			}
+			const sent = await sendOrEdit(config, "sendMessage", { chat_id: config.chatId }, message, "", "snippet");
+			if (sent === null) return fail("Telegram could not send the issue draft. Check the bot connection and retry.");
+			lastNotifiedAt = Date.now();
+			writeSessionRecord(ctx);
+			return {
+				content: [{ type: "text", text: "Draft sent. The user opens the issue." }],
+				details: { messageId: sent.message_id, url: prepared.url },
+			};
+		},
+	});
+
+	registerTool({
 		name: "notify_pr",
 		label: "PR Proposal",
 		description:
@@ -13597,22 +13789,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const sha = await prHeadSha(repo, branch);
 				const existing = await openPrForHead(repo, branch);
 				if (existing) return fail(`A PR from this head is already open at ${existing}. Use that PR instead.`);
-				const available = await githubJson<Array<{ name: string }>>([
-					"label",
-					"list",
-					"-R",
-					repo,
-					"--limit",
-					"1000",
-					"--json",
-					"name",
-				]);
-				const valid = available.map((label) => label.name);
-				const unknown = labels.filter((label) => !valid.includes(label));
-				if (unknown.length > 0)
-					return fail(
-						`Unknown labels ${unknown.join(", ")}. Choose repository labels ${valid.join(", ") || "(none)"}.`,
-					);
+				const labelError = await invalidGithubLabels(repo, labels);
+				if (labelError) return fail(labelError);
 				const template = await prTemplates(repo);
 				const shared = !(await ownsGithubRepository(cfg, owner));
 				const now = Date.now();
