@@ -58,6 +58,31 @@ check(
 check("a stash marker in the input cannot be forged", !toTelegramHtml("\u00000\u0000 `x`").includes("\u0000"));
 check("ampersands escape before anything else", toTelegramHtml("a & b") === "a &amp; b");
 
+heading("repository references");
+check(
+	"owner/repo#N links to that issue or pull request",
+	toTelegramHtml("see connetto-rs/sql-traits#808.") ===
+		'see <a href="https://github.com/connetto-rs/sql-traits/issues/808">connetto-rs/sql-traits#808</a>.',
+);
+check(
+	"a reference inside inline code stays code",
+	toTelegramHtml("`apache/datafusion-sqlparser-rs#3088`") === "<code>apache/datafusion-sqlparser-rs#3088</code>",
+);
+check(
+	"a reference inside a link label is not linked twice",
+	toTelegramHtml("[o/r#5](https://e.com/x)") === '<a href="https://e.com/x">o/r#5</a>',
+);
+check(
+	"a URL fragment is not read as a reference",
+	toTelegramHtml("https://e.com/a/b#12 and #158") === "https://e.com/a/b#12 and #158",
+);
+check("a reference whose number runs into letters is not linked", toTelegramHtml("o/r#5a") === "o/r#5a");
+check(
+	"a repository name with dots and underscores links whole",
+	toTelegramHtml("**rust-lang/rust_analyzer.vim#7**") ===
+		'<b><a href="https://github.com/rust-lang/rust_analyzer.vim/issues/7">rust-lang/rust_analyzer.vim#7</a></b>',
+);
+
 heading("native ask forms");
 {
 	const html = askFormHtml(
