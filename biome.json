@@ -16,6 +16,7 @@
 		}
 	},
 	"files": {
-		"includes": ["**", "!**/.git", "!**/node_modules", "!**/coverage", "!**/reports"]
+		"includes": ["**", "!**/.git", "!**/node_modules", "!**/coverage", "!**/reports"],
+		"maxSize": 4194304
 	}
 }

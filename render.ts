@@ -8,6 +8,26 @@ export const TELEGRAM_TEXT_MAX = 4096;
 export const TRUNCATION_NOTE = "\n\n(truncated, full text at the terminal)";
 export const BUTTON_TEXT_MAX = 60;
 
+export function preparedPrUrl(proposal: {
+	repo: string;
+	base: string;
+	head: string;
+	title: string;
+	body: string;
+	labels: string[];
+}): { url: string; pasteBody: boolean } {
+	const compare = `https://github.com/${proposal.repo}/compare/${encodeURIComponent(proposal.base)}...${encodeURIComponent(proposal.head)}`;
+	const query = new URLSearchParams({
+		quick_pull: "1",
+		title: proposal.title,
+		body: proposal.body,
+		labels: proposal.labels.join(","),
+	});
+	const pasteBody = `${compare}?${query}`.length > 6000;
+	if (pasteBody) query.delete("body");
+	return { url: `${compare}?${query}`, pasteBody };
+}
+
 /**
  * Single source for stance marker and colour. Telegram button styles offer only
  * red, green and blue, so the middle stance carries its colour in the marker.
