@@ -953,6 +953,7 @@ const TASK_PENDING_DIR = join(GRAPH_DIR, "task-pending");
 const WATCH_DIR = join(GRAPH_DIR, "watches");
 const PUSHED_DIR = join(GRAPH_DIR, "pushed");
 const REQUESTS_DIR = join(GRAPH_DIR, "requests");
+const REPLIES_DIR = join(STATE_DIR, "drafts", "replies");
 const RENDER_DIR = join(GRAPH_DIR, "render");
 const GRAPH_POLL_MS = 10 * 60_000;
 const WATCH_POLL_MS = 60_000;
@@ -990,6 +991,7 @@ const FINISHED_IDLE_MS = 30 * 60_000;
 const ALREADY_STARTING = "That session is already starting.";
 /** A pending or failed launch request is answered by expiry seven days after it was made. */
 const REQUEST_EXPIRY_MS = 7 * 24 * 3_600_000;
+const REPLY_EXPIRY_MS = 7 * 24 * 3_600_000;
 const DEPENDENCY_MESSAGE_TYPE = "omp-telegram.dependency";
 const MMDC_TIMEOUT_MS = 60_000;
 const PHOTO_MAX_BYTES = 10 * 1024 * 1024;
@@ -11677,6 +11679,38 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
+	/** Uploads and tracks a file, retrying rejected photos as documents. */
+	async function uploadFileMessage(
+		cfg: Config,
+		file: { name: string; caption: string; data: Uint8Array },
+		sentSession = snapshotSentSession(),
+		photoFallback?: { name: string; caption: string },
+	): Promise<TelegramMessage | null> {
+		const kind = photoFallback === undefined ? "document" : "photo";
+		showUploading(photoFallback === undefined ? "upload_document" : "upload_photo");
+		return withSentRecordMarker(async () => {
+			let caption = file.caption;
+			let accepted = await uploadTelegram<TelegramMessage>(
+				cfg,
+				photoFallback === undefined ? "sendDocument" : "sendPhoto",
+				{ chat_id: cfg.chatId, caption, [kind]: "attach://f0" },
+				[{ field: "f0", name: file.name, data: file.data }],
+			);
+			if (accepted === null && photoFallback !== undefined) {
+				caption = photoFallback.caption;
+				showUploading("upload_document");
+				accepted = await uploadTelegram<TelegramMessage>(
+					cfg,
+					"sendDocument",
+					{ chat_id: cfg.chatId, caption, document: "attach://f0" },
+					[{ field: "f0", name: photoFallback.name, data: file.data }],
+				);
+			}
+			if (accepted !== null) trackSent(accepted, "file", caption, sentSession);
+			return accepted;
+		});
+	}
+
 	registerTool({
 		name: "notify_file",
 		label: "Notify File",
@@ -11808,34 +11842,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				for (const [index, file] of loaded.entries()) {
 					const kind = file.photo ? "photo" : "document";
 					const name = nameOf(file.original, kind);
-					const fields: Record<string, string | number> = { ...base, caption: captionOf(name, index === 0) };
-					fields[kind] = "attach://f0";
-					let visibleCaption = String(fields.caption);
-					showUploading(file.photo ? "upload_photo" : "upload_document");
-					const sent = await withSentRecordMarker(async () => {
-						let accepted = await uploadTelegram<TelegramMessage>(
-							cfg,
-							file.photo ? "sendPhoto" : "sendDocument",
-							fields,
-							[{ field: "f0", name, data: file.data }],
-						);
-						// Telegram rejects photos over its dimension limits; the same bytes go through as a document.
-						if (accepted === null && file.photo) {
-							const fallback = nameOf(file.original, "document");
-							const retry: Record<string, string | number> = {
-								...base,
-								caption: captionOf(fallback, index === 0),
-								document: "attach://f0",
-							};
-							showUploading("upload_document");
-							accepted = await uploadTelegram<TelegramMessage>(cfg, "sendDocument", retry, [
-								{ field: "f0", name: fallback, data: file.data },
-							]);
-							visibleCaption = String(retry.caption);
-						}
-						if (accepted !== null) trackSent(accepted, "file", visibleCaption, sentSession);
-						return accepted;
-					});
+					const fallback = file.photo ? nameOf(file.original, "document") : undefined;
+					const sent = await uploadFileMessage(
+						cfg,
+						{ name, caption: captionOf(name, index === 0), data: file.data },
+						sentSession,
+						fallback === undefined ? undefined : { name: fallback, caption: captionOf(fallback, index === 0) },
+					);
 					if (sent === null) {
 						return {
 							content: [
@@ -11855,6 +11868,169 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return {
 				content: [{ type: "text", text: `Sent ${loaded.length} file${loaded.length === 1 ? "" : "s"} to Telegram.` }],
 				details: { messageIds: sentIds },
+			};
+		},
+	});
+
+	const replyEntry = z.object({ thread: z.string(), quote: z.string(), reply: z.string() });
+	type ReplyDraft = {
+		at: number;
+		version: string;
+		delivered: boolean;
+		replies: Array<{ thread: string; quote: string; reply: string }>;
+	};
+	/** Reads retained reply sets shared by sessions. */
+	function readReplyDraft(name: string): ReplyDraft | null {
+		const value = readJsonFile(join(REPLIES_DIR, name)) as Partial<ReplyDraft> | null;
+		if (
+			value === null ||
+			typeof value.at !== "number" ||
+			typeof value.version !== "string" ||
+			typeof value.delivered !== "boolean" ||
+			!Array.isArray(value.replies) ||
+			!value.replies.every(
+				(entry) =>
+					entry !== null &&
+					typeof entry.thread === "string" &&
+					typeof entry.quote === "string" &&
+					typeof entry.reply === "string",
+			)
+		)
+			return null;
+		return value as ReplyDraft;
+	}
+
+	registerTool({
+		name: "notify_replies",
+		label: "Review Reply Set",
+		description:
+			"Keep a shared review reply set and send the whole set as one Markdown document. `pr` must be `owner/repo#N` with a positive number. `replies` contains `thread` (review comment URL or `path:line`, the entry key), `quote` (the reviewer's short excerpt), and `reply` (verbatim text the user will post). `action` defaults to `set`, merging by thread, replacing known threads in place and appending new threads. An empty `reply` removes its thread. Repeated threads in one call use the last entry. Unchanged sets send nothing. `clear` drops the set without sending an empty document and ignores `replies`. Sets expire seven days after their last change. A malformed PR, invalid thread, empty merged set, or reply beginning with `that`, `this` or `it` is refused. Posted replies must name their subject in the reviewer's own words. Results name the file, count and added, replaced or removed threads. Failed uploads retain the set for retry with the same parameters.",
+		approval: "read",
+		strict: true,
+		parameters: z.object({
+			pr: z.string(),
+			replies: z.array(replyEntry),
+			action: z.enum(["set", "clear"]).optional(),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const requested = params as {
+				pr: string;
+				replies: Array<{ thread: string; quote: string; reply: string }>;
+				action?: "set" | "clear";
+			};
+			const fail = (text: string) => ({
+				content: [{ type: "text" as const, text: `Error: ${text}` }],
+				isError: true,
+			});
+			if (config === null) return fail("Configure Telegram before sending replies.");
+			const match = /^([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9_.-]+)#([1-9][0-9]*)$/u.exec(requested.pr);
+			if (match === null) return fail("Use a PR reference in owner/repo#N form with a positive number.");
+			const action = requested.action ?? "set";
+			if (action === "set") {
+				for (const entry of requested.replies) {
+					if (!/^(?:https:\/\/[^\s]+|[^\r\n]+:[1-9][0-9]*)$/u.test(entry.thread)) {
+						return fail("Use a review comment URL or path:line for each thread.");
+					}
+					if (/^\s*(?:that|this|it)\b/iu.test(entry.reply)) {
+						return fail(
+							"A posted reply must name its subject in the reviewer's own words. Replace the opening pronoun.",
+						);
+					}
+				}
+			}
+			const cfg = config;
+			const stateName = `${match[1]?.toLowerCase()}__${match[2]?.toLowerCase()}__${match[3]}.json`;
+			const name = `replies-${match[2]}-${match[3]}.md`;
+			mkdirSync(REPLIES_DIR, { recursive: true, mode: 0o700 });
+			const lock = join(REPLIES_DIR, "drafts.lock");
+			const merged = await withFileLock(lock, 5_000, () => {
+				for (const entry of listJson(REPLIES_DIR)) {
+					const parsed = readReplyDraft(entry);
+					if (parsed !== null && Date.now() - parsed.at >= REPLY_EXPIRY_MS) {
+						removePrivateStatePath(STATE_DIR, REPLIES_DIR, entry);
+					}
+				}
+				const previous = readReplyDraft(stateName);
+				const replies = [...(previous?.replies ?? [])];
+				if (action === "clear") {
+					if (previous !== null) removePrivateStatePath(STATE_DIR, REPLIES_DIR, stateName);
+					return { draft: null, added: [], replaced: [], removed: replies.map((entry) => entry.thread), empty: false };
+				}
+				for (const entry of requested.replies) {
+					const index = replies.findIndex((kept) => kept.thread === entry.thread);
+					if (entry.reply.length === 0) {
+						if (index !== -1) replies.splice(index, 1);
+					} else if (index === -1) replies.push(entry);
+					else replies[index] = entry;
+				}
+				const old = previous?.replies ?? [];
+				const added = replies
+					.filter((entry) => !old.some((kept) => kept.thread === entry.thread))
+					.map((entry) => entry.thread);
+				const replaced = replies
+					.filter((entry) =>
+						old.some(
+							(kept) => kept.thread === entry.thread && (kept.reply !== entry.reply || kept.quote !== entry.quote),
+						),
+					)
+					.map((entry) => entry.thread);
+				const removed = old
+					.filter((entry) => !replies.some((kept) => kept.thread === entry.thread))
+					.map((entry) => entry.thread);
+				if (replies.length === 0) return { draft: null, added, replaced, removed, empty: true };
+				const changed = JSON.stringify(old) !== JSON.stringify(replies);
+				const draft = changed ? { at: Date.now(), version: randomUUID(), delivered: false, replies } : previous;
+				if (changed) writePrivateJson(REPLIES_DIR, stateName, draft);
+				return { draft, added, replaced, removed, empty: false };
+			});
+			if (merged.empty) return fail("The merged set is empty. Add a reply or use action clear to drop the set.");
+			const count = merged.draft?.replies.length ?? 0;
+			const changes = [
+				merged.added.length > 0 ? `Added ${merged.added.join(", ")}.` : "",
+				merged.replaced.length > 0 ? `Replaced ${merged.replaced.join(", ")}.` : "",
+				merged.removed.length > 0 ? `Removed ${merged.removed.join(", ")}.` : "",
+			]
+				.filter(Boolean)
+				.join(" ");
+			const summary = `${name}, ${count} ${count === 1 ? "reply" : "replies"}.`;
+			if (merged.draft === null || merged.draft.delivered) {
+				return { content: [{ type: "text", text: `${summary} ${changes || "Unchanged, nothing sent."}` }] };
+			}
+			const draft = merged.draft;
+			const document = `# Replies on ${requested.pr}\n\n${draft.replies
+				.map(
+					(entry, index) =>
+						`## ${index + 1}. ${entry.thread}\n\n${entry.quote
+							.split("\n")
+							.map((line) => `> ${line}`)
+							.join("\n")}\n\n${entry.reply}`,
+				)
+				.join("\n\n")}`;
+			const caption = clip(
+				`${messageHead(ctx)}\n\n${requested.pr} · ${count} ${count === 1 ? "reply" : "replies"}`,
+				CAPTION_MAX,
+			);
+			const sent = await uploadFileMessage(cfg, { name, caption, data: new TextEncoder().encode(document) });
+			if (sent === null)
+				return fail(`Telegram rejected ${name}. Retry the same parameters.${throttleNote()}${outageNote()}`);
+			await withFileLock(lock, 5_000, () => {
+				const current = readReplyDraft(stateName);
+				if (current !== null && current.version === draft.version) {
+					writePrivateJson(REPLIES_DIR, stateName, { ...current, delivered: true });
+				}
+			});
+			lastNotifiedAt = Date.now();
+			writeSessionRecord(ctx);
+			return {
+				content: [{ type: "text", text: `Sent ${summary} ${changes}`.trim() }],
+				details: {
+					messageId: sent.message_id,
+					file: name,
+					count,
+					added: merged.added,
+					replaced: merged.replaced,
+					removed: merged.removed,
+				},
 			};
 		},
 	});
