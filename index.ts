@@ -1115,7 +1115,7 @@ const LAUNCH_REQUEST_STATES: readonly LaunchRequestState[] = [
 const WAITED_LAUNCH_STATES: readonly LaunchRequestState[] = ["pending", "launching", "failed"];
 
 interface RequestBase {
-	kind: "launch" | "pr";
+	kind: "launch" | "pr" | "push";
 	id: string;
 	requester: string;
 	owner: string;
@@ -1148,7 +1148,7 @@ interface LaunchRequest extends RequestBase {
 	tmuxWindow: number | null;
 }
 
-type PrRequestState =
+type ActionRequestState =
 	| "pending"
 	| "running"
 	| "done"
@@ -1158,7 +1158,7 @@ type PrRequestState =
 	| "superseded"
 	| "retracted"
 	| "expired";
-const PR_REQUEST_STATES: readonly PrRequestState[] = [
+const ACTION_REQUEST_STATES: readonly ActionRequestState[] = [
 	"pending",
 	"running",
 	"done",
@@ -1170,14 +1170,14 @@ const PR_REQUEST_STATES: readonly PrRequestState[] = [
 	"expired",
 ];
 
-type RequestState = LaunchRequestState | PrRequestState;
-const REQUEST_STATES = new Set<RequestState>([...LAUNCH_REQUEST_STATES, ...PR_REQUEST_STATES]);
+type RequestState = LaunchRequestState | ActionRequestState;
+const REQUEST_STATES = new Set<RequestState>([...LAUNCH_REQUEST_STATES, ...ACTION_REQUEST_STATES]);
 
-const PR_ACTION_TIMEOUT_MS = 60_000;
+const ACTION_REQUEST_TIMEOUT_MS = 60_000;
 
 interface PrRequest extends RequestBase {
 	kind: "pr";
-	state: PrRequestState;
+	state: ActionRequestState;
 	base: string;
 	branch: string;
 	title: string;
@@ -1192,13 +1192,32 @@ interface PrRequest extends RequestBase {
 	url: string;
 }
 
-type RequestCard = LaunchRequest | PrRequest;
+interface PushRequest extends RequestBase {
+	kind: "push";
+	state: ActionRequestState;
+	worktree: string;
+	remote: string;
+	remoteUrl: string;
+	destination: string;
+	branch: string;
+	sha: string;
+	remoteSha: string;
+	currentSha: string;
+	commits: string[];
+	count: number;
+	force: boolean;
+	shared: boolean;
+	next: string;
+}
+
+type ActionRequest = PrRequest | PushRequest;
+type RequestCard = LaunchRequest | ActionRequest;
 
 function parseRequestBase(raw: unknown): (RequestBase & Record<string, unknown>) | null {
 	if (raw === null || typeof raw !== "object") return null;
 	const request = raw as Record<string, unknown>;
 	const kind = request.kind === undefined ? "launch" : request.kind;
-	if (kind !== "launch" && kind !== "pr") return null;
+	if (kind !== "launch" && kind !== "pr" && kind !== "push") return null;
 	if (!isStateToken(request.id) || !isStateToken(request.requester)) return null;
 	for (const key of ["owner", "name", "error"]) {
 		if (typeof request[key] !== "string") return null;
@@ -1217,15 +1236,38 @@ function parsePrRequest(raw: unknown): PrRequest | null {
 	for (const key of ["base", "branch", "title", "body", "sha", "currentSha", "template", "url"]) {
 		if (typeof request[key] !== "string") return null;
 	}
-	if (!PR_REQUEST_STATES.includes(request.state as PrRequestState)) return null;
+	if (!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState)) return null;
 	if (!Array.isArray(request.labels) || !request.labels.every((label) => typeof label === "string")) return null;
 	if (typeof request.fork !== "boolean" || typeof request.shared !== "boolean" || typeof request.document !== "boolean")
 		return null;
 	return request as unknown as PrRequest;
 }
 
+function parsePushRequest(raw: unknown): PushRequest | null {
+	const request = parseRequestBase(raw);
+	if (request === null) return null;
+	for (const key of [
+		"worktree",
+		"remote",
+		"remoteUrl",
+		"destination",
+		"branch",
+		"sha",
+		"remoteSha",
+		"currentSha",
+		"next",
+	])
+		if (typeof request[key] !== "string") return null;
+	if (!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState)) return null;
+	if (!Array.isArray(request.commits) || !request.commits.every((entry) => typeof entry === "string")) return null;
+	if (typeof request.count !== "number" || typeof request.force !== "boolean" || typeof request.shared !== "boolean")
+		return null;
+	return request as unknown as PushRequest;
+}
+
 function parseRequest(raw: unknown): RequestCard | null {
 	if (raw === null || typeof raw !== "object") return null;
+	if ((raw as Record<string, unknown>).kind === "push") return parsePushRequest(raw);
 	return (raw as Record<string, unknown>).kind === "pr" ? parsePrRequest(raw) : parseLaunchRequest(raw);
 }
 
@@ -1274,7 +1316,7 @@ function readLaunchRequest(id: string): LaunchRequest | null {
 }
 
 function allLaunchRequests(): LaunchRequest[] {
-	return allRequests().filter((request): request is LaunchRequest => request.kind !== "pr");
+	return allRequests().filter((request): request is LaunchRequest => request.kind === "launch");
 }
 
 type PendingItem =
@@ -2168,14 +2210,14 @@ let githubLogin: Promise<string> | undefined;
 
 async function ownsGithubRepository(cfg: Config, owner: string): Promise<boolean> {
 	if (cfg.github.ownOwners.includes(owner.toLowerCase())) return true;
-	githubLogin ??= run("gh", ["api", "user", "--jq", ".login"], PR_ACTION_TIMEOUT_MS).then((result) =>
+	githubLogin ??= run("gh", ["api", "user", "--jq", ".login"], ACTION_REQUEST_TIMEOUT_MS).then((result) =>
 		result.ok ? result.stdout.toLowerCase() : "",
 	);
 	return owner.toLowerCase() === (await githubLogin);
 }
 
 async function githubJson<T>(args: string[]): Promise<T> {
-	const result = await run("gh", args, PR_ACTION_TIMEOUT_MS);
+	const result = await run("gh", args, ACTION_REQUEST_TIMEOUT_MS);
 	if (!result.ok) throw new Error(clip(result.stderr, 400));
 	try {
 		return JSON.parse(result.stdout) as T;
@@ -8321,11 +8363,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 		for (const request of allRequests()) {
 			const waiting =
-				request.kind === "pr"
+				request.kind !== "launch"
 					? ["pending", "running", "failed"].includes(request.state)
 					: WAITED_LAUNCH_STATES.includes(request.state);
 			if (request.requester === sessionId && waiting) {
-				waits.push(`the ${request.kind === "pr" ? "PR" : "launch"} card for ${request.owner}/${request.name}`);
+				waits.push(
+					`the ${request.kind === "pr" ? "PR" : request.kind === "push" ? "push" : "launch"} card for ${request.owner}/${request.name}`,
+				);
 			}
 		}
 		return [...new Set(waits)];
@@ -11178,18 +11222,104 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		].join("\n");
 	}
 
-	async function settlePrRequest(
+	async function pushGit(worktree: string, arguments_: string[]): Promise<string> {
+		const result = await run("git", ["-C", worktree, ...arguments_], ACTION_REQUEST_TIMEOUT_MS);
+		if (!result.ok) throw new Error(result.stderr);
+		return result.stdout.trim();
+	}
+
+	async function pushRemoteSha(request: Pick<PushRequest, "worktree" | "remote" | "branch">): Promise<string> {
+		const output = await pushGit(request.worktree, ["ls-remote", "--", request.remote, `refs/heads/${request.branch}`]);
+		return output.split(/\s/u)[0] as string;
+	}
+
+	function pushCardBody(request: PushRequest): string {
+		const repo = `${request.owner}/${request.name}`;
+		const status =
+			request.state === "done"
+				? `Pushed \`${request.sha}\`.`
+				: request.state === "stale"
+					? `Stale. Remote moved from \`${request.remoteSha || "(new branch)"}\` to \`${request.currentSha || "(deleted)"}\`.`
+					: request.state === "failed"
+						? `Failed. ${clip(request.error, 400)}`
+						: request.state === "running"
+							? "Pushing the reviewed commit."
+							: request.state;
+		return [
+			`📤 **Push proposal**${request.force ? " · **FORCE PUSH**" : ""}${request.shared ? " · SHARED REPO" : ""}`,
+			`[${repo}](https://github.com/${repo})`,
+			`Push \`${request.branch}\` (${request.count} commits) @ \`${request.sha.slice(0, 7)}\`?`,
+			...request.commits.map((entry) => `- ${entry}`),
+			...(request.count > request.commits.length ? [`${request.count - request.commits.length} more commits.`] : []),
+			`Next: ${request.next}`,
+			status,
+		].join("\n");
+	}
+
+	async function pushDestination(worktree: string, remote: string): Promise<string> {
+		const fetchUrl = await pushGit(worktree, ["remote", "get-url", "--all", remote]);
+		const pushUrl = await pushGit(worktree, ["remote", "get-url", "--push", "--all", remote]);
+		if (fetchUrl !== pushUrl || pushUrl.includes("\n"))
+			throw new Error("Use one matching fetch and push URL for the remote.");
+		return pushUrl;
+	}
+
+	async function runPushRequest(cfg: Config, request: PushRequest, recover = false): Promise<void> {
+		try {
+			const remoteUrl = await pushGit(request.worktree, ["config", "--get", `remote.${request.remote}.url`]);
+			if (remoteUrl !== request.remoteUrl) throw new Error("Remote URL changed. Propose the destination again.");
+			if ((await pushDestination(request.worktree, request.remote)) !== request.destination)
+				throw new Error("Push destination changed. Propose the destination again.");
+			const currentSha = await pushRemoteSha(request);
+			if (recover) {
+				if (currentSha === request.sha) await settleActionRequest(cfg, request, "done", `Pushed ${request.sha}.`);
+				else
+					await settleActionRequest(cfg, request, "failed", "Push interrupted. Retry the proposal.", {
+						error: "Interrupted before the recorded commit reached the remote.",
+					});
+				return;
+			}
+			if (currentSha !== request.remoteSha) {
+				await settleActionRequest(
+					cfg,
+					request,
+					"stale",
+					`Remote moved from ${request.remoteSha || "(new branch)"} to ${currentSha || "(deleted)"}. Propose again.`,
+					{ currentSha },
+				);
+				return;
+			}
+			await pushGit(request.worktree, ["cat-file", "-e", `${request.sha}^{commit}`]);
+			await pushGit(request.worktree, [
+				"push",
+				...(request.force ? [`--force-with-lease=refs/heads/${request.branch}:${request.remoteSha}`] : []),
+				"--",
+				request.remote,
+				`${request.sha}:refs/heads/${request.branch}`,
+			]);
+			await settleActionRequest(
+				cfg,
+				request,
+				"done",
+				`Pushed ${request.sha} to ${request.owner}/${request.name} branch ${request.branch}.`,
+			);
+		} catch (error) {
+			await settleActionRequest(cfg, request, "failed", `Push failed. ${String(error)}`, { error: String(error) });
+		}
+	}
+
+	async function settleActionRequest<Request extends ActionRequest>(
 		cfg: Config,
-		request: PrRequest,
-		state: PrRequestState,
+		request: Request,
+		state: ActionRequestState,
 		text: string,
-		changes: Partial<PrRequest> = {},
+		changes: Partial<Request> = {},
 	): Promise<void> {
-		const settled = await changeRequest(request, { ...changes, state, stateAt: Date.now() });
+		const settled = await changeRequest(request, { ...changes, state, stateAt: Date.now() } as Partial<Request>);
 		if (settled === null) return;
-		if (state === "done") ensureWatch(request.requester, settled.url);
+		if (state === "done" && settled.kind === "pr") ensureWatch(request.requester, settled.url);
 		tellRequester(settled, text);
-		detach(() => redrawRequestCard(cfg, settled), "PR card");
+		detach(() => redrawRequestCard(cfg, settled), "action card");
 	}
 
 	async function recoverPrRequest(cfg: Config, request: PrRequest): Promise<void> {
@@ -11199,14 +11329,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		try {
 			const url = await openPrForHead(`${request.owner}/${request.name}`, request.branch);
 			if (url.length > 0) {
-				await settlePrRequest(cfg, request, "done", `The PR is open at ${url}.`, { url });
+				await settleActionRequest(cfg, request, "done", `The PR is open at ${url}.`, { url });
 				return;
 			}
-			await settlePrRequest(cfg, request, "failed", "PR creation was interrupted. Retry the proposal.", {
+			await settleActionRequest(cfg, request, "failed", "PR creation was interrupted. Retry the proposal.", {
 				error: "Interrupted. GitHub has no open PR from this head.",
 			});
 		} catch (error) {
-			await settlePrRequest(cfg, request, "failed", `PR recovery failed. ${String(error)}`, { error: String(error) });
+			await settleActionRequest(cfg, request, "failed", `PR recovery failed. ${String(error)}`, {
+				error: String(error),
+			});
 		}
 	}
 
@@ -11217,11 +11349,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const sha = await prHeadSha(repo, request.branch);
 			const url = await openPrForHead(repo, request.branch);
 			if (url.length > 0) {
-				await settlePrRequest(cfg, request, "done", `The PR is already open at ${url}.`, { url });
+				await settleActionRequest(cfg, request, "done", `The PR is already open at ${url}.`, { url });
 				return;
 			}
 			if (sha !== request.sha) {
-				await settlePrRequest(
+				await settleActionRequest(
 					cfg,
 					request,
 					"stale",
@@ -11248,14 +11380,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					join(REQUESTS_DIR, bodyName),
 					...request.labels.flatMap((label) => ["--label", label]),
 				],
-				PR_ACTION_TIMEOUT_MS,
+				ACTION_REQUEST_TIMEOUT_MS,
 			);
 			if (!created.ok) throw new Error(created.stderr);
 			const opened = created.stdout.split(/\s+/u).find((value) => prWatchKeyOf(value) !== null);
 			if (opened === undefined) throw new Error("GitHub did not return the opened PR URL. Retry to recheck the head.");
-			await settlePrRequest(cfg, request, "done", `Opened ${opened}.`, { url: opened });
+			await settleActionRequest(cfg, request, "done", `Opened ${opened}.`, { url: opened });
 		} catch (error) {
-			await settlePrRequest(cfg, request, "failed", `PR creation failed for ${repo}. ${String(error)}`, {
+			await settleActionRequest(cfg, request, "failed", `PR creation failed for ${repo}. ${String(error)}`, {
 				error: String(error),
 			});
 		} finally {
@@ -11263,23 +11395,23 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
-	async function answerPrCallback(
+	async function answerActionCallback(
 		cfg: Config,
 		callback: TelegramCallbackQuery,
-		request: PrRequest,
+		request: ActionRequest,
 		action: string,
 	): Promise<void> {
 		let toast: string;
 		if (request.state === "running") toast = "That request is already running.";
 		else if (request.state !== "pending" && request.state !== "failed") toast = `That request is ${request.state}.`;
 		else if (action === "c") {
-			await settlePrRequest(
+			await settleActionRequest(
 				cfg,
 				request,
 				"declined",
-				`The PR proposal for ${request.owner}/${request.name} was declined.`,
+				`The ${request.kind === "push" ? "push" : "PR"} proposal for ${request.owner}/${request.name} was declined.`,
 			);
-			toast = "Not opening the PR.";
+			toast = request.kind === "push" ? "Not pushing." : "Not opening the PR.";
 		} else if (action === "l") {
 			const running = await changeRequest(request, {
 				state: "running",
@@ -11291,9 +11423,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			else {
 				detach(async () => {
 					await redrawRequestCard(cfg, running);
-					await runPrRequest(cfg, running);
-				}, "PR creation");
-				toast = "Rechecking the head before opening.";
+					if (running.kind === "push") await runPushRequest(cfg, running);
+					else await runPrRequest(cfg, running);
+				}, "card action");
+				toast =
+					request.kind === "push" ? "Rechecking the remote before pushing." : "Rechecking the head before opening.";
 			}
 		} else toast = "Unknown proposal action.";
 		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text: toast }, 10_000);
@@ -11302,11 +11436,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	/** The card's buttons while its request waits on a tap. A running launch shows none until it settles. */
 	function requestButtons(request: RequestCard): InlineButton[][] {
 		const open = request.state === "pending" || request.state === "failed";
-		if (request.kind === "pr")
+		if (request.kind !== "launch")
 			return [
 				[
 					{
-						text: "Open the PR",
+						text: request.kind === "push" ? "Push" : "Open the PR",
 						callback_data: `u:${request.id}:l`,
 						style: open ? "success" : undefined,
 						...(!open ? { disabled: {} } : {}),
@@ -11350,7 +11484,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	/** The card's full text, the requester's head on top and the state body below. */
 	function requestText(request: RequestCard): string {
-		const body = request.kind === "pr" ? prCardBody(request) : launchCardBody(request);
+		const body =
+			request.kind === "pr"
+				? prCardBody(request)
+				: request.kind === "push"
+					? pushCardBody(request)
+					: launchCardBody(request);
 		return request.head.length > 0 ? `${request.head}\n\n${body}` : body;
 	}
 
@@ -11387,8 +11526,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			state: request.state,
 			text,
 			summary:
-				request.kind === "pr"
-					? `PR proposal for ${request.owner}/${request.name} ${request.state}`
+				request.kind !== "launch"
+					? `${request.kind === "push" ? "Push" : "PR"} proposal for ${request.owner}/${request.name} ${request.state}`
 					: launchSummary(request.owner, request.name, request.state as LaunchOutcomeState),
 		};
 		writePrivateJson(
@@ -11420,7 +11559,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			kind: "inbox",
 			at: Date.now(),
 			updateId,
-			summary: `your reply to the ${request.kind === "pr" ? "PR proposal" : "upstream launch request"} for ${request.owner}/${request.name}: ${clip(text, 60)}`,
+			summary: `your reply to the ${request.kind === "pr" ? "PR proposal" : request.kind === "push" ? "push proposal" : "upstream launch request"} for ${request.owner}/${request.name}: ${clip(text, 60)}`,
 			entry,
 		};
 		writePrivateJson(join(PENDING_DIR, requester), `i-${updateId}.json`, item);
@@ -11492,8 +11631,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			);
 			return;
 		}
-		if (request.kind === "pr") {
-			await answerPrCallback(cfg, callback, request, action);
+		if (request.kind !== "launch") {
+			await answerActionCallback(cfg, callback, request, action);
 			return;
 		}
 		if (request.state === "launching") {
@@ -11556,22 +11695,34 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	function requestTick(): void {
 		const now = Date.now();
 		for (const request of allRequests()) {
-			if (request.kind === "pr") {
+			if (request.kind !== "launch") {
 				const cfg = config;
 				if (cfg !== null) {
 					if (
 						request.state === "running" &&
-						now - request.stateAt > PR_ACTION_TIMEOUT_MS * 3 &&
+						now - request.stateAt > ACTION_REQUEST_TIMEOUT_MS * 3 &&
 						!processRuns(request.launchPid)
 					) {
-						detach(() => recoverPrRequest(cfg, request), "PR recovery");
+						detach(async () => {
+							if (request.kind === "pr") await recoverPrRequest(cfg, request);
+							else {
+								const claimed = await changeRequest(request, { launchPid: process.pid, stateAt: Date.now() });
+								if (claimed !== null) await runPushRequest(cfg, claimed, true);
+							}
+						}, "proposal recovery");
 					} else if (
 						(request.state === "pending" || request.state === "failed") &&
 						now - request.at > REQUEST_EXPIRY_MS
 					) {
 						detach(
-							() => settlePrRequest(cfg, request, "expired", "The PR proposal expired after seven days."),
-							"PR expiry",
+							() =>
+								settleActionRequest(
+									cfg,
+									request,
+									"expired",
+									`The ${request.kind === "push" ? "push" : "PR"} proposal expired after seven days.`,
+								),
+							"action expiry",
 						);
 					}
 				}
@@ -12811,6 +12962,169 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return {
 				...sent,
 				content: [{ type: "text", text: `Wrote ${path} and delivered it as a ${sent.details?.delivery}.` }],
+			};
+		},
+	});
+
+	registerTool({
+		name: "notify_push",
+		label: "Push Proposal",
+		description:
+			"Propose a GitHub push for the session's git worktree. `action` defaults to `propose`, or use `retract` with the returned `id`. `remote` defaults to `origin`, `branch` to the checked-out branch, and `next` is a required nonempty line describing what follows the push. The card records the commit, remote tip and commits to push, marks shared repositories and force pushes, and waits for Push or Not yet. Push sends the recorded commit, using a force lease only when the card warned of a force push. Refuses an unpaired Telegram account, a non-worktree, invalid remote or branch, non-GitHub destination, missing history or default branch, unreadable Git state, nothing to push, an oversized card, and another running proposal for this destination. Retraction requires a pending or failed proposal belonging to this session. Remote movement makes the card stale, and push failures allow retry.",
+		approval: "read",
+		strict: true,
+		parameters: z.object({
+			action: z.enum(["propose", "retract"]).optional(),
+			id: z.string().optional(),
+			remote: z.string().optional(),
+			branch: z.string().optional(),
+			next: z.string().optional(),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const input = params as Record<string, unknown>;
+			const text = (key: string) => (typeof input[key] === "string" ? (input[key] as string).trim() : "");
+			const fail = (message: string) => ({
+				content: [{ type: "text" as const, text: `Error: ${message}` }],
+				isError: true,
+			});
+			if (config === null) return fail("Pair Telegram before proposing a push.");
+			const cfg = config;
+			if (text("action") === "retract") {
+				const request = readRequest(text("id"));
+				if (request?.kind !== "push") return fail("Pass the id of a recorded push proposal.");
+				if (request.requester !== sessionId) return fail("Ask the requesting session to retract this proposal.");
+				if (request.state !== "pending" && request.state !== "failed")
+					return fail(`This proposal is ${request.state}. Retract only pending or failed proposals.`);
+				const retracted = await changeRequest(request, { state: "retracted", stateAt: Date.now() });
+				if (retracted === null) return fail("The proposal changed. Read its card before retrying.");
+				await deleteRequestCard(cfg, retracted);
+				return {
+					content: [{ type: "text", text: `Retracted push proposal ${request.id}.` }],
+					details: { id: request.id },
+				};
+			}
+			const next = text("next");
+			if (!next || /[\r\n]/u.test(next)) return fail("Supply next as one nonempty line.");
+			const remote = text("remote") || "origin";
+			if (!/^[\w.-]+$/u.test(remote) || remote.startsWith("-")) return fail("Supply a configured remote name.");
+			let request: PushRequest;
+			try {
+				if ((await pushGit(ctx.cwd, ["rev-parse", "--is-inside-work-tree"])) !== "true")
+					return fail("Run from a git worktree.");
+				const worktree = await pushGit(ctx.cwd, ["rev-parse", "--show-toplevel"]);
+				const branch = text("branch") || (await pushGit(worktree, ["symbolic-ref", "--short", "HEAD"]));
+				await pushGit(worktree, ["check-ref-format", `refs/heads/${branch}`]);
+				const remoteUrl = await pushGit(worktree, ["config", "--get", `remote.${remote}.url`]);
+				const destination = await pushDestination(worktree, remote);
+				const repository =
+					/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/u.exec(
+						remoteUrl,
+					);
+				if (repository === null) return fail("Use a GitHub remote URL.");
+				const [, owner, name] = repository as unknown as [string, string, string];
+				const sha = await pushGit(worktree, ["rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
+				const remoteSha = await pushRemoteSha({ worktree, remote, branch });
+				if (sha === remoteSha) return fail("There is nothing to push. Create a commit before proposing.");
+				let base = remoteSha;
+				if (!base) {
+					const advertised = await pushGit(worktree, ["ls-remote", "--symref", "--", remote, "HEAD"]);
+					base = /^([a-f0-9]+)\s+HEAD$/mu.exec(advertised)?.[1] ?? "";
+					if (!base) return fail("Set the remote default branch before proposing a new branch.");
+				}
+				await pushGit(worktree, ["cat-file", "-e", `${base}^{commit}`]);
+				const ancestry = remoteSha
+					? await run("git", ["-C", worktree, "merge-base", "--is-ancestor", remoteSha, sha], ACTION_REQUEST_TIMEOUT_MS)
+					: null;
+				const count = Number(await pushGit(worktree, ["rev-list", "--count", `${base}..${sha}`]));
+				const commits = (await pushGit(worktree, ["log", "--format=%h %s", "-20", `${base}..${sha}`]))
+					.split("\n")
+					.filter(Boolean)
+					.map((entry) => clip(entry, 100));
+				const now = Date.now();
+				request = {
+					kind: "push",
+					id: randomUUID(),
+					requester: sessionId,
+					owner,
+					name,
+					worktree,
+					remote,
+					remoteUrl,
+					destination,
+					branch,
+					sha,
+					remoteSha,
+					currentSha: "",
+					count,
+					commits,
+					force: ancestry !== null && !ancestry.ok,
+					shared: !(await ownsGithubRepository(cfg, owner)),
+					next,
+					state: "pending",
+					at: now,
+					stateAt: now,
+					error: "",
+					head: messageHead(ctx),
+					launchPid: 0,
+					messageId: null,
+				};
+			} catch (error) {
+				return fail(
+					`Could not prepare the push. ${String(error)}. Check the worktree, fetch remote history and try again.`,
+				);
+			}
+			if (
+				parsedLength(toTelegramHtml(requestText({ ...request, state: "failed", error: "x".repeat(400) }))) >
+				TELEGRAM_TEXT_MAX
+			)
+				return fail("Shorten next or branch so the card fits Telegram.");
+			mkdirSync(REQUESTS_DIR, { recursive: true, mode: 0o700 });
+			const superseded = await withFileLock(join(REQUESTS_DIR, "proposals.lock"), 10_000, () => {
+				const previous = allRequests().filter(
+					(entry): entry is PushRequest =>
+						entry.kind === "push" &&
+						entry.requester === sessionId &&
+						entry.worktree === request.worktree &&
+						entry.remote === request.remote &&
+						entry.branch === request.branch,
+				);
+				if (previous.some((entry) => entry.state === "running")) return null;
+				writePrivateJson(REQUESTS_DIR, `${request.id}.json`, request);
+				const replaced = previous.filter((entry) => entry.state === "pending" || entry.state === "failed");
+				for (const entry of replaced)
+					writePrivateJson(REQUESTS_DIR, `${entry.id}.json`, { ...entry, state: "superseded", stateAt: Date.now() });
+				return replaced;
+			});
+			if (superseded === null) return fail("This branch has a running proposal. Wait for its result before proposing.");
+			for (const previous of superseded)
+				detach(() => redrawRequestCard(cfg, { ...previous, state: "superseded" }), "push superseded");
+			saveOwnNode(ctx);
+			const sent = await callTelegram<TelegramMessage>(
+				cfg,
+				"sendMessage",
+				{
+					chat_id: cfg.chatId,
+					text: toTelegramHtml(requestText(request)),
+					parse_mode: "HTML",
+					reply_markup: { inline_keyboard: requestButtons(request) },
+				},
+				15_000,
+			);
+			if (sent === null) {
+				removeStatePath(REQUESTS_DIR, `${request.id}.json`);
+				return fail("Telegram could not send the card. Check the connection and propose again.");
+			}
+			const current = readRequest(request.id);
+			if (current !== null) {
+				writePrivateJson(REQUESTS_DIR, `${request.id}.json`, { ...current, messageId: sent.message_id });
+				if (current.state !== "pending")
+					detach(() => redrawRequestCard(cfg, { ...current, messageId: sent.message_id }), "push card");
+			}
+			lastNotifiedAt = Date.now();
+			writeSessionRecord(ctx);
+			return {
+				content: [{ type: "text", text: `Nothing pushed yet. Proposal ${request.id} awaits Push or Not yet.` }],
+				details: { id: request.id, state: "pending", card: sent.message_id },
 			};
 		},
 	});

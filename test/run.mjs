@@ -11998,6 +11998,452 @@ check(
 	existsSync(freshTmp) && existsSync(join(sessionsDir, `${sweeper.id}.json`)),
 );
 
+heading("notify_push");
+{
+	writeConfig({ github: { ownOwners: ["account"] } });
+	const directory = join(root, "push-worktree");
+	const bare = join(root, "push-remote.git");
+	const git = (...arguments_) => execFileSync("git", arguments_, { encoding: "utf8" }).trim();
+	git("init", "--bare", "--initial-branch=main", bare);
+	git("init", "--initial-branch=main", directory);
+	git("-C", directory, "config", "user.email", "test@example.com");
+	git("-C", directory, "config", "user.name", "Test");
+	git("-C", directory, "commit", "--allow-empty", "-m", "Base");
+	git("-C", directory, "remote", "add", "origin", bare);
+	git("-C", directory, "push", "origin", "main");
+	git("-C", directory, "config", "remote.origin.url", "https://github.com/account/project.git");
+	git("-C", directory, "config", `url.${bare}.insteadOf`, "https://github.com/account/project.git");
+	git("-C", directory, "commit", "--allow-empty", "-m", "First change");
+	const pushBin = join(root, "push-bin");
+	mkdirSync(pushBin);
+	writeFileSync(
+		join(pushBin, "gh"),
+		`#!/bin/sh\nprintf '["api","user"]\\n' >> '${join(root, "proposal-commands.jsonl")}'\nprintf 'account\\n'\n`,
+		{ mode: 0o755 },
+	);
+	const oldPath = process.env.PATH;
+	process.env.PATH = `${pushBin}:${oldPath}`;
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const requester = spawn("01a070d0-0000-0000-0000-000000000001", directory);
+	await requester.fire("session_start");
+	requester.heartbeat();
+	await settle(100);
+	check("notify_push registers a strict proposal tool", requester.tools.get("notify_push")?.strict === true);
+	const invoke = (params = {}) =>
+		requester.tools
+			.get("notify_push")
+			.execute("push", { next: "Review the pushed change", ...params }, undefined, undefined, requester.ctx);
+	const requests = join(root, "notify-telegram/graph/requests");
+	const requestOf = (id) => JSON.parse(readFileSync(join(requests, `${id}.json`), "utf8"));
+	let sequence = 8_000_000;
+	const tap = async (id, action = "l") => {
+		api.queued = [
+			{
+				update_id: ++sequence,
+				callback_query: {
+					id: `push-${sequence}`,
+					data: `u:${id}:${action}`,
+					from: { id: CHAT },
+					message: { message_id: requestOf(id).messageId, chat: { id: CHAT } },
+				},
+			},
+		];
+		await requester.pump(300);
+		const deadline = performance.now() + 4000;
+		while (requestOf(id).state === "running" && performance.now() < deadline) await settle(30);
+	};
+	for (const params of [
+		{ next: "" },
+		{ next: "first\nsecond" },
+		{ remote: "bad remote" },
+		{ remote: "-origin" },
+		{ action: "retract", id: "missing" },
+	]) {
+		const refused = await invoke(params);
+		check(
+			`push rejects invalid input ${JSON.stringify(params)}`,
+			refused.isError && refused.content[0].text.startsWith("Error:"),
+		);
+	}
+	const outside = spawn("01a070d0-0000-0000-0000-000000000004", bare);
+	await outside.fire("session_start");
+	const bareResult = await outside.tools
+		.get("notify_push")
+		.execute("bare", { next: "Review" }, undefined, undefined, outside.ctx);
+	check(
+		"bare repository refusal asks for a worktree",
+		bareResult.isError && bareResult.content[0].text.includes("Run from a git worktree"),
+	);
+	await outside.fire("session_shutdown");
+	unlinkSync(join(root, "notify-telegram.json"));
+	const unpaired = spawn("01a070d0-0000-0000-0000-000000000005", directory);
+	await unpaired.fire("session_start");
+	const unpairedResult = await unpaired.tools
+		.get("notify_push")
+		.execute("unpaired", { next: "Review" }, undefined, undefined, unpaired.ctx);
+	check(
+		"unpaired push asks to pair Telegram",
+		unpairedResult.isError && unpairedResult.content[0].text.includes("Pair Telegram"),
+	);
+	await unpaired.fire("session_shutdown");
+	writeConfig({ github: { ownOwners: ["account"] } });
+	check(
+		"oversized push card asks for shorter input",
+		(await invoke({ next: "x".repeat(5000) })).content[0].text.includes("Shorten next or branch"),
+	);
+	mkdirSync(requests, { recursive: true });
+	const beforeSendFailure = new Set(readdirSync(requests));
+	api.failMethods = ["sendMessage"];
+	const sendFailure = await invoke();
+	api.failMethods = [];
+	check(
+		"failed push card send removes the unactionable proposal",
+		sendFailure.isError &&
+			sendFailure.content[0].text.includes("Telegram could not send") &&
+			readdirSync(requests).every((name) => beforeSendFailure.has(name)),
+	);
+	const proposed = await invoke();
+	check(
+		"push proposal records the reviewed commit",
+		requestOf(proposed.details.id).sha === git("-C", directory, "rev-parse", "HEAD"),
+	);
+	await tap(proposed.details.id);
+	check(
+		"fast-forward proposal pushes the recorded commit",
+		requestOf(proposed.details.id).state === "done" &&
+			git("--git-dir", bare, "rev-parse", "main") === requestOf(proposed.details.id).sha,
+	);
+	check("nothing to push is refused", (await invoke()).isError === true);
+	git("-C", directory, "checkout", "-b", "feature");
+	git("-C", directory, "commit", "--allow-empty", "-m", "Feature");
+	const fresh = await invoke();
+	await tap(fresh.details.id);
+	check(
+		"new branch proposal pushes to the bare remote",
+		requestOf(fresh.details.id).state === "done" &&
+			git("--git-dir", bare, "rev-parse", "feature") === requestOf(fresh.details.id).sha,
+	);
+	git("-C", directory, "reset", "--hard", "main");
+	git("-C", directory, "commit", "--allow-empty", "-m", "Replacement");
+	const force = await invoke();
+	check("rewritten branch proposal warns about force", requestOf(force.details.id).force === true);
+	await tap(force.details.id);
+	check(
+		"force proposal pushes with a lease",
+		requestOf(force.details.id).state === "done" &&
+			git("--git-dir", bare, "rev-parse", "feature") === requestOf(force.details.id).sha,
+	);
+	git("-C", directory, "reset", "--hard", "main");
+	git("-C", directory, "commit", "--allow-empty", "-m", "Racing replacement");
+	const raced = await invoke();
+	writeFileSync(
+		join(directory, ".git/hooks/pre-push"),
+		`#!/bin/sh\ngit --git-dir='${bare}' update-ref refs/heads/feature $(git rev-parse main)\n`,
+		{ mode: 0o755 },
+	);
+	await tap(raced.details.id);
+	check(
+		"force lease rejects a remote movement during push",
+		requestOf(raced.details.id).state === "failed" &&
+			git("--git-dir", bare, "rev-parse", "feature") === git("-C", directory, "rev-parse", "main"),
+	);
+	unlinkSync(join(directory, ".git/hooks/pre-push"));
+	git("--git-dir", bare, "update-ref", "refs/heads/feature", requestOf(raced.details.id).remoteSha);
+	await tap(raced.details.id);
+	check("failed push retries the recorded commit", requestOf(raced.details.id).state === "done");
+	git("-C", directory, "commit", "--allow-empty", "-m", "Pending");
+	const stale = await invoke();
+	git("--git-dir", bare, "update-ref", "refs/heads/feature", git("-C", directory, "rev-parse", "main"));
+	await tap(stale.details.id);
+	check(
+		"remote movement makes the proposal stale",
+		requestOf(stale.details.id).state === "stale" &&
+			requestOf(stale.details.id).currentSha === git("--git-dir", bare, "rev-parse", "feature"),
+	);
+	const superseded = await invoke();
+	const declined = await invoke();
+	check("same branch supersedes its pending proposal", requestOf(superseded.details.id).state === "superseded");
+	await tap(declined.details.id, "c");
+	check("Not yet declines the push", requestOf(declined.details.id).state === "declined");
+	const retracted = await invoke();
+	await invoke({ action: "retract", id: retracted.details.id });
+	check("requester retracts a push proposal", requestOf(retracted.details.id).state === "retracted");
+	const writeRequest = (id, changes) =>
+		writeFileSync(join(requests, `${id}.json`), JSON.stringify({ ...requestOf(id), ...changes }));
+	const running = await invoke();
+	writeRequest(running.details.id, { state: "running" });
+	await tap(running.details.id);
+	await tap(running.details.id, "c");
+	check("running push ignores action and Not yet", requestOf(running.details.id).state === "running");
+	check("running push refuses supersession", (await invoke()).isError === true);
+	check(
+		"running push refuses retraction",
+		(await invoke({ action: "retract", id: running.details.id })).isError === true,
+	);
+	writeRequest(running.details.id, { state: "failed" });
+	const replacement = await invoke();
+	check("failed push is superseded", requestOf(running.details.id).state === "superseded");
+	writeRequest(replacement.details.id, { state: "failed" });
+	await tap(replacement.details.id, "c");
+	check("failed push can be declined", requestOf(replacement.details.id).state === "declined");
+	await tap(replacement.details.id);
+	await tap(replacement.details.id, "c");
+	check("closed push ignores both buttons", requestOf(replacement.details.id).state === "declined");
+	check(
+		"closed push refuses retraction",
+		(await invoke({ action: "retract", id: replacement.details.id })).isError === true,
+	);
+	const foreign = spawn("01a070d0-0000-0000-0000-000000000002", directory);
+	await foreign.fire("session_start");
+	const protectedCard = await invoke();
+	const forbidden = await foreign.tools
+		.get("notify_push")
+		.execute("foreign", { action: "retract", id: protectedCard.details.id }, undefined, undefined, foreign.ctx);
+	check(
+		"another session cannot retract a push",
+		forbidden.isError && requestOf(protectedCard.details.id).state === "pending",
+	);
+	await foreign.fire("session_shutdown");
+	writeRequest(protectedCard.details.id, { state: "failed" });
+	await invoke({ action: "retract", id: protectedCard.details.id });
+	check("failed push can be retracted", requestOf(protectedCard.details.id).state === "retracted");
+	const waitState = async (id, state) => {
+		const deadline = performance.now() + 4000;
+		while (requestOf(id).state !== state && performance.now() < deadline) await settle(30);
+	};
+	for (const state of ["pending", "failed"]) {
+		const expired = await invoke();
+		writeRequest(expired.details.id, { state, at: Date.now() - 8 * 86400_000 });
+		requester.heartbeat();
+		await waitState(expired.details.id, "expired");
+		check(`${state} push expires after seven days`, requestOf(expired.details.id).state === "expired");
+	}
+	for (const completed of [false, true]) {
+		const interrupted = await invoke();
+		if (completed)
+			git("-C", directory, "push", "--force", "origin", `${requestOf(interrupted.details.id).sha}:refs/heads/feature`);
+		writeRequest(interrupted.details.id, { state: "running", stateAt: Date.now() - 200_000, launchPid: 999_999_999 });
+		requester.heartbeat();
+		await waitState(interrupted.details.id, completed ? "done" : "failed");
+		check(
+			`interrupted push recovers as ${completed ? "done" : "failed"}`,
+			requestOf(interrupted.details.id).state === (completed ? "done" : "failed"),
+		);
+	}
+	git("-C", directory, "commit", "--allow-empty", "-m", "Reply target");
+	const routed = await invoke();
+	for (const state of ["pending", "running", "failed", "done"]) {
+		writeRequest(routed.details.id, { state, stateAt: Date.now() });
+		api.queued = [
+			{
+				update_id: ++sequence,
+				message: {
+					message_id: sequence,
+					chat: { id: CHAT },
+					text: `push reply ${state}`,
+					reply_to_message: { message_id: requestOf(routed.details.id).messageId },
+				},
+			},
+		];
+		await requester.pump(150);
+		await requester.pump(150);
+		check(
+			`text reply routes while push is ${state}`,
+			requester.steers.some((steer) => steerText(steer).includes(`push reply ${state}`)) &&
+				requestOf(routed.details.id).state === state,
+		);
+	}
+	git("-C", directory, "remote", "add", "local", bare);
+	check("non-GitHub remote is refused", (await invoke({ remote: "local" })).isError === true);
+	git("-C", directory, "config", "remote.origin.pushurl", "https://github.com/other/project.git");
+	check("different push destination is refused", (await invoke()).isError === true);
+	git("-C", directory, "config", "--unset", "remote.origin.pushurl");
+	const destination = await invoke();
+	git("-C", directory, "config", "remote.origin.pushurl", "https://github.com/other/project.git");
+	await tap(destination.details.id);
+	check("changed push destination fails before pushing", requestOf(destination.details.id).state === "failed");
+	git("-C", directory, "config", "--unset", "remote.origin.pushurl");
+	const changedUrl = await invoke();
+	git("-C", directory, "config", "remote.origin.url", bare);
+	await tap(changedUrl.details.id);
+	check(
+		"changed remote URL requires a fresh proposal",
+		requestOf(changedUrl.details.id).state === "failed" &&
+			requestOf(changedUrl.details.id).error.includes("Remote URL changed"),
+	);
+	git("-C", directory, "config", "remote.origin.url", "https://github.com/account/project.git");
+	const changedRewrite = await invoke();
+	const otherBare = join(root, "push-other.git");
+	git("clone", "--bare", bare, otherBare);
+	git("-C", directory, "config", "--unset", `url.${bare}.insteadOf`);
+	git("-C", directory, "config", `url.${otherBare}.insteadOf`, "https://github.com/account/project.git");
+	await tap(changedRewrite.details.id);
+	check(
+		"changed URL rewrite requires a fresh proposal",
+		requestOf(changedRewrite.details.id).state === "failed" &&
+			requestOf(changedRewrite.details.id).error.includes("Push destination changed"),
+	);
+	git("-C", directory, "config", "--unset", `url.${otherBare}.insteadOf`);
+	git("-C", directory, "config", `url.${bare}.insteadOf`, "https://github.com/account/project.git");
+	const deletedBranch = await invoke();
+	const previousTip = git("--git-dir", bare, "rev-parse", "feature");
+	git("--git-dir", bare, "update-ref", "-d", "refs/heads/feature");
+	await tap(deletedBranch.details.id);
+	check(
+		"deleted remote branch is shown on stale card",
+		requestOf(deletedBranch.details.id).state === "stale" &&
+			called("editMessageText").some(
+				(call) =>
+					call.body.message_id === requestOf(deletedBranch.details.id).messageId &&
+					call.body.text.includes("(deleted)"),
+			),
+	);
+	const appearedBranch = await invoke();
+	git("--git-dir", bare, "update-ref", "refs/heads/feature", previousTip);
+	await tap(appearedBranch.details.id);
+	check(
+		"new remote branch invalidates an uncreated branch proposal",
+		requestOf(appearedBranch.details.id).state === "stale" &&
+			called("editMessageText").some(
+				(call) =>
+					call.body.message_id === requestOf(appearedBranch.details.id).messageId &&
+					call.body.text.includes("(new branch)"),
+			),
+	);
+	git("-C", directory, "branch", "no-default");
+	git("--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/missing");
+	const missingDefault = await invoke({ branch: "no-default" });
+	check(
+		"new branch requires an advertised remote default",
+		missingDefault.isError && missingDefault.content[0].text.includes("Set the remote default branch"),
+	);
+	git("--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/main");
+	const malformed = await invoke();
+	const valid = requestOf(malformed.details.id);
+	for (const [label, changes] of [
+		["base", { owner: null }],
+		["path", { worktree: null }],
+		["state", { state: "invented" }],
+		["commits array", { commits: null }],
+		["commit text", { commits: [7] }],
+		["count", { count: null }],
+		["force", { force: null }],
+		["shared", { shared: null }],
+	]) {
+		writeFileSync(join(requests, `${valid.id}.json`), JSON.stringify({ ...valid, ...changes }));
+		const refused = await invoke({ action: "retract", id: valid.id });
+		check(
+			`damaged push ${label} cannot be acted on`,
+			refused.isError && refused.content[0].text.includes("recorded push proposal"),
+		);
+	}
+	writeFileSync(join(requests, `${valid.id}.json`), JSON.stringify(valid));
+	holdFreshLock(join(requests, "proposals.lock"));
+	const pendingRetractions = Promise.all([
+		invoke({ action: "retract", id: valid.id }),
+		invoke({ action: "retract", id: valid.id }),
+	]);
+	await settle(30);
+	unlinkSync(join(requests, "proposals.lock"));
+	const retractions = await pendingRetractions;
+	check(
+		"concurrent retractions preserve the settled card",
+		retractions.filter((result) => !result.isError).length === 1 &&
+			retractions.some((result) => result.content[0].text.includes("proposal changed")) &&
+			requestOf(valid.id).state === "retracted",
+	);
+	let releaseSend;
+	api.sendMessageGate = new Promise((resolve) => {
+		releaseSend = resolve;
+	});
+	const publishing = invoke();
+	const publicationDeadline = performance.now() + 4000;
+	let publishingRequest;
+	while (performance.now() < publicationDeadline) {
+		publishingRequest = readdirSync(requests)
+			.filter((name) => name.endsWith(".json"))
+			.map((name) => JSON.parse(readFileSync(join(requests, name), "utf8")))
+			.find(
+				(request) => request.requester === requester.id && request.state === "pending" && request.messageId === null,
+			);
+		if (publishingRequest) break;
+		await settle(20);
+	}
+	writeRequest(publishingRequest.id, { state: "declined" });
+	releaseSend();
+	api.sendMessageGate = null;
+	const published = await publishing;
+	await settle(100);
+	check(
+		"late push publication shows its settled state",
+		requestOf(published.details.id).state === "declined" &&
+			called("editMessageText").some(
+				(call) => call.body.message_id === published.details.card && call.body.text.includes("declined"),
+			),
+	);
+	writeFileSync(join(pushBin, "git"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+	const silentFailure = await invoke();
+	unlinkSync(join(pushBin, "git"));
+	check(
+		"silent Git failure names the failed preparation",
+		silentFailure.isError && silentFailure.content[0].text.includes("Command failed"),
+	);
+	git("-C", directory, "branch", "many", "main");
+	let parent = git("-C", directory, "rev-parse", "main");
+	const tree = git("-C", directory, "rev-parse", "main^{tree}");
+	for (let number = 0; number < 22; number++)
+		parent = git("-C", directory, "commit-tree", tree, "-p", parent, "-m", `Change ${number}`);
+	git("-C", directory, "update-ref", "refs/heads/many", parent);
+	const many = await invoke({ branch: "many" });
+	check(
+		"large push lists twenty commits and the omitted count",
+		requestOf(many.details.id).commits.length === 20 &&
+			requestOf(many.details.id).count === 22 &&
+			called("sendMessage").some((call) => call.body.text?.includes("2 more commits.")),
+	);
+	git("-C", directory, "remote", "add", "shared", "https://github.com/team/project.git");
+	git("-C", directory, "config", `url.${bare}.insteadOf`, "https://github.com/team/project.git");
+	const shared = await invoke({ remote: "shared" });
+	check(
+		"shared push identifies the public destination",
+		requestOf(shared.details.id).shared &&
+			called("sendMessage").some(
+				(call) => call.body.text?.includes("SHARED REPO") && call.body.text.includes("team/project"),
+			),
+	);
+	git("-C", directory, "config", `url.${bare}.insteadOf`, "https://github.com/account/project.git");
+	const ended = await invoke();
+	await requester.fire("session_shutdown");
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const holder = spawn("01a070d0-0000-0000-0000-000000000003", directory);
+	await holder.fire("session_start");
+	holder.heartbeat();
+	api.queued = [
+		{
+			update_id: ++sequence,
+			callback_query: {
+				id: `push-${sequence}`,
+				data: `u:${ended.details.id}:c`,
+				from: { id: CHAT },
+				message: { message_id: requestOf(ended.details.id).messageId, chat: { id: CHAT } },
+			},
+		},
+	];
+	await holder.pump(250);
+	check(
+		"ended requester holds push news for resume",
+		requestOf(ended.details.id).state === "declined" &&
+			readdirSync(join(root, "notify-telegram/graph/pending", requester.id)).some((name) =>
+				readFileSync(join(root, "notify-telegram/graph/pending", requester.id, name), "utf8").includes(
+					ended.details.id,
+				),
+			),
+	);
+	await holder.fire("session_shutdown");
+	process.env.PATH = oldPath;
+	writeConfig();
+}
+
 heading("notify_pr");
 {
 	const proposalBin = join(root, "proposal-bin");
@@ -12017,7 +12463,7 @@ heading("notify_pr");
 	};
 	const saveRemote = () => writeFileSync(remoteFile, JSON.stringify(remote));
 	saveRemote();
-	writeFileSync(commandsFile, "");
+	writeFileSync(commandsFile, "", { flag: "a" });
 	writeFileSync(
 		join(proposalBin, "gh"),
 		`#!/usr/bin/env node
@@ -12116,6 +12562,14 @@ else if (args[0] === "pr" && args[1] === "create") {
 			.at(-1)?.body;
 	check("notify_pr registers a strict proposal tool", requester.tools.get("notify_pr")?.strict === true);
 	const proposed = await invoke(fields);
+	const validProposal = requestOf(proposed.details.id);
+	writeFileSync(join(requests, `${proposed.details.id}.json`), JSON.stringify({ ...validProposal, state: "invented" }));
+	const damagedProposal = await invoke({ action: "retract", id: proposed.details.id });
+	check(
+		"damaged PR state cannot be retracted",
+		damagedProposal.isError && damagedProposal.content[0].text.includes("recorded PR proposal"),
+	);
+	writeFileSync(join(requests, `${proposed.details.id}.json`), JSON.stringify(validProposal));
 	const id = proposed.details.id;
 	check(
 		"PR proposal remains pending without creating a PR",
@@ -12359,6 +12813,26 @@ else if (args[0] === "pr" && args[1] === "create") {
 	check(
 		"interrupted PR action finds the opened PR and watches it",
 		requestOf(interruptedDone.details.id).url.endsWith("/10"),
+	);
+	remote.open = [];
+	saveRemote();
+	const recoveryFailure = await invoke({ ...fields, head: "recovery-error" });
+	writeFileSync(
+		join(requests, `${recoveryFailure.details.id}.json`),
+		JSON.stringify({
+			...requestOf(recoveryFailure.details.id),
+			state: "running",
+			stateAt: Date.now() - 200_000,
+			launchPid: 999_999_999,
+		}),
+	);
+	remote.open = null;
+	saveRemote();
+	requester.heartbeat();
+	await waitState(recoveryFailure.details.id, "failed");
+	check(
+		"PR recovery failure reports a retryable error",
+		requestOf(recoveryFailure.details.id).state === "failed" && requestOf(recoveryFailure.details.id).error.length > 0,
 	);
 	remote.open = [];
 	saveRemote();
