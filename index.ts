@@ -2178,17 +2178,22 @@ function freeRemoteName(remotes: ReadonlyMap<string, unknown>, preferred: string
 }
 
 /** Excludes a path through the checkout's private exclude, shared across worktrees, never through tracked `.gitignore`. */
-function excludePath(clonePath: string, entry: string): void {
-	const file = join(clonePath, ".git", "info", "exclude");
+function excludePath(gitDirectory: string, entry: string): boolean {
+	const file = join(gitDirectory, "info", "exclude");
 	let current = "";
 	try {
 		current = readFileSync(file, "utf8");
-	} catch {}
-	if (current.split("\n").some((line) => line.trim() === entry.trim())) return;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+	}
+	if (current.split("\n").some((line) => line.trim() === entry.trim())) return true;
 	try {
-		mkdirSync(join(clonePath, ".git", "info"), { recursive: true });
+		mkdirSync(join(gitDirectory, "info"), { recursive: true });
 		writeFileSync(file, `${current}${current.length === 0 || current.endsWith("\n") ? "" : "\n"}${entry}\n`);
-	} catch {}
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /** A short kebab identifier for the branch and worktree, derived from the problem when the caller gives none. */
@@ -2478,7 +2483,7 @@ async function openWorktree(
 		await rollback();
 		return { ok: false, error: `could not write the request into the worktree: ${(error as Error).message}` };
 	}
-	excludePath(clonePath, "upstream/");
+	excludePath(join(clonePath, ".git"), "upstream/");
 	const kickoff = upstreamKickoff(a, target, clone, branch, parent);
 	const launch: LaunchRecord = {
 		id: randomUUID(),
@@ -12160,6 +12165,108 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		},
 	});
 
+	/** Sends an intact copy block, with optional document delivery above the message limit. */
+	async function sendSnippet(
+		params: { purpose?: unknown; text: string; language?: unknown },
+		ctx: ExtensionContext,
+		documentPath?: string,
+	): Promise<{
+		content: Array<{ type: "text"; text: string }>;
+		isError?: boolean;
+		details?: { messageId: number; characters: number; delivery: "snippet" | "document" };
+	}> {
+		const p = params;
+		if (config === null) {
+			return { content: [{ type: "text", text: "Error: Telegram is not configured" }], isError: true };
+		}
+		const purpose = typeof p.purpose === "string" ? clip(p.purpose.trim(), SNIPPET_PURPOSE_MAX) : "";
+		// Trailing newlines are invisible in a code block and only cost room, never meaning.
+		const payload = p.text.replace(/\n+$/, "");
+		const language = typeof p.language === "string" ? p.language.trim() : "";
+		if (purpose.length === 0) {
+			return {
+				content: [{ type: "text", text: 'Error: purpose must say where the text goes, such as "PR body for #9"' }],
+				isError: true,
+			};
+		}
+		if (payload.trim().length === 0) {
+			return { content: [{ type: "text", text: "Error: text must not be empty" }], isError: true };
+		}
+		if (!/^[A-Za-z0-9_+-]*$/u.test(language)) {
+			return {
+				content: [
+					{ type: "text", text: `Error: language must be a bare fence tag such as ts or bash, not "${language}"` },
+				],
+				isError: true,
+			};
+		}
+		const fence = fenceFor(payload);
+		// Everything above the block is a plain label, and a backtick run in a session name or in
+		// the purpose would open a fence that swallows the payload's own opener, leaving the text
+		// meant for copying outside the block.
+		const label = `${messageHead(ctx)}\n\n**\u{1F4CB} Copy: ${purpose}**`.replaceAll("`", "");
+		const plain = `${label}\n${fence}${language}\n${payload}\n${fence}`;
+		// The same budget `fitToTelegram` fits against, checked here so an oversized payload is
+		// refused whole rather than arriving cut in half.
+		const size = plain.length;
+		if (size > TELEGRAM_TEXT_MAX) {
+			if (documentPath !== undefined) {
+				const name = standardFileName({
+					at: Date.now(),
+					kind: "document",
+					owner: fileOwner(sessionTag, badgeEmoji),
+					original: basename(documentPath),
+				});
+				const caption = `${clip(messageHead(ctx), Math.max(0, CAPTION_MAX - name.length - 2))}\n\n${name}`;
+				const sent = await uploadFileMessage(config, {
+					name,
+					caption,
+					data: Buffer.from(String(p.text), "utf8"),
+				});
+				if (sent === null) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Error: Telegram rejected the document.${throttleNote()}${outageNote()} Send the saved file with notify_file.`,
+							},
+						],
+						isError: true,
+					};
+				}
+				lastNotifiedAt = Date.now();
+				writeSessionRecord(ctx);
+				return {
+					content: [{ type: "text", text: "Sent as a document." }],
+					details: { messageId: sent.message_id, characters: payload.length, delivery: "document" },
+				};
+			}
+			const room = Math.max(0, payload.length - (size - TELEGRAM_TEXT_MAX));
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Error: nothing was sent, because the message would be ${size} characters against Telegram's ${TELEGRAM_TEXT_MAX} and text meant for pasting must never be cut. Send about ${room} characters or fewer, split it over several calls, or write it to a file and send that with notify_file.`,
+					},
+				],
+				isError: true,
+			};
+		}
+		const sent = await sendOrEdit(config, "sendMessage", { chat_id: config.chatId }, plain, "", "snippet");
+		if (sent === null) {
+			return {
+				content: [{ type: "text", text: `Error: Telegram rejected the snippet.${throttleNote()}${outageNote()}` }],
+				isError: true,
+			};
+		}
+		lastNotifiedAt = Date.now();
+		writeSessionRecord(ctx);
+		return {
+			content: [{ type: "text", text: `Sent ${payload.length} characters as a copyable block.` }],
+			details: { messageId: sent.message_id, characters: payload.length, delivery: "snippet" },
+		};
+	}
+
 	/**
 	 * Text the user has to paste somewhere else. The message ends on a single fenced block holding
 	 * the payload verbatim, so the copy control Telegram draws on that block yields exactly the
@@ -12180,64 +12287,104 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			language: z.string().optional(),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const p = params as { purpose?: unknown; text?: unknown; language?: unknown };
-			if (config === null) {
-				return { content: [{ type: "text", text: "Error: Telegram is not configured" }], isError: true };
+			return sendSnippet(params as { purpose?: unknown; text: string; language?: unknown }, ctx);
+		},
+	});
+
+	registerTool({
+		name: "notify_review",
+		label: "Notify Review",
+		description:
+			"Save and deliver a review containing only defects that must change before approval. `pr` is owner/repo#N. `verdict` is Approve or Request changes. Approve requires empty `notes` and no `summary`. Request changes requires at least one note or a nonempty `summary`, a short top-level comment. Each note has `path`, a positive `line` number or ascending start-end string, nonempty `text`, and optional verbatim `suggestion`. The document starts with the verdict, followed by the summary and path:line note headings with fenced suggestions. Writes reviews/pr-N.md at the session's git top level and adds /reviews/ once to the common git info/exclude. Refuses outside a git worktree, invalid fields or verdict combinations, and filesystem failures. Correct the fields or use a git worktree before retrying. Delivers a copyable md snippet, or a document above Telegram's message limit, and reports the saved path and delivery method. Telegram failures leave the file available for notify_file.",
+		approval: "read",
+		strict: true,
+		parameters: z.object({
+			pr: z.string(),
+			verdict: z.enum(["Approve", "Request changes"]),
+			summary: z.string().optional(),
+			notes: z.array(
+				z.object({
+					path: z.string(),
+					line: z.union([z.number(), z.string()]),
+					text: z.string(),
+					suggestion: z.string().optional(),
+				}),
+			),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const request = params as {
+				pr: string;
+				verdict: "Approve" | "Request changes";
+				summary?: string;
+				notes: Array<{ path: string; line: number | string; text: string; suggestion?: string }>;
+			};
+			const refuse = (text: string) => ({
+				content: [{ type: "text" as const, text: `Error: ${text}` }],
+				isError: true,
+			});
+			if (config === null) return refuse("Telegram is not configured. Configure Telegram before sending a review.");
+			const reference = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9]\d*)$/u.exec(request.pr);
+			if (!reference) return refuse("pr must be owner/repo#N. Supply a complete pull request reference.");
+			const summary = request.summary?.trim() ?? "";
+			if (
+				(request.verdict === "Approve" && (request.notes.length > 0 || request.summary !== undefined)) ||
+				(request.verdict === "Request changes" && request.notes.length === 0 && summary.length === 0)
+			) {
+				return refuse(
+					"A review carries only defects that must change before approval. Use Approve without notes or summary, or Request changes with a note or summary.",
+				);
 			}
-			const purpose = typeof p.purpose === "string" ? clip(p.purpose.trim(), SNIPPET_PURPOSE_MAX) : "";
-			// Trailing newlines are invisible in a code block and only cost room, never meaning.
-			const payload = typeof p.text === "string" ? p.text.replace(/\n+$/, "") : "";
-			const language = typeof p.language === "string" ? p.language.trim() : "";
-			if (purpose.length === 0) {
-				return {
-					content: [{ type: "text", text: 'Error: purpose must say where the text goes, such as "PR body for #9"' }],
-					isError: true,
-				};
+			for (const note of request.notes) {
+				const range = typeof note.line === "string" ? /^([1-9]\d*)-([1-9]\d*)$/u.exec(note.line) : null;
+				const validLine =
+					typeof note.line === "number"
+						? Number.isSafeInteger(note.line) && note.line > 0
+						: range !== null && Number.isSafeInteger(Number(range[2])) && Number(range[1]) <= Number(range[2]);
+				if (!note.path.trim() || /[\r\n]/u.test(note.path) || !note.text.trim() || !validLine) {
+					return refuse(
+						"Each note needs a single-line path, a positive line number or ascending start-end range, and defect text. Correct the note before retrying.",
+					);
+				}
 			}
-			if (payload.trim().length === 0) {
-				return { content: [{ type: "text", text: "Error: text must not be empty" }], isError: true };
+			const top = await run("git", ["-C", ctx.cwd, "rev-parse", "--show-toplevel"], 10_000);
+			if (!top.ok) return refuse("The session is outside a git worktree. Run notify_review from a git worktree.");
+			const common = await run("git", ["-C", ctx.cwd, "rev-parse", "--git-common-dir"], 10_000);
+			if (!common.ok) return refuse("Cannot find the common git directory. Restore git metadata before retrying.");
+			const sections: string[] = [request.verdict];
+			if (summary) sections.push(summary);
+			for (const note of request.notes) {
+				let section = `### ${note.path}:${note.line}\n${note.text}`;
+				if (note.suggestion !== undefined) {
+					const fence = fenceFor(note.suggestion);
+					section += `\n\n${fence}suggestion\n${note.suggestion}\n${fence}`;
+				}
+				sections.push(section);
 			}
-			if (!/^[A-Za-z0-9_+-]*$/u.test(language)) {
-				return {
-					content: [
-						{ type: "text", text: `Error: language must be a bare fence tag such as ts or bash, not "${language}"` },
-					],
-					isError: true,
-				};
+			const document = sections.join("\n\n");
+			const path = join(top.stdout, "reviews", `pr-${reference[3]}.md`);
+			try {
+				const gitDirectory = resolve(ctx.cwd, common.stdout);
+				const exclude = join(gitDirectory, "info", "exclude");
+				mkdirSync(dirname(exclude), { recursive: true });
+				await withFileLock(`${exclude}.lock`, 10_000, () => {
+					if (!excludePath(gitDirectory, "/reviews/")) throw new Error(`Cannot update ${exclude}`);
+				});
+				mkdirSync(dirname(path), { recursive: true });
+				writeFileAtomic(path, document, 0o600);
+			} catch (error) {
+				return refuse(`Cannot save ${path}. Check filesystem permissions and retry. ${String(error)}`);
 			}
-			const fence = fenceFor(payload);
-			// Everything above the block is a plain label, and a backtick run in a session name or in
-			// the purpose would open a fence that swallows the payload's own opener, leaving the text
-			// meant for copying outside the block.
-			const label = `${messageHead(ctx)}\n\n**\u{1F4CB} Copy: ${purpose}**`.replaceAll("`", "");
-			const plain = `${label}\n${fence}${language}\n${payload}\n${fence}`;
-			// The same budget `fitToTelegram` fits against, checked here so an oversized payload is
-			// refused whole rather than arriving cut in half.
-			const size = plain.length;
-			if (size > TELEGRAM_TEXT_MAX) {
-				const room = Math.max(0, payload.length - (size - TELEGRAM_TEXT_MAX));
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Error: nothing was sent, because the message would be ${size} characters against Telegram's ${TELEGRAM_TEXT_MAX} and text meant for pasting must never be cut. Send about ${room} characters or fewer, split it over several calls, or write it to a file and send that with notify_file.`,
-						},
-					],
-					isError: true,
-				};
+			const sent = await sendSnippet(
+				{ purpose: `Review for ${request.pr}`, text: document, language: "md" },
+				ctx,
+				path,
+			);
+			if (sent.isError) {
+				return { ...sent, content: [{ type: "text", text: `${sent.content[0]?.text} Saved review at ${path}.` }] };
 			}
-			const sent = await sendOrEdit(config, "sendMessage", { chat_id: config.chatId }, plain, "", "snippet");
-			if (sent === null) {
-				return {
-					content: [{ type: "text", text: `Error: Telegram rejected the snippet.${throttleNote()}${outageNote()}` }],
-					isError: true,
-				};
-			}
-			lastNotifiedAt = Date.now();
-			writeSessionRecord(ctx);
 			return {
-				content: [{ type: "text", text: `Sent ${payload.length} characters as a copyable block.` }],
-				details: { messageId: sent.message_id, characters: payload.length },
+				...sent,
+				content: [{ type: "text", text: `Wrote ${path} and delivered it as a ${sent.details?.delivery}.` }],
 			};
 		},
 	});
