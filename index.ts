@@ -822,6 +822,43 @@ function parseEffect(
 	return { refusal: `"${name}" is not an effect Telegram plays. Choose one of ${EFFECT_GUIDE}` };
 }
 
+/**
+ * The work a status names as left, or why nothing is recorded. A green status must list it, `[]` only when
+ * nothing at all remains, so Close never stands beside work the agent itself named as next.
+ */
+function parseRemaining(
+	urgency: TurnStatus["urgency"],
+	requested: unknown,
+): { remaining: string[] } | { refusal: string } {
+	if (requested === undefined) {
+		if (urgency !== "green") return { remaining: [] };
+		return {
+			refusal:
+				"a green status needs `remaining`, the list of every piece of work left, such as the next plan phase, a stacked pull request or a follow-up the turn named, and `[]` only when nothing at all remains",
+		};
+	}
+	if (!Array.isArray(requested)) return { refusal: "`remaining` must be a list of strings" };
+	const remaining = requested.map((entry) => (typeof entry === "string" ? entry.trim() : ""));
+	if (remaining.some((entry) => entry.length === 0)) {
+		return { refusal: "every `remaining` entry must name a piece of work" };
+	}
+	return { remaining };
+}
+
+/** Each piece of work left becomes a choice between starting it here and starting it in a session of its own. */
+function remainingOptions(remaining: string[]): StatusOption[] {
+	return remaining.flatMap((work) => [
+		{
+			label: `Agent starts ${work} in this session`,
+			description: "The agent begins it in this session's next turn, keeping this session's context.",
+		},
+		{
+			label: `Agent proposes a new session for ${work}`,
+			description: "The agent raises a new-session card, so it runs in a fresh session of its own.",
+		},
+	]);
+}
+
 interface StandingQuestion {
 	id: string;
 	messageId: number | null;
@@ -7168,10 +7205,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		quiet: boolean,
 		pinGeneration: number,
 		keep = "",
-		offerClose = true,
 	): Promise<void> {
 		if (config === null || recorded.options === undefined) return;
-		const closeGeneration = closeOfferGeneration;
 		const superseded = standingQuestion;
 		standingSeq += 1;
 		const id = `${sessionTag}-n${standingSeq.toString(36)}`;
@@ -7197,8 +7232,6 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				return button;
 			}),
 		);
-		const offersClose = offerClose && recorded.urgency === "green";
-		if (offersClose) keyboard.push(...closeSessionButtons());
 		const labels = recorded.options.map((option) => option.label);
 		// A newer input, agent start, turn end, or shutdown moves the pin generation. Only the
 		// newest turn end may still publish or settle the standing slot.
@@ -7206,14 +7239,6 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const publishStanding = (messageId: number): void => {
 			if (!ownsSlot()) return;
 			standingQuestion = { id, messageId, labels, head: settlementHead };
-			if (offersClose) {
-				if (closeGeneration === closeOfferGeneration && !turnActive && !closing) {
-					closeOfferMessageId = messageId;
-					writeSessionRecord(ctx);
-				} else {
-					detach(() => dropCloseButtons(messageId, keyboard), "late close-offer retire");
-				}
-			}
 		};
 		const cfg = config;
 		const sent = await deliverUntilTaken(
@@ -8059,7 +8084,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		name: "notify_status",
 		label: "Notify Status",
 		description:
-			"Record the turn-end Telegram notification, which is all the user sees when away from the terminal. Call it once, immediately before finishing a turn. `summary`: one or two plain sentences when no choice is attached, Markdown subset allowed. Be proactive about what comes next: name the concrete next steps when some exist, and state plainly that nothing remains when the work is complete. Never invent a next step just to have one to offer. When you believe the work is complete, weigh the follow-ups that fit what the turn was. After a bug fix, offer to hunt for surviving bugs of the same family, to complete the test coverage around the fix, and to run mutation testing to grade that coverage. After a feature, offer the related feature that naturally follows once this one is committed, a switch to a cleaner abstraction you found (a trait, generics, a blanket impl) before committing, a pass hunting for cleaner code, criterion benchmarks, or a strict review of the change as the repository's maintainer would run it. `urgency`: green when done and idle, orange when a reply is wanted, red when blocked on the user. " +
+			"Record the turn-end Telegram notification, which is all the user sees when away from the terminal. Call it once, immediately before finishing a turn. `summary`: one or two plain sentences when no choice is attached, Markdown subset allowed. Be proactive about what comes next: name the concrete next steps when some exist. `remaining` lists every piece of work left, such as the next plan phase, a stacked pull request or a follow-up the turn named, and each entry becomes two options, starting it in this session or proposing a new session for it. A green status requires `remaining`, and `[]` says nothing at all remains, the only case in which Telegram offers to close the session. Never invent a next step just to have one to offer. When you believe the work is complete, weigh the follow-ups that fit what the turn was. After a bug fix, offer to hunt for surviving bugs of the same family, to complete the test coverage around the fix, and to run mutation testing to grade that coverage. After a feature, offer the related feature that naturally follows once this one is committed, a switch to a cleaner abstraction you found (a trait, generics, a blanket impl) before committing, a pass hunting for cleaner code, criterion benchmarks, or a strict review of the change as the repository's maintainer would run it. `urgency`: green when done and idle, orange when a reply is wanted, red when blocked on the user. " +
 			`A green status also takes \`effect\`, the animation Telegram plays over the summary, chosen for how the turn went: ${EFFECT_GUIDE}. A green status without an effect, or any other status with one, is refused. ` +
 			`${BALLOT_GUIDE} Pass both as \`focus\` and \`resources\`: while another session is live a status without them is refused, and \`priority_vote\` with no arguments lists the sessions to rank. ` +
 			'Whenever any user action is wanted, also set `question` and 2 to 6 `options` drawn from those real next steps. Every option is an object with a short `label` naming the action and a one-line `description` of what choosing it does or costs, and at most one of `recommended`, `lukewarm` or `discouraged` to colour the button. The description is not optional: the button is the whole of what a phone shows, so an option with no description is refused and no status is recorded. Labels and descriptions name who acts, as in "Agent will rebase the branch" or "User will review the diff" with the user\'s name in place of User when it is known, and never I, me, you, your, we or us, because a tapped button starts the next turn as the user\'s own words and a pronoun there could mean either side, so such an option is refused too. Never use only a phase number or letter, such as `Start Phase 7`. Each description becomes its own section under the summary, and the buttons start the next turn with the most likely choice first. Omit `question` and `options` when there is genuinely nothing to ask, never pad with filler choices. The notification must be answerable from a phone without terminal context, so the `summary` names the decision and says why it is needed now. The next steps are held to the same standard as the work: the option that finishes the work properly belongs in the list and carries `recommended`, effort is never a reason to demote it, and any option that leaves a known defect standing says so in its own description and is marked `lukewarm` or `discouraged`. Text the user is meant to copy, an issue body, a PR post, a patch, goes out through `notify_snippet` instead of riding in the summary.',
@@ -8086,6 +8111,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				.optional(),
 			focus: z.array(z.string()).optional(),
 			resources: z.array(z.string()).optional(),
+			remaining: z.array(z.string()).optional(),
 		}),
 		async execute(_toolCallId, params) {
 			const p = params as {
@@ -8096,6 +8122,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				options?: unknown;
 				focus?: unknown;
 				resources?: unknown;
+				remaining?: unknown;
 			};
 			const summary = typeof p.summary === "string" ? p.summary.trim() : "";
 			const raw = typeof p.urgency === "string" ? p.urgency.trim().toLowerCase() : "";
@@ -8121,6 +8148,19 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					isError: true,
 				};
 			}
+			const listed = parseRemaining(urgency, p.remaining);
+			if ("refusal" in listed) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Error: nothing was recorded because ${listed.refusal}. Call notify_status again with \`remaining\` set.`,
+						},
+					],
+					isError: true,
+				};
+			}
+			const named = remainingOptions(listed.remaining);
 			// A button is the whole of what a phone shows, so an option nobody explained is refused
 			// outright: nothing is recorded, and the turn-end block asks for the list again. A list
 			// that is merely degenerate, too short to be a choice or too long, still ships: the
@@ -8131,7 +8171,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const usable = parsed.filter((option): option is StatusOption => option !== null);
 			const bare = usable.filter((option) => option.description === undefined).map((option) => `"${option.label}"`);
 			// A tapped button starts the next turn as the user's own words, so "I" and "you" name nobody.
-			const voiced = voicedOptions(usable);
+			const voiced = voicedOptions([...usable, ...named]);
 			if (unlabelled > 0 || bare.length > 0 || voiced.length > 0) {
 				const faults: string[] = [];
 				if (unlabelled > 0) faults.push(`${unlabelled} of ${requested.length} carry no label`);
@@ -8155,6 +8195,18 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					isError: true,
 				};
 			}
+			const choices = [...usable, ...named];
+			if (named.length > 0 && choices.length > STATUS_OPTIONS_MAX) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Error: nothing was recorded because the options and the two per \`remaining\` entry make ${choices.length} options, more than the ${STATUS_OPTIONS_MAX} a status carries. Group the remaining work into fewer entries or drop options of your own.`,
+						},
+					],
+					isError: true,
+				};
+			}
 			const cast = castBallot(p.focus, p.resources, true);
 			if ("refusal" in cast) {
 				return {
@@ -8163,9 +8215,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				};
 			}
 			if (cast.ballot !== null && registered) writePrivateJson(BALLOT_DIR, `${sessionId}.json`, cast.ballot);
-			const offered = usable.length >= STATUS_OPTIONS_MIN ? usable.slice(0, STATUS_OPTIONS_MAX) : [];
+			const offered = choices.length >= STATUS_OPTIONS_MIN ? choices.slice(0, STATUS_OPTIONS_MAX) : [];
 			const notes: string[] = [];
-			if (offered.length > 0 && usable.length > offered.length) {
+			if (offered.length > 0 && choices.length > offered.length) {
 				notes.push(`only the first ${STATUS_OPTIONS_MAX} options were kept`);
 			}
 			if (requested.length > 0 && offered.length === 0) {
@@ -8178,7 +8230,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				text: clip(summary, SUMMARY_MAX),
 				urgency,
 				effect: effect.effect,
-				question: typeof p.question === "string" && p.question.trim().length > 0 ? p.question.trim() : undefined,
+				question:
+					typeof p.question === "string" && p.question.trim().length > 0
+						? p.question.trim()
+						: named.length > 0
+							? "What should start next?"
+							: undefined,
 				options: offered.length > 0 ? offered : undefined,
 			};
 			const told = [`Status recorded (${urgency}${offered.length > 0 ? ", with choices" : ""}).`];
@@ -8192,7 +8249,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					urgency,
 					options: offered.map((option) => option.label),
 					truncated: clipped,
-					droppedOptions: requested.length - offered.length,
+					droppedOptions: choices.length - offered.length,
 				},
 			};
 		},
@@ -15352,15 +15409,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			}
 			detachTurnEnd(
 				() =>
-					sendStandingQuestion(
-						ctx,
-						heads[recorded.urgency],
-						recorded,
-						quiet,
-						pinGeneration,
-						usageFooter(),
-						!waitsOnJob && waits.length === 0,
-					).finally(sendEnded),
+					sendStandingQuestion(ctx, heads[recorded.urgency], recorded, quiet, pinGeneration, usageFooter()).finally(
+						sendEnded,
+					),
 				"turn-end question",
 			);
 			return;
@@ -15374,7 +15425,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return {
 				decision: "block" as const,
 				reason:
-					'Before finishing, call notify_status with a one-or-two-sentence summary when no choice is attached and an urgency (green done, orange reply wanted, red blocked), plus, on green, an effect that fits how the turn went. Be proactive about next steps: name the concrete ones when they exist, and say plainly that nothing remains when the work is complete. Never invent a next step just to have one to offer. When you believe the work is complete, weigh the follow-ups that fit what the turn was. After a bug fix, offer to hunt for surviving bugs of the same family, to complete the test coverage around the fix, and to run mutation testing to grade that coverage. After a feature, offer the related feature that naturally follows once this one is committed, a switch to a cleaner abstraction you found (a trait, generics, a blanket impl) before committing, a pass hunting for cleaner code, criterion benchmarks, or a strict review of the change as the repository\'s maintainer would run it. If any user action is wanted, also set question and 2 to 6 options drawn from those real next steps. Every option is an object with a short label naming the action and a one-line description saying what choosing it does or costs: a button is all a phone shows, so an option with no description is refused and nothing is recorded. Labels and descriptions name who acts, as in "Agent will rebase the branch" or "User will review the diff" with the user\'s name in place of User when it is known, and never I, me, you, your, we or us, because a tapped button starts the next turn as the user\'s own words and a pronoun there could mean either side, so such an option is refused too. The notification must be answerable from a phone without terminal context. Never use only a phase number or letter, such as `Start Phase 7`. The buttons start the next turn, and the most likely choice goes first. Omit them when there is genuinely nothing to ask. The next steps are held to the same standard as the work: the option that finishes the work properly belongs in the list and carries `recommended`, effort is never a reason to demote it, and any option that leaves a known defect standing says so in its own description and is marked `lukewarm` or `discouraged`.',
+					'Before finishing, call notify_status with a one-or-two-sentence summary when no choice is attached and an urgency (green done, orange reply wanted, red blocked), plus, on green, an effect that fits how the turn went and `remaining`, the list of every piece of work left, such as the next plan phase, a stacked pull request or a follow-up the turn named. Each entry becomes options to start it in this session or in a new one, and `[]` says nothing at all remains, the only case in which Telegram offers to close the session. Be proactive about next steps: name the concrete ones when they exist. Never invent a next step just to have one to offer. When you believe the work is complete, weigh the follow-ups that fit what the turn was. After a bug fix, offer to hunt for surviving bugs of the same family, to complete the test coverage around the fix, and to run mutation testing to grade that coverage. After a feature, offer the related feature that naturally follows once this one is committed, a switch to a cleaner abstraction you found (a trait, generics, a blanket impl) before committing, a pass hunting for cleaner code, criterion benchmarks, or a strict review of the change as the repository\'s maintainer would run it. If any user action is wanted, also set question and 2 to 6 options drawn from those real next steps. Every option is an object with a short label naming the action and a one-line description saying what choosing it does or costs: a button is all a phone shows, so an option with no description is refused and nothing is recorded. Labels and descriptions name who acts, as in "Agent will rebase the branch" or "User will review the diff" with the user\'s name in place of User when it is known, and never I, me, you, your, we or us, because a tapped button starts the next turn as the user\'s own words and a pronoun there could mean either side, so such an option is refused too. The notification must be answerable from a phone without terminal context. Never use only a phase number or letter, such as `Start Phase 7`. The buttons start the next turn, and the most likely choice goes first. Omit them when there is genuinely nothing to ask. The next steps are held to the same standard as the work: the option that finishes the work properly belongs in the list and carries `recommended`, effort is never a reason to demote it, and any option that leaves a known defect standing says so in its own description and is marked `lukewarm` or `discouraged`.',
 			};
 		}
 

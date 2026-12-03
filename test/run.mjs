@@ -806,7 +806,13 @@ const quiet = spawn("01a03410-0000-0000-0000-000000000000", "/home/dev/work/los"
 await quiet.fire("session_start");
 await quiet.tools
 	.get("notify_status")
-	.execute("q1", { summary: "Quietly done.", urgency: "green", effect: "none" }, undefined, undefined, quiet.ctx);
+	.execute(
+		"q1",
+		{ summary: "Quietly done.", urgency: "green", remaining: [], effect: "none" },
+		undefined,
+		undefined,
+		quiet.ctx,
+	);
 await quiet.fire("session_stop");
 await settle();
 const quietSent = lastCall("sendMessage").body;
@@ -1056,7 +1062,7 @@ await two.tools
 	.get("notify_status")
 	.execute(
 		"thr1",
-		{ summary: "A throttled summary.", urgency: "green", effect: "none" },
+		{ summary: "A throttled summary.", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		two.ctx,
@@ -1087,7 +1093,7 @@ await two.tools
 	.get("notify_status")
 	.execute(
 		"mk1",
-		{ summary: "A summary with a button.", urgency: "green", effect: "none" },
+		{ summary: "A summary with a button.", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		two.ctx,
@@ -3273,15 +3279,18 @@ check(
 );
 
 await rs.fire("input");
-await rs.tools
-	.get("notify_status")
-	.execute(
-		"n1",
-		{ summary: "Migration rewritten and **all 14 tests pass**. Nothing pending.", urgency: "green", effect: "none" },
-		undefined,
-		undefined,
-		rs.ctx,
-	);
+await rs.tools.get("notify_status").execute(
+	"n1",
+	{
+		summary: "Migration rewritten and **all 14 tests pass**. Nothing pending.",
+		urgency: "green",
+		remaining: [],
+		effect: "none",
+	},
+	undefined,
+	undefined,
+	rs.ctx,
+);
 const summaryStop = await rs.fire("session_stop");
 await settle(150);
 check("a recorded summary prevents the block", !summaryStop.some((r) => r?.decision === "block"));
@@ -3310,7 +3319,7 @@ check("an unknown urgency is rejected", unknownUrgency.isError === true);
 await rs.fire("input");
 const empty = await rs.tools
 	.get("notify_status")
-	.execute("n4", { summary: "   ", urgency: "green", effect: "none" }, undefined, undefined, rs.ctx);
+	.execute("n4", { summary: "   ", urgency: "green", remaining: [], effect: "none" }, undefined, undefined, rs.ctx);
 check("an empty summary is rejected", empty.isError === true);
 const blockedAgain = await rs.fire("session_stop");
 check(
@@ -3330,7 +3339,7 @@ const JOB_WAIT = { willContinue: true, awaitingAsyncWork: true };
 		.get("notify_status")
 		.execute(
 			"bj1",
-			{ summary: "Pushed, CI still running.", urgency: "green", effect: "none" },
+			{ summary: "Pushed, CI still running.", urgency: "green", remaining: [], effect: "none" },
 			undefined,
 			undefined,
 			bj.ctx,
@@ -3387,6 +3396,7 @@ const JOB_WAIT = { willContinue: true, awaitingAsyncWork: true };
 		{
 			summary: "All green, nothing left.",
 			urgency: "green",
+			remaining: [],
 			effect: "none",
 			question: "Anything else?",
 			options: opts("Stop", "Go on"),
@@ -3426,7 +3436,7 @@ const JOB_WAIT = { willContinue: true, awaitingAsyncWork: true };
 		.get("notify_status")
 		.execute(
 			"bj4",
-			{ summary: "Continuing on my own.", urgency: "green", effect: "none" },
+			{ summary: "Continuing on my own.", urgency: "green", remaining: [], effect: "none" },
 			undefined,
 			undefined,
 			bj.ctx,
@@ -3672,7 +3682,7 @@ const badOpts = await tq.tools
 	.get("notify_status")
 	.execute(
 		"q4",
-		{ summary: "x", urgency: "green", effect: "none", options: opts("only-one") },
+		{ summary: "x", urgency: "green", remaining: [], effect: "none", options: opts("only-one") },
 		undefined,
 		undefined,
 		tq.ctx,
@@ -4297,7 +4307,13 @@ check(
 
 await ux.tools
 	.get("notify_status")
-	.execute("ux-hide", { summary: "Done.", urgency: "green", effect: "none" }, undefined, undefined, ux.ctx);
+	.execute(
+		"ux-hide",
+		{ summary: "Done.", urgency: "green", remaining: [], effect: "none" },
+		undefined,
+		undefined,
+		ux.ctx,
+	);
 await ux.fire("session_stop");
 await settle(150);
 const hiddenOfferId = record(ux.id).closeOffer;
@@ -4615,7 +4631,7 @@ rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
 		.get("notify_status")
 		.execute(
 			"status-throttled",
-			{ summary: "Superseded status.", urgency: "green", effect: "none" },
+			{ summary: "Superseded status.", urgency: "green", remaining: [], effect: "none" },
 			undefined,
 			undefined,
 			session.ctx,
@@ -4649,7 +4665,7 @@ rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
 		.get("notify_status")
 		.execute(
 			"status-refused",
-			{ summary: "Refused status.", urgency: "green", effect: "none" },
+			{ summary: "Refused status.", urgency: "green", remaining: [], effect: "none" },
 			undefined,
 			undefined,
 			session.ctx,
@@ -4892,7 +4908,7 @@ await ux.tools
 	.get("notify_status")
 	.execute(
 		"ux5",
-		{ summary: "All 14 tests pass, nothing remains.", urgency: "green", effect: "fire" },
+		{ summary: "All 14 tests pass, nothing remains.", urgency: "green", remaining: [], effect: "fire" },
 		undefined,
 		undefined,
 		ux.ctx,
@@ -4907,7 +4923,7 @@ await ux.tools
 	.get("notify_status")
 	.execute(
 		"ux6",
-		{ summary: "The benchmark regressed and nothing more fits here.", urgency: "green", effect: "none" },
+		{ summary: "The benchmark regressed and nothing more fits here.", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		ux.ctx,
@@ -4931,7 +4947,13 @@ check(
 );
 const unknownEffect = await ux.tools
 	.get("notify_status")
-	.execute("ux8", { summary: "Done.", urgency: "green", effect: "confetti" }, undefined, undefined, ux.ctx);
+	.execute(
+		"ux8",
+		{ summary: "Done.", urgency: "green", remaining: [], effect: "confetti" },
+		undefined,
+		undefined,
+		ux.ctx,
+	);
 check(
 	"an effect Telegram does not have is refused by name",
 	unknownEffect.isError === true && unknownEffect.content[0].text.includes('"confetti"'),
@@ -5029,7 +5051,7 @@ await fx.fire("message_end", {
 await fx.fire("agent_end");
 await fx.tools
 	.get("notify_status")
-	.execute("f1", { summary: "Done.", urgency: "green", effect: "none" }, undefined, undefined, fx.ctx);
+	.execute("f1", { summary: "Done.", urgency: "green", remaining: [], effect: "none" }, undefined, undefined, fx.ctx);
 await fx.fire("session_stop");
 await settle(150);
 const footerMsg = lastCall("sendMessage").body.text;
@@ -5067,7 +5089,7 @@ await fx.tools
 	.get("notify_status")
 	.execute(
 		"usage-fallback",
-		{ summary: "Fallback done.", urgency: "green", effect: "none" },
+		{ summary: "Fallback done.", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		fx.ctx,
@@ -5105,7 +5127,13 @@ await fx.fire("message_end", {
 await fx.fire("agent_end");
 await fx.tools
 	.get("notify_status")
-	.execute("usage-reset", { summary: "Next turn.", urgency: "green", effect: "none" }, undefined, undefined, fx.ctx);
+	.execute(
+		"usage-reset",
+		{ summary: "Next turn.", urgency: "green", remaining: [], effect: "none" },
+		undefined,
+		undefined,
+		fx.ctx,
+	);
 await fx.fire("session_stop");
 await settle(150);
 const resetFooter = lastCall("sendMessage").body.text;
@@ -5332,15 +5360,18 @@ check(
 
 // Structured summaries go out as native rich messages, with a plain fallback.
 await fx.fire("input");
-await fx.tools
-	.get("notify_status")
-	.execute(
-		"f2",
-		{ summary: "Results:\n\n| step | state |\n| --- | --- |\n| build | ok |", urgency: "green", effect: "none" },
-		undefined,
-		undefined,
-		fx.ctx,
-	);
+await fx.tools.get("notify_status").execute(
+	"f2",
+	{
+		summary: "Results:\n\n| step | state |\n| --- | --- |\n| build | ok |",
+		urgency: "green",
+		remaining: [],
+		effect: "none",
+	},
+	undefined,
+	undefined,
+	fx.ctx,
+);
 await fx.fire("session_stop");
 await settle(150);
 const richSummary = lastCall("sendRichMessage");
@@ -5354,7 +5385,7 @@ await fx.tools
 	.get("notify_status")
 	.execute(
 		"f3",
-		{ summary: "Again:\n\n| a | b |\n| - | - |", urgency: "green", effect: "none" },
+		{ summary: "Again:\n\n| a | b |\n| - | - |", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		fx.ctx,
@@ -5531,7 +5562,7 @@ check(
 await rv.fire("agent_end");
 await rv.tools
 	.get("notify_status")
-	.execute("r1", { summary: "One.", urgency: "green", effect: "none" }, undefined, undefined, rv.ctx);
+	.execute("r1", { summary: "One.", urgency: "green", remaining: [], effect: "none" }, undefined, undefined, rv.ctx);
 await rv.fire("session_stop");
 await settle(150);
 check("first turn footer counts its own usage", lastCall("sendMessage").body.text.includes("200 in / 50 out"));
@@ -5547,7 +5578,7 @@ check("the notice dedupe resets with the new turn", called("sendMessage").length
 await rv.fire("agent_end");
 await rv.tools
 	.get("notify_status")
-	.execute("r2", { summary: "Two.", urgency: "green", effect: "none" }, undefined, undefined, rv.ctx);
+	.execute("r2", { summary: "Two.", urgency: "green", remaining: [], effect: "none" }, undefined, undefined, rv.ctx);
 await rv.fire("session_stop");
 await settle(150);
 const secondFooter = lastCall("sendMessage").body.text;
@@ -5563,7 +5594,7 @@ await rv.tools
 	.get("notify_status")
 	.execute(
 		"r3",
-		{ summary: "Plain sentence, nothing structured.", urgency: "green", effect: "none" },
+		{ summary: "Plain sentence, nothing structured.", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		rv.ctx,
@@ -5697,7 +5728,13 @@ await rvB.fire("session_start");
 await rvB.fire("input");
 await rvB.tools
 	.get("notify_status")
-	.execute("rvb1", { summary: "Arrow round done.", urgency: "green", effect: "none" }, undefined, undefined, rvB.ctx);
+	.execute(
+		"rvb1",
+		{ summary: "Arrow round done.", urgency: "green", remaining: [], effect: "none" },
+		undefined,
+		undefined,
+		rvB.ctx,
+	);
 await rvB.fire("session_stop");
 await settle(150);
 const rvBMessage = record(rvB.id).recent.at(-1);
@@ -5784,7 +5821,7 @@ await nbSess.tools
 	.get("notify_status")
 	.execute(
 		"nb1",
-		{ summary: 'See [the docs](https://example.com/"quoted"/path).', urgency: "green", effect: "none" },
+		{ summary: 'See [the docs](https://example.com/"quoted"/path).', urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		nbSess.ctx,
@@ -5805,7 +5842,7 @@ await nbSess.tools
 	.get("notify_status")
 	.execute(
 		"nb2",
-		{ summary: "Before \u00000\u0000 after and `real code` end.", urgency: "green", effect: "none" },
+		{ summary: "Before \u00000\u0000 after and `real code` end.", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		nbSess.ctx,
@@ -5826,7 +5863,7 @@ await nbSess.tools
 	.get("notify_status")
 	.execute(
 		"nb3",
-		{ summary: "\uD83D\uDE00".repeat(2501), urgency: "green", effect: "none" },
+		{ summary: "\uD83D\uDE00".repeat(2501), urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		nbSess.ctx,
@@ -6150,7 +6187,13 @@ await orphanSess.fire("session_start");
 	await cs.fire("input");
 	await cs.tools
 		.get("notify_status")
-		.execute("g1", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, cs.ctx);
+		.execute(
+			"g1",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			cs.ctx,
+		);
 	await cs.fire("session_stop");
 	await settle(150);
 	const doneMsg = lastCall("sendMessage");
@@ -6175,7 +6218,7 @@ await orphanSess.fire("session_start");
 		.get("notify_status")
 		.execute(
 			"g3",
-			{ summary: "Done, pick.", urgency: "green", effect: "thumbs_up", options: opts("Merge", "Wait") },
+			{ summary: "Done, pick.", urgency: "green", remaining: [], effect: "thumbs_up", options: opts("Merge", "Wait") },
 			undefined,
 			undefined,
 			cs.ctx,
@@ -6183,17 +6226,37 @@ await orphanSess.fire("session_start");
 	await cs.fire("session_stop");
 	await settle(150);
 	check(
-		"a green standing question appends the close row",
+		"a green standing question carries no close row",
 		lastCall("sendMessage")
 			.body.reply_markup.inline_keyboard.flat()
-			.some((b) => b.callback_data?.startsWith("k:")),
+			.every((b) => b.callback_data?.startsWith("k:") !== true),
 	);
 	check(
 		"a green standing question plays the chosen effect",
 		lastCall("sendMessage").body.message_effect_id === "5107584321108051014",
 	);
+	const standingMessage = record(cs.id).standing?.messageId;
+	check(
+		"a green standing question is no close offer",
+		typeof standingMessage === "number" && record(cs.id).closeOffer !== standingMessage,
+	);
+	await cs.fire("input");
+	await cs.tools
+		.get("notify_status")
+		.execute(
+			"g4",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			cs.ctx,
+		);
+	await cs.fire("session_stop");
+	await settle(150);
 	const offer = record(cs.id).closeOffer;
-	check("a green standing question is itself the live close offer", offer !== null);
+	check(
+		"a plain green summary is the live close offer",
+		offer !== null && offer === lastCall("sendMessage").result?.message_id,
+	);
 	writeFileSync(
 		join(inboxOf(cs.id), "3001.json"),
 		JSON.stringify({ kind: "callback", value: `k:${record(cs.id).tag}`, messageId: offer }),
@@ -6284,7 +6347,13 @@ await orphanSess.fire("session_start");
 	await kc.fire("input");
 	await kc.tools
 		.get("notify_status")
-		.execute("k1", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, kc.ctx);
+		.execute(
+			"k1",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			kc.ctx,
+		);
 	await kc.fire("session_stop");
 	await settle(150);
 	const kcOffer = record(kc.id).closeOffer;
@@ -6325,7 +6394,13 @@ await orphanSess.fire("session_start");
 	await bp.fire("input");
 	await bp.tools
 		.get("notify_status")
-		.execute("b1", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, bp.ctx);
+		.execute(
+			"b1",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			bp.ctx,
+		);
 	await bp.fire("session_stop");
 	await settle(150);
 	const bpOffer = record(bp.id).closeOffer;
@@ -6352,7 +6427,13 @@ await orphanSess.fire("session_start");
 	await rt.fire("input");
 	await rt.tools
 		.get("notify_status")
-		.execute("r1", { summary: "Everything done.", urgency: "green", effect: "none" }, undefined, undefined, rt.ctx);
+		.execute(
+			"r1",
+			{ summary: "Everything done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			rt.ctx,
+		);
 	await rt.fire("session_stop");
 	await settle(150);
 	const offerId = JSON.parse(readFileSync(join(sessionsDir, `${rt.id}.json`), "utf8")).closeOffer;
@@ -6379,7 +6460,13 @@ await orphanSess.fire("session_start");
 	await cl.fire("input");
 	await cl.tools
 		.get("notify_status")
-		.execute("cb1", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, cl.ctx);
+		.execute(
+			"cb1",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			cl.ctx,
+		);
 	await cl.fire("session_stop");
 	await settle(150);
 	const plainRow = (lastCall("sendMessage").body.reply_markup?.inline_keyboard ?? []).flat();
@@ -6405,24 +6492,6 @@ await orphanSess.fire("session_start");
 		(lastCall("sendMessage").body.reply_markup?.inline_keyboard ?? [])
 			.flat()
 			.every((b) => b.callback_data?.startsWith("k:") !== true && b.callback_data?.startsWith("x:") !== true),
-	);
-	await cl.fire("input");
-	await cl.tools
-		.get("notify_status")
-		.execute(
-			"cb3",
-			{ summary: "Done, pick.", urgency: "green", effect: "none", options: opts("Merge", "Wait") },
-			undefined,
-			undefined,
-			cl.ctx,
-		);
-	await cl.fire("session_stop");
-	await settle(150);
-	const standingRow = lastCall("sendMessage").body.reply_markup.inline_keyboard.flat();
-	check(
-		"a green standing question offers the close button and the clear button",
-		standingRow.some((b) => b.callback_data?.startsWith("k:")) &&
-			standingRow.some((b) => b.callback_data?.startsWith("x:")),
 	);
 }
 
@@ -6486,7 +6555,13 @@ await orphanSess.fire("session_start");
 	await cc.fire("input");
 	await cc.tools
 		.get("notify_status")
-		.execute("cl3", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, cc.ctx);
+		.execute(
+			"cl3",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			cc.ctx,
+		);
 	await cc.fire("session_stop");
 	await settle(150);
 	const offer = record(cc.id).closeOffer;
@@ -6539,7 +6614,13 @@ await orphanSess.fire("session_start");
 	await pr.fire("input");
 	await pr.tools
 		.get("notify_status")
-		.execute("pc1", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, pr.ctx);
+		.execute(
+			"pc1",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			pr.ctx,
+		);
 	await pr.fire("session_stop");
 	await settle(150);
 	const firstOffer = record(pr.id).closeOffer;
@@ -6559,7 +6640,13 @@ await orphanSess.fire("session_start");
 	await pr.pump(250);
 	await pr.tools
 		.get("notify_status")
-		.execute("pc2", { summary: "Complete.", urgency: "green", effect: "none" }, undefined, undefined, pr.ctx);
+		.execute(
+			"pc2",
+			{ summary: "Complete.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			pr.ctx,
+		);
 	await pr.fire("session_stop");
 	await settle(150);
 	const offer = record(pr.id).closeOffer;
@@ -6593,7 +6680,13 @@ await orphanSess.fire("session_start");
 	await ct.fire("input");
 	await ct.tools
 		.get("notify_status")
-		.execute("ct1", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, ct.ctx);
+		.execute(
+			"ct1",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			ct.ctx,
+		);
 	await ct.fire("session_stop");
 	await settle(150);
 	const offer = record(ct.id).closeOffer;
@@ -6624,7 +6717,13 @@ await orphanSess.fire("session_start");
 	await st.fire("input");
 	await st.tools
 		.get("notify_status")
-		.execute("st1", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, st.ctx);
+		.execute(
+			"st1",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			st.ctx,
+		);
 	await st.fire("session_stop");
 	await settle(150);
 	const offer = record(st.id).closeOffer;
@@ -6636,46 +6735,6 @@ await orphanSess.fire("session_start");
 	await st.pump(250);
 	api.fetchThrows = [];
 	check("a close whose strip dies on the network still shuts the session down", shutdowns === 1);
-}
-
-// A clear tapped on a green standing question deletes the question and never rewrites it at shutdown.
-{
-	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
-	const sg = spawn("c1ea000e-0000-0000-0000-000000000000", "/home/dev/work/standclear");
-	let shutdowns = 0;
-	sg.ctx.shutdown = () => {
-		shutdowns += 1;
-	};
-	await sg.fire("session_start");
-	await sg.fire("input");
-	await sg.tools
-		.get("notify_status")
-		.execute(
-			"sg1",
-			{ summary: "Done, pick.", urgency: "green", effect: "none", options: opts("Merge", "Wait") },
-			undefined,
-			undefined,
-			sg.ctx,
-		);
-	await sg.fire("session_stop");
-	await settle(150);
-	const standing = record(sg.id).standing.messageId;
-	writeFileSync(
-		join(inboxOf(sg.id), "6250.json"),
-		JSON.stringify({ kind: "callback", value: `x:${record(sg.id).tag}`, messageId: standing }),
-	);
-	await sg.pump(500);
-	check("a clear on the standing question closes the session", shutdowns === 1);
-	check(
-		"the standing question message was deleted",
-		called("deleteMessages").some((c) => c.body.message_ids.includes(standing)) && sentRecordFile(standing) === null,
-	);
-	await sg.fire("session_shutdown");
-	await settle(150);
-	check(
-		"shutdown never rewrites the deleted standing question",
-		!called("editMessageText").some((c) => c.body.message_id === standing),
-	);
 }
 
 // Only the live offer answers a close or clear tap. Stale, queued and duplicated taps are ignored.
@@ -6690,7 +6749,13 @@ await orphanSess.fire("session_start");
 	await st.fire("input");
 	await st.tools
 		.get("notify_status")
-		.execute("sc1", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, st.ctx);
+		.execute(
+			"sc1",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			st.ctx,
+		);
 	await st.fire("session_stop");
 	await settle(150);
 	const offer = record(st.id).closeOffer;
@@ -6712,7 +6777,13 @@ await orphanSess.fire("session_start");
 	await st.fire("input");
 	await st.tools
 		.get("notify_status")
-		.execute("sc2", { summary: "Again done.", urgency: "green", effect: "none" }, undefined, undefined, st.ctx);
+		.execute(
+			"sc2",
+			{ summary: "Again done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			st.ctx,
+		);
 	await st.fire("session_stop");
 	await settle(150);
 	const offer2 = record(st.id).closeOffer;
@@ -6729,9 +6800,9 @@ await orphanSess.fire("session_start");
 	check("the first close tap wins and the duplicate is ignored", shutdowns === 1);
 }
 
-for (const withChoices of [false, true]) {
+{
 	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
-	const late = spawn(`c1ea002${withChoices ? "1" : "0"}-0000-0000-0000-000000000000`, "/home/dev/work/late-summary");
+	const late = spawn("c1ea0020-0000-0000-0000-000000000000", "/home/dev/work/late-summary");
 	let shutdowns = 0;
 	late.ctx.shutdown = () => shutdowns++;
 	await late.fire("session_start");
@@ -6741,8 +6812,8 @@ for (const withChoices of [false, true]) {
 		{
 			summary: "Completed before new work.",
 			urgency: "green",
+			remaining: [],
 			effect: "none",
-			...(withChoices ? { options: opts("Proceed", "Wait") } : {}),
 		},
 		undefined,
 		undefined,
@@ -6765,51 +6836,6 @@ for (const withChoices of [false, true]) {
 	check("a delayed completion cannot close a running turn", shutdowns === 0);
 	await late.fire("agent_end");
 	await late.fire("session_shutdown");
-}
-
-// An answer to a standing question queued before a clear tap retires the offer the tap would act on.
-{
-	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
-	const qx = spawn("c1ea0011-0000-0000-0000-000000000000", "/home/dev/work/queuedclear");
-	let shutdowns = 0;
-	qx.ctx.shutdown = () => {
-		shutdowns += 1;
-	};
-	await qx.fire("session_start");
-	await qx.fire("input");
-	await qx.tools
-		.get("notify_status")
-		.execute(
-			"qx1",
-			{ summary: "Done, pick.", urgency: "green", effect: "none", options: opts("Merge", "Wait") },
-			undefined,
-			undefined,
-			qx.ctx,
-		);
-	await qx.fire("session_stop");
-	await settle(150);
-	const standing = record(qx.id).standing.messageId;
-	const deletesBefore = called("deleteMessages").length;
-	writeFileSync(
-		join(inboxOf(qx.id), "6401.json"),
-		JSON.stringify({ kind: "callback", value: `c:${record(qx.id).tag}-n1:0`, messageId: standing }),
-	);
-	await qx.pump(250);
-	writeFileSync(
-		join(inboxOf(qx.id), "6402.json"),
-		JSON.stringify({ kind: "callback", value: `x:${record(qx.id).tag}`, messageId: standing }),
-	);
-	await qx.pump(250);
-	check("an answer queued before a clear tap retires the offer", shutdowns === 0);
-	check("the queued clear tap deleted nothing", called("deleteMessages").length === deletesBefore);
-	check(
-		"the queued clear tap gets the stale explanation",
-		(lastCall("sendMessage").body.text ?? "").includes("no longer current"),
-	);
-	check(
-		"the standing answer was delivered as new work",
-		qx.steers.some((s) => s.text === "Merge"),
-	);
 }
 
 // Only uniquely routed replies, media and commands are kept for a later clear.
@@ -6937,7 +6963,13 @@ for (const withChoices of [false, true]) {
 	await r1.fire("input");
 	await r1.tools
 		.get("notify_status")
-		.execute("rs1", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, r1.ctx);
+		.execute(
+			"rs1",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			r1.ctx,
+		);
 	await r1.fire("session_stop");
 	await settle(150);
 	const oldOffer = record(r1.id).closeOffer;
@@ -6957,7 +6989,13 @@ for (const withChoices of [false, true]) {
 	await r1.pump(250);
 	await r1.tools
 		.get("notify_status")
-		.execute("rs2", { summary: "Complete.", urgency: "green", effect: "none" }, undefined, undefined, r1.ctx);
+		.execute(
+			"rs2",
+			{ summary: "Complete.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			r1.ctx,
+		);
 	await r1.fire("session_stop");
 	await settle(150);
 	const resumedOffer = record(r1.id).closeOffer;
@@ -7001,7 +7039,13 @@ for (const withChoices of [false, true]) {
 	await bs.fire("input");
 	await bs.tools
 		.get("notify_status")
-		.execute("bs1", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, bs.ctx);
+		.execute(
+			"bs1",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			bs.ctx,
+		);
 	await bs.fire("session_stop");
 	await settle(150);
 	const bsRec = record(bs.id);
@@ -7050,7 +7094,13 @@ for (const withChoices of [false, true]) {
 	await rp.fire("input");
 	await rp.tools
 		.get("notify_status")
-		.execute("rp1", { summary: "All done.", urgency: "green", effect: "none" }, undefined, undefined, rp.ctx);
+		.execute(
+			"rp1",
+			{ summary: "All done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			rp.ctx,
+		);
 	await rp.fire("session_stop");
 	await settle(150);
 	const offer = record(rp.id).closeOffer;
@@ -7096,7 +7146,13 @@ heading("oversized message truncation");
 	await tr.fire("agent_end");
 	await tr.tools
 		.get("notify_status")
-		.execute("t1", { summary: "&".repeat(900), urgency: "green", effect: "none" }, undefined, undefined, tr.ctx);
+		.execute(
+			"t1",
+			{ summary: "&".repeat(900), urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			tr.ctx,
+		);
 	await tr.fire("session_stop");
 	await settle(150);
 	const whole = lastCall("sendMessage").body.text;
@@ -7177,7 +7233,13 @@ heading("status tool feedback");
 	await sf.fire("input");
 	const long = await sf.tools
 		.get("notify_status")
-		.execute("s2", { summary: "x".repeat(1200), urgency: "green", effect: "none" }, undefined, undefined, sf.ctx);
+		.execute(
+			"s2",
+			{ summary: "x".repeat(1200), urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			sf.ctx,
+		);
 	check("an over-long summary is still recorded", long.isError !== true);
 	check("an over-long summary reports its truncation", long.content[0].text.includes("truncated"));
 	await sf.fire("session_stop");
@@ -7211,7 +7273,7 @@ heading("surrogate-safe clipping");
 		.get("notify_status")
 		.execute(
 			"sc1",
-			{ summary: half(900), urgency: "green", effect: "none", question: "Ok?" },
+			{ summary: half(900), urgency: "green", remaining: [], effect: "none", question: "Ok?" },
 			undefined,
 			undefined,
 			sg.ctx,
@@ -7512,7 +7574,13 @@ heading("shared Telegram throttle");
 		await session.fire("input");
 		await session.tools
 			.get("notify_status")
-			.execute(`thr-${summary}`, { summary, urgency: "green", effect: "none" }, undefined, undefined, session.ctx);
+			.execute(
+				`thr-${summary}`,
+				{ summary, urgency: "green", remaining: [], effect: "none" },
+				undefined,
+				undefined,
+				session.ctx,
+			);
 		await session.fire("session_stop");
 	};
 	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
@@ -7639,7 +7707,13 @@ heading("Telegram outage");
 	const statusOf = (session, id) =>
 		session.tools
 			.get("notify_status")
-			.execute(id, { summary: `Status ${id}.`, urgency: "green", effect: "none" }, undefined, undefined, session.ctx);
+			.execute(
+				id,
+				{ summary: `Status ${id}.`, urgency: "green", remaining: [], effect: "none" },
+				undefined,
+				undefined,
+				session.ctx,
+			);
 
 	// A Bot API answering 502 is down, and every process tells its agent so.
 	api.down = true;
@@ -7745,7 +7819,7 @@ heading("questions survive automatic wakes");
 		"an automatic wake leaves the delivered question open with live buttons",
 		record(aw.id).standing?.id === asked.id && editsOf(asked.messageId).length === 0,
 	);
-	await status("aw-2", { summary: "Lease ran.", urgency: "green", effect: "none" });
+	await status("aw-2", { summary: "Lease ran.", urgency: "green", remaining: [], effect: "none" });
 	check(
 		"a green turn end after an automatic wake leaves the question open",
 		record(aw.id).standing?.id === asked.id && editsOf(asked.messageId).length === 0,
@@ -7771,7 +7845,7 @@ heading("questions survive automatic wakes");
 		options: opts("Ship", "Hold"),
 	});
 	await aw.fire("agent_start");
-	await status("aw-4", { summary: "Background job done.", urgency: "green", effect: "none" });
+	await status("aw-4", { summary: "Background job done.", urgency: "green", remaining: [], effect: "none" });
 	api.down = false;
 	jump(5_000);
 	await settle(800);
@@ -7803,7 +7877,7 @@ heading("questions survive automatic wakes");
 	const blocked = record(aw.id).standing;
 	check("a red question is pinned", api.pinned.has(blocked.messageId));
 	await aw.fire("agent_start");
-	await status("aw-6", { summary: "Watch fired.", urgency: "green", effect: "none" });
+	await status("aw-6", { summary: "Watch fired.", urgency: "green", remaining: [], effect: "none" });
 	check("an automatic turn keeps the red question pinned", api.pinned.has(blocked.messageId));
 	await aw.fire("input");
 	await settle(150);
@@ -7811,29 +7885,6 @@ heading("questions survive automatic wakes");
 		"the user's answer unpins and settles the red question",
 		!api.pinned.has(blocked.messageId) &&
 			editsOf(blocked.messageId).some((c) => c.body.text.includes("Answered at the terminal")),
-	);
-
-	// A close offer riding on a green question loses only its close buttons when new work starts.
-	await status("aw-7", {
-		summary: "All done.",
-		urgency: "green",
-		effect: "none",
-		question: "Anything else?",
-		options: opts("Review", "Stop"),
-	});
-	const offered = record(aw.id).standing;
-	check("a green question carries the close offer", record(aw.id).closeOffer === offered.messageId);
-	await aw.fire("agent_start");
-	await settle(150);
-	const keyboards = called("editMessageReplyMarkup")
-		.filter((c) => c.body.message_id === offered.messageId)
-		.map((c) => c.body.reply_markup.inline_keyboard.flat());
-	check(
-		"an automatic wake drops the close buttons and keeps the choices",
-		keyboards.length > 0 &&
-			keyboards.every((buttons) => buttons.every((b) => !/^[kx]:/.test(b.callback_data))) &&
-			keyboards.every((buttons) => buttons.some((b) => b.callback_data.startsWith(`c:${offered.id}:`))) &&
-			record(aw.id).standing?.id === offered.id,
 	);
 
 	// A buttonless question survives an automatic wake, and a newer question replaces either kind.
@@ -7883,7 +7934,13 @@ heading("paced release after a throttle");
 		await session.fire("input");
 		await session.tools
 			.get("notify_status")
-			.execute(`paced-${summary}`, { summary, urgency: "green", effect: "none" }, undefined, undefined, session.ctx);
+			.execute(
+				`paced-${summary}`,
+				{ summary, urgency: "green", remaining: [], effect: "none" },
+				undefined,
+				undefined,
+				session.ctx,
+			);
 		await session.fire("session_stop");
 	};
 	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
@@ -8080,7 +8137,13 @@ heading("media fetch failures");
 	await mf.fire("input");
 	await mf.tools
 		.get("notify_status")
-		.execute("mf0", { summary: "Ready for files.", urgency: "green", effect: "none" }, undefined, undefined, mf.ctx);
+		.execute(
+			"mf0",
+			{ summary: "Ready for files.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			mf.ctx,
+		);
 	await mf.fire("session_stop");
 	await settle(150);
 	const mfMessage = record(mf.id).recent.at(-1);
@@ -8375,6 +8438,122 @@ heading("rich status options");
 	await settle(150);
 }
 
+heading("work a green turn names as next");
+{
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const nx = spawn("01a06031-0000-0000-0000-000000000000", "/home/dev/work/nextwork");
+	await nx.fire("session_start");
+	const status = (id, params) => nx.tools.get("notify_status").execute(id, params, undefined, undefined, nx.ctx);
+	const buttonsOf = (body) => (body.reply_markup?.inline_keyboard ?? []).flat();
+	const closes = (buttons) => buttons.some((b) => /^[kx]:/.test(b.callback_data ?? ""));
+
+	await nx.fire("input");
+	const unlisted = await status("nx1", { summary: "Phase 5 merged.", urgency: "green", effect: "none" });
+	check(
+		"a green status without a remaining list is refused and asks for one",
+		unlisted.isError === true && unlisted.content[0].text.includes("`remaining`"),
+	);
+	const blank = await status("nx2", { summary: "Done.", urgency: "green", effect: "none", remaining: ["  "] });
+	check("a blank remaining entry is refused", blank.isError === true);
+
+	const named = await status("nx3", {
+		summary: "Phase 5 merged.",
+		urgency: "green",
+		effect: "none",
+		remaining: ["phase 6"],
+	});
+	check("a green status naming next work is recorded", named.isError !== true);
+	await nx.fire("session_stop");
+	await settle(150);
+	const offer = lastCall("sendMessage").body;
+	const offerButtons = buttonsOf(offer);
+	check(
+		"named next work becomes a start-here option and a new-session option",
+		offerButtons
+			.filter((b) => b.callback_data?.startsWith("c:"))
+			.map((b) => b.text)
+			.join("|") === "Agent starts phase 6 in this session|Agent proposes a new session for phase 6",
+	);
+	check("named next work offers no Close", !closes(offerButtons) && record(nx.id).closeOffer === null);
+	check("named next work without a question asks what starts next", offer.text.includes("What should start next?"));
+	writeFileSync(
+		join(inboxOf(nx.id), "4101.json"),
+		JSON.stringify({ kind: "callback", value: `c:${record(nx.id).standing.id}:0`, messageId: 9101 }),
+	);
+	await nx.pump(250);
+	check(
+		"pressing the start-here option steers its label",
+		nx.steers.at(-1)?.text === "Agent starts phase 6 in this session",
+	);
+
+	await nx.fire("input");
+	await status("nx4", {
+		summary: "Phase 5 merged.",
+		urgency: "green",
+		effect: "none",
+		question: "Which first?",
+		options: opts("Agent runs mutation testing", "Agent hunts sibling bugs"),
+		remaining: ["phase 6"],
+	});
+	await nx.fire("session_stop");
+	await settle(150);
+	const mixed = lastCall("sendMessage").body;
+	check(
+		"the agent's own options come before the named next work",
+		buttonsOf(mixed)
+			.filter((b) => b.callback_data?.startsWith("c:"))
+			.map((b) => b.text)
+			.join("|") ===
+			"Agent runs mutation testing|Agent hunts sibling bugs|Agent starts phase 6 in this session|Agent proposes a new session for phase 6",
+	);
+	check(
+		"an explicit question replaces the default one",
+		mixed.text.includes("Which first?") && !mixed.text.includes("What should start next?"),
+	);
+
+	await nx.fire("input");
+	const crowded = await status("nx5", {
+		summary: "Phase 5 merged.",
+		urgency: "green",
+		effect: "none",
+		options: opts("One", "Two", "Three"),
+		remaining: ["phase 6", "phase 7"],
+	});
+	check(
+		"named next work that pushes the options past six is refused",
+		crowded.isError === true && /7 options/.test(crowded.content[0].text),
+	);
+
+	const finished = await status("nx6", {
+		summary: "Everything is merged.",
+		urgency: "green",
+		effect: "none",
+		options: opts("Agent runs mutation testing", "Agent hunts sibling bugs"),
+		remaining: [],
+	});
+	check("a green status with nothing remaining is recorded", finished.isError !== true);
+	await nx.fire("session_stop");
+	await settle(150);
+	check(
+		"a green status with options offers no Close",
+		!closes(buttonsOf(lastCall("sendMessage").body)) && record(nx.id).closeOffer === null,
+	);
+
+	await nx.fire("input");
+	await status("nx7", { summary: "Phase 5 is blocked on review.", urgency: "orange", remaining: ["phase 6"] });
+	await nx.fire("session_stop");
+	await settle(150);
+	check(
+		"an orange status turns named next work into options too",
+		buttonsOf(lastCall("sendMessage").body).some((b) => b.text === "Agent proposes a new session for phase 6"),
+	);
+	await nx.fire("input");
+	const orange = await status("nx8", { summary: "Reply wanted.", urgency: "orange" });
+	check("an orange status needs no remaining list", orange.isError !== true);
+	await nx.fire("session_stop");
+	await settle(150);
+}
+
 heading("aggregated status");
 {
 	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
@@ -8388,7 +8567,7 @@ heading("aggregated status");
 			.get("notify_status")
 			.execute(
 				`agg${index}`,
-				{ summary: `${folder} is done.`, urgency: "green", effect: "none" },
+				{ summary: `${folder} is done.`, urgency: "green", remaining: [], effect: "none" },
 				undefined,
 				undefined,
 				s.ctx,
@@ -8583,7 +8762,13 @@ heading("turn duration in the footer");
 	await td.fire("agent_end");
 	await td.tools
 		.get("notify_status")
-		.execute("td1", { summary: "Timed turn.", urgency: "green", effect: "none" }, undefined, undefined, td.ctx);
+		.execute(
+			"td1",
+			{ summary: "Timed turn.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			td.ctx,
+		);
 	await td.fire("session_stop");
 	await settle(150);
 	// The footer is now one code line per model plus a final line for tools and wall time.
@@ -8598,7 +8783,13 @@ heading("turn duration in the footer");
 	await tdNone.fire("input");
 	await tdNone.tools
 		.get("notify_status")
-		.execute("td2", { summary: "No loop ran.", urgency: "green", effect: "none" }, undefined, undefined, tdNone.ctx);
+		.execute(
+			"td2",
+			{ summary: "No loop ran.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			tdNone.ctx,
+		);
 	await tdNone.fire("session_stop");
 	await settle(150);
 	check("a session with no agent loop reports no duration", !/<code>/u.test(lastCall("sendMessage").body.text ?? ""));
@@ -8616,7 +8807,13 @@ heading("replies reach an idle session");
 	await ir.fire("agent_end");
 	await ir.tools
 		.get("notify_status")
-		.execute("ir1", { summary: "Done, over to you.", urgency: "green", effect: "none" }, undefined, undefined, ir.ctx);
+		.execute(
+			"ir1",
+			{ summary: "Done, over to you.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			ir.ctx,
+		);
 	await ir.fire("session_stop");
 	await settle(150);
 	const summaryId = record(ir.id).recent.at(-1);
@@ -8743,6 +8940,7 @@ heading("a bad options list costs a retry, never the notification");
 	const allBad = await send("bo1", {
 		summary: "The work is done.",
 		urgency: "green",
+		remaining: [],
 		effect: "none",
 		question: "What next?",
 		options: [{ note: "no label" }, 42],
@@ -8831,7 +9029,7 @@ heading("ambiguous plain messages ask which session");
 			.get("notify_status")
 			.execute(
 				`${folder}1`,
-				{ summary: `${folder} finished.`, urgency: "green", effect: "none" },
+				{ summary: `${folder} finished.`, urgency: "green", remaining: [], effect: "none" },
 				undefined,
 				undefined,
 				s.ctx,
@@ -9140,7 +9338,13 @@ heading("settings apply without a restart");
 	await cf.fire("input");
 	await cf.tools
 		.get("notify_status")
-		.execute("cf1", { summary: "Should stay quiet.", urgency: "green", effect: "none" }, undefined, undefined, cf.ctx);
+		.execute(
+			"cf1",
+			{ summary: "Should stay quiet.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			cf.ctx,
+		);
 	await cf.fire("session_stop");
 	await settle(150);
 	check("turn-end notices stop after the setting is turned off", called("sendMessage").length === sendsBefore);
@@ -9155,7 +9359,13 @@ heading("settings apply without a restart");
 	await cf.fire("input");
 	await cf.tools
 		.get("notify_status")
-		.execute("cf2", { summary: "Back on the air.", urgency: "green", effect: "none" }, undefined, undefined, cf.ctx);
+		.execute(
+			"cf2",
+			{ summary: "Back on the air.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			cf.ctx,
+		);
 	await cf.fire("session_stop");
 	await settle(150);
 	check(
@@ -9372,7 +9582,13 @@ heading("pinned fleet dashboard");
 	await owner.fire("input");
 	await owner.tools
 		.get("notify_status")
-		.execute("d1", { summary: "Owner is done.", urgency: "green", effect: "none" }, undefined, undefined, owner.ctx);
+		.execute(
+			"d1",
+			{ summary: "Owner is done.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			owner.ctx,
+		);
 	await owner.fire("session_stop");
 	await settle(150);
 
@@ -9704,7 +9920,13 @@ heading("one standard message head");
 	await hd.fire("input");
 	await hd.tools
 		.get("notify_status")
-		.execute("hd1", { summary: "The suite is green.", urgency: "green", effect: "none" }, undefined, undefined, hd.ctx);
+		.execute(
+			"hd1",
+			{ summary: "The suite is green.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			hd.ctx,
+		);
 	await hd.fire("session_stop");
 	await settle(150);
 	check(
@@ -10148,25 +10370,28 @@ heading("agents manage their own sent messages");
 			"a deleted message cannot be edited again",
 			(await call({ action: "edit", message_id: ownId, text: "Resurrected" })).isError === true,
 		);
-		await owner.tools
-			.get("notify_status")
-			.execute(
-				"message-standing",
-				{ summary: "Choose a next step.", urgency: "green", effect: "none", options: opts("Proceed", "Wait") },
-				undefined,
-				undefined,
-				owner.ctx,
-			);
+		await owner.tools.get("notify_status").execute(
+			"message-standing",
+			{
+				summary: "Choose a next step.",
+				urgency: "green",
+				remaining: [],
+				effect: "none",
+				options: opts("Proceed", "Wait"),
+			},
+			undefined,
+			undefined,
+			owner.ctx,
+		);
 		await owner.fire("session_stop");
 		await settle(150);
 		const standingId = record(owner.id).standing.messageId;
 		await call({ action: "edit", message_id: standingId, text: "Choose the verified next step." });
 		const preservedButtons = lastCall("editMessageText").body.reply_markup?.inline_keyboard.flat() ?? [];
 		check(
-			"editing a standing question keeps its choices and completion actions",
+			"editing a standing question keeps its choices",
 			preservedButtons.some((button) => button.text === "Proceed" && button.callback_data.startsWith("c:")) &&
-				preservedButtons.some((button) => button.callback_data.startsWith("k:")) &&
-				preservedButtons.some((button) => button.callback_data.startsWith("x:")),
+				preservedButtons.some((button) => button.text === "Wait" && button.callback_data.startsWith("c:")),
 		);
 		check(
 			"deleting a standing question clears the live choices",
@@ -10177,7 +10402,7 @@ heading("agents manage their own sent messages");
 			.get("notify_status")
 			.execute(
 				"message-close-offer",
-				{ summary: "Complete.", urgency: "green", effect: "none" },
+				{ summary: "Complete.", urgency: "green", remaining: [], effect: "none" },
 				undefined,
 				undefined,
 				owner.ctx,
@@ -10504,7 +10729,7 @@ await fb.tools
 	.get("notify_status")
 	.execute(
 		"fb1",
-		{ summary: "Lexer rewritten; tests green.", urgency: "green", effect: "none" },
+		{ summary: "Lexer rewritten; tests green.", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		fb.ctx,
@@ -10723,7 +10948,13 @@ await gone.fire("session_start");
 await gone.fire("input");
 await gone.tools
 	.get("notify_status")
-	.execute("fb3", { summary: "Parser done.", urgency: "green", effect: "none" }, undefined, undefined, gone.ctx);
+	.execute(
+		"fb3",
+		{ summary: "Parser done.", urgency: "green", remaining: [], effect: "none" },
+		undefined,
+		undefined,
+		gone.ctx,
+	);
 await gone.fire("session_stop");
 await settle(150);
 const goneId = record(gone.id).recent.at(-1);
@@ -11059,7 +11290,7 @@ await fb.tools
 	.get("notify_status")
 	.execute(
 		"fb-plain-ledger",
-		{ summary: 'Clock <tg-time unix="1" format="r">then</tg-time>.', urgency: "green", effect: "none" },
+		{ summary: 'Clock <tg-time unix="1" format="r">then</tg-time>.', urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		fb.ctx,
@@ -11505,7 +11736,7 @@ await metadataSession.tools
 	.get("notify_status")
 	.execute(
 		"fb-metadata",
-		{ summary: "Metadata snapshot.", urgency: "green", effect: "none" },
+		{ summary: "Metadata snapshot.", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		metadataSession.ctx,
@@ -11584,7 +11815,7 @@ await shutdownRedoSession.tools
 	.get("notify_status")
 	.execute(
 		"fb-shutdown-redo",
-		{ summary: "Ready to close after feedback.", urgency: "green", effect: "none" },
+		{ summary: "Ready to close after feedback.", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		shutdownRedoSession.ctx,
@@ -11670,7 +11901,7 @@ await routeRaceSession.tools
 	.get("notify_status")
 	.execute(
 		"fb-route-race",
-		{ summary: "Race the shutdown boundary.", urgency: "green", effect: "none" },
+		{ summary: "Race the shutdown boundary.", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		routeRaceSession.ctx,
@@ -11900,7 +12131,7 @@ await staleFenceSession.tools
 	.get("notify_status")
 	.execute(
 		"fb-stale-fence",
-		{ summary: "Fence expiration audit.", urgency: "green", effect: "none" },
+		{ summary: "Fence expiration audit.", urgency: "green", remaining: [], effect: "none" },
 		undefined,
 		undefined,
 		staleFenceSession.ctx,
@@ -13296,7 +13527,7 @@ process.exit(result.status ?? 1);
 			.get("notify_status")
 			.execute(
 				`wait-${kind}`,
-				{ summary: `Waiting for ${kind} decision.`, urgency: "green", effect: "none" },
+				{ summary: `Waiting for ${kind} decision.`, urgency: "green", remaining: [], effect: "none" },
 				undefined,
 				undefined,
 				holder.ctx,
@@ -14053,7 +14284,7 @@ else if (args[0] === "pr" && args[1] === "create") {
 		.get("notify_status")
 		.execute(
 			"proposal-wait",
-			{ summary: "Proposal awaits approval.", urgency: "green", effect: "none" },
+			{ summary: "Proposal awaits approval.", urgency: "green", remaining: [], effect: "none" },
 			undefined,
 			undefined,
 			requester.ctx,
@@ -18462,7 +18693,7 @@ const vsRetire = (id) =>
 		.get("notify_status")
 		.execute(
 			"vs1",
-			{ summary: "The first pass is done.", urgency: "green", effect: "thumbs_up" },
+			{ summary: "The first pass is done.", urgency: "green", remaining: [], effect: "thumbs_up" },
 			undefined,
 			undefined,
 			stale.ctx,
@@ -19297,7 +19528,7 @@ heading("sessions wind down for a machine shutdown");
 			undefined,
 			idle.ctx,
 		);
-	await status(idle, { summary: "Ready.", urgency: "green", effect: "none" });
+	await status(idle, { summary: "Ready.", urgency: "green", remaining: [], effect: "none" });
 	await status(idle, { summary: "Choose.", urgency: "orange", options: opts("Continue", "Stop") });
 	const before = record(idle.id);
 	const ballot = join(stateDir, "ballots", `${idle.id}.json`);
@@ -19393,15 +19624,19 @@ heading("sessions wind down for a machine shutdown");
 		const reported = await start(choice ? "reported-choice" : "reported");
 		await reported.fire("agent_start");
 		const summary = choice ? "Shutdown choice report." : "Shutdown final report.";
-		await reported.tools
-			.get("notify_status")
-			.execute(
-				"shutdown-final-report",
-				{ summary, urgency: "green", effect: "none", ...(choice ? { options: opts("Continue", "Stop") } : {}) },
-				undefined,
-				undefined,
-				reported.ctx,
-			);
+		await reported.tools.get("notify_status").execute(
+			"shutdown-final-report",
+			{
+				summary,
+				urgency: "green",
+				remaining: [],
+				effect: "none",
+				...(choice ? { options: opts("Continue", "Stop") } : {}),
+			},
+			undefined,
+			undefined,
+			reported.ctx,
+		);
 		writeFileSync(
 			taskFile,
 			JSON.stringify({
@@ -19429,7 +19664,7 @@ heading("sessions wind down for a machine shutdown");
 			reported.shutdowns === 1 &&
 				record(reported.id).summary === summary &&
 				record(reported.id).lastNotified > 0 &&
-				record(reported.id).closeOffer !== null &&
+				(choice ? record(reported.id).closeOffer === null : record(reported.id).closeOffer !== null) &&
 				(!choice || record(reported.id).standing !== null),
 		);
 		check(
@@ -19447,7 +19682,7 @@ heading("sessions wind down for a machine shutdown");
 			.get("notify_status")
 			.execute(
 				"shutdown-report-outcome",
-				{ summary: `Final report ${outcome}.`, urgency: "green", effect: "none" },
+				{ summary: `Final report ${outcome}.`, urgency: "green", remaining: [], effect: "none" },
 				undefined,
 				undefined,
 				reported.ctx,
@@ -20067,7 +20302,7 @@ heading("shutdown commands and progress cards");
 			idle.ctx,
 		);
 	for (const fields of [
-		{ summary: "Ready.", urgency: "green", effect: "none" },
+		{ summary: "Ready.", urgency: "green", remaining: [], effect: "none" },
 		{ summary: "Choose.", urgency: "orange", options: opts("Continue", "Stop") },
 	]) {
 		await idle.tools.get("notify_status").execute("shutdown-command-status", fields, undefined, undefined, idle.ctx);
@@ -20542,7 +20777,7 @@ heading("logind power-off and reboot");
 			.get("notify_status")
 			.execute(
 				"poweroff-final-report",
-				{ summary: "Power-off report.", urgency: "green", effect: "none" },
+				{ summary: "Power-off report.", urgency: "green", remaining: [], effect: "none" },
 				undefined,
 				undefined,
 				poller.ctx,
@@ -23054,7 +23289,13 @@ esac
 	);
 
 	await freshTurn();
-	await notify("p4", { summary: "Pick a direction.", urgency: "green", effect: "none", options: opts("A", "B") });
+	await notify("p4", {
+		summary: "Pick a direction.",
+		urgency: "green",
+		remaining: [],
+		effect: "none",
+		options: opts("A", "B"),
+	});
 	await stopTurn();
 	check(
 		"a green turn end with choices asks the pane for a reply",
@@ -23115,7 +23356,7 @@ esac
 	};
 
 	await freshTurn();
-	await notify("p5", { summary: "All done.", urgency: "green", effect: "none" });
+	await notify("p5", { summary: "All done.", urgency: "green", remaining: [], effect: "none" });
 	await stopTurn();
 	check(
 		"a green turn end that waits on nothing marks the pane done",
@@ -23132,7 +23373,7 @@ esac
 	await freshTurn();
 	// The agent loop retires the previous turn's close offer, as it does before every real turn end.
 	await ps.fire("agent_start");
-	await notify("p6", { summary: "The graph is green.", urgency: "green", effect: "none" });
+	await notify("p6", { summary: "The graph is green.", urgency: "green", remaining: [], effect: "none" });
 	await stopTurn();
 	check(
 		"a green turn end that waits on an unfinished session sleeps the pane",
@@ -23150,6 +23391,7 @@ esac
 	await notify("p6o", {
 		summary: "Pick one while waiting.",
 		urgency: "green",
+		remaining: [],
 		effect: "none",
 		options: opts("A", "B"),
 	});
@@ -23163,7 +23405,7 @@ esac
 
 	gtNode("done");
 	await freshTurn();
-	await notify("p7", { summary: "The target finished.", urgency: "green", effect: "none" });
+	await notify("p7", { summary: "The target finished.", urgency: "green", remaining: [], effect: "none" });
 	await stopTurn();
 	check(
 		"a green turn end whose target is finished marks the pane done",
@@ -23173,7 +23415,7 @@ esac
 
 	watchPr(12, false);
 	await freshTurn();
-	await notify("p7w", { summary: "PR opened, CI running.", urgency: "green", effect: "none" });
+	await notify("p7w", { summary: "PR opened, CI running.", urgency: "green", remaining: [], effect: "none" });
 	await stopTurn();
 	check(
 		"a green turn end with an open watched pull request sleeps the pane",
@@ -23188,7 +23430,7 @@ esac
 
 	watchPr(12, true);
 	await freshTurn();
-	await notify("p7e", { summary: "PR merged.", urgency: "green", effect: "none" });
+	await notify("p7e", { summary: "PR merged.", urgency: "green", remaining: [], effect: "none" });
 	await stopTurn();
 	check(
 		"a green turn end whose watched pull request ended offers Close and marks the pane done",
@@ -23199,7 +23441,7 @@ esac
 	for (const state of ["pending", "failed"]) {
 		launchCard(state);
 		await freshTurn();
-		await notify(`p7l-${state}`, { summary: "Launch requested.", urgency: "green", effect: "none" });
+		await notify(`p7l-${state}`, { summary: "Launch requested.", urgency: "green", remaining: [], effect: "none" });
 		await stopTurn();
 		check(
 			`a green turn end with a ${state} launch card offers no Close, names it and sleeps the pane`,
@@ -23210,7 +23452,7 @@ esac
 	}
 	launchCard("cancelled");
 	await freshTurn();
-	await notify("p7c", { summary: "Launch cancelled.", urgency: "green", effect: "none" });
+	await notify("p7c", { summary: "Launch cancelled.", urgency: "green", remaining: [], effect: "none" });
 	await stopTurn();
 	check("a green turn end whose launch card is settled offers Close", closeButtons(lastStatus()).length === 2);
 	rmSync(psRequest, { force: true });
@@ -23219,6 +23461,7 @@ esac
 	await notify("p7q", {
 		summary: "Built it.",
 		urgency: "green",
+		remaining: [],
 		effect: "none",
 		question: "Which name should it get?",
 	});
@@ -23297,6 +23540,7 @@ esac
 	await notify("p11", {
 		summary: "The job runs, pick a path.",
 		urgency: "green",
+		remaining: [],
 		effect: "none",
 		options: opts("A", "B"),
 	});
@@ -23308,7 +23552,7 @@ esac
 	);
 
 	await freshTurn();
-	await notify("p12", { summary: "The job runs on its own.", urgency: "green", effect: "none" });
+	await notify("p12", { summary: "The job runs on its own.", urgency: "green", remaining: [], effect: "none" });
 	await ps.fire("agent_end", { awaitingAsyncWork: true });
 	await settle(150);
 	check(
@@ -26739,7 +26983,7 @@ heading("the conductor follows its top focus member");
 		await settle(400);
 	};
 	const endTurn = async (s, params) => {
-		const status = params.urgency === "green" ? { effect: "none", ...params } : params;
+		const status = params.urgency === "green" ? { effect: "none", remaining: [], ...params } : params;
 		await s.tools.get("notify_status").execute("focus", status, undefined, undefined, s.ctx);
 		await s.fire("session_stop");
 		await settle(200);
@@ -26785,12 +27029,17 @@ heading("the conductor follows its top focus member");
 		"a turn that ends waiting on the user leads nowhere and keeps the review where it was",
 		(await reviews()).length === 1 && memberOf(ids.a).reviewLine === 5,
 	);
-	await endTurn(a, { summary: "Parser ready.", urgency: "green", options: opts("Fast", "Strict") });
+	await endTurn(a, { summary: "Parser ready.", urgency: "green", remaining: [], options: opts("Fast", "Strict") });
 	check(
 		"a green turn with choices leads nowhere and keeps its lines for review",
 		(await reviews()).length === 1 && memberOf(ids.a).reviewLine === 5,
 	);
-	await endTurn(a, { summary: "Parser ready.", urgency: "green", question: "Which parser should be used?" });
+	await endTurn(a, {
+		summary: "Parser ready.",
+		urgency: "green",
+		remaining: [],
+		question: "Which parser should be used?",
+	});
 	check(
 		"a green turn with a question leads nowhere and keeps its lines for review",
 		(await reviews()).length === 1 && memberOf(ids.a).reviewLine === 5,
@@ -27065,7 +27314,13 @@ heading("members changing the same files in one repository");
 	const endTurn = async (s) => {
 		await s.tools
 			.get("notify_status")
-			.execute("overlap", { summary: "Turn done.", urgency: "green", effect: "none" }, undefined, undefined, s.ctx);
+			.execute(
+				"overlap",
+				{ summary: "Turn done.", urgency: "green", remaining: [], effect: "none" },
+				undefined,
+				undefined,
+				s.ctx,
+			);
 		await s.fire("session_stop");
 		await settle(400);
 	};
