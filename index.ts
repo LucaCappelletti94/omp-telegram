@@ -4,10 +4,14 @@ import { createHash, randomInt, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
 	chmodSync,
+	closeSync,
 	existsSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
+	readSync,
 	renameSync,
 	rmSync,
 	statfsSync,
@@ -22,6 +26,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { judgePane, monotonicMs, type PaneProbe, RENDER_STATUS_KEY, renderToken, TYPED_TEXT } from "./freeze.ts";
 import {
 	AGENT_STATUSES,
 	blockingPath,
@@ -203,6 +208,15 @@ const CRASH_DIR = join(STATE_DIR, "crashed");
 const CRASH_BATCH_DIR = join(CRASH_DIR, "batches");
 const CRASH_KEEP_MS = 7 * 24 * 3_600_000;
 const CRASH_MESSAGE_TYPE = "omp-telegram.crash";
+/** One folder of evidence per frozen session and probe, and one card file per frozen process. */
+const FROZEN_DIR = join(STATE_DIR, "frozen");
+const FROZEN_CARD_DIR = join(FROZEN_DIR, "cards");
+/** How long the old process gets to exit after tmux respawned its pane before it is killed. */
+const FROZEN_EXIT_WAIT_MS = 5_000;
+/** How much of the frozen process's omp log the evidence keeps, from its end. */
+const FROZEN_LOG_TAIL_BYTES = 512 * 1024;
+/** How long after a typed key the session reads its editor text again. */
+const EDITOR_SAMPLE_MS = 250;
 /** One file per session holding its two rankings of the other live sessions, best first. */
 const BALLOT_DIR = join(STATE_DIR, "ballots");
 /** Both tallies and the user's own window marks, written by the poller and read by every view listing sessions. */
@@ -566,6 +580,12 @@ interface SessionRecord {
 	lastInputAt: number;
 	/** The hash of the extension code the process loaded, so stale code yields the fleet locks. */
 	codeStamp: string;
+	/** The render token the session last drew in its status line and the one before, empty without a UI. */
+	renderToken: string;
+	renderPrev: string;
+	/** On the monotonic clock: the last typed key, and the last time the editor text was seen to change after one. */
+	inputMono: number;
+	editorMono: number;
 }
 
 interface ShutdownPlan {
@@ -599,6 +619,28 @@ interface RestartEntry {
 	outcome: "" | "confirmed" | "failed";
 	reason: string;
 	failNote: string;
+}
+
+/** One frozen process's card, written when a probe fires and edited by the poller alone. */
+interface FrozenCard {
+	pid: number;
+	probe: "render" | "input";
+	/** When the probe fired, on the wall clock the card shows. */
+	at: number;
+	/** The token the pane still showed and the one the session had drawn since. */
+	shown: string;
+	token: string;
+	evidence: string;
+	/** The launch id the process was started with, empty when it had none. */
+	launch: string;
+	record: SessionRecord;
+	messageId: number | null;
+	/** The text and buttons the card last showed, so an unchanged render sends nothing. */
+	text: string;
+	restartingAt: number;
+	error: string;
+	dismissed: boolean;
+	drewAgain: boolean;
 }
 
 interface TelegramMessage {
@@ -2995,6 +3037,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	let silenceWakeGap = 0;
 	let silenceInFlight = false;
 	let lastLocalInput = Date.now();
+	let drawnToken = "";
+	let drawnPrev = "";
+	let inputMono = 0;
+	let editorMono = 0;
 	let pollInFlight = false;
 	let commandsInFlight = false;
 	let drainInFlight = false;
@@ -3448,6 +3494,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			tmuxPane,
 			lastInputAt: lastLocalInput,
 			codeStamp,
+			renderToken: drawnToken,
+			renderPrev: drawnPrev,
+			inputMono,
+			editorMono,
 		};
 		writeFileAtomic(join(SESSIONS_DIR, `${sessionId}.json`), JSON.stringify(record), 0o600);
 	}
@@ -3551,6 +3601,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			tmuxPane: text(raw.tmuxPane),
 			lastInputAt: count(raw.lastInputAt),
 			codeStamp: text(raw.codeStamp),
+			renderToken: text(raw.renderToken),
+			renderPrev: text(raw.renderPrev),
+			inputMono: count(raw.inputMono),
+			editorMono: count(raw.editorMono),
 		};
 	}
 
@@ -4414,6 +4468,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// A crash card nobody touched for a week is not coming back.
 			[CRASH_DIR, CRASH_KEEP_MS],
 			[CRASH_BATCH_DIR, CRASH_KEEP_MS],
+			[FROZEN_CARD_DIR, CRASH_KEEP_MS],
 			[PENDING_UNPINS_DIR, 3_600_000],
 		] as const) {
 			if (!existsSync(dir)) continue;
@@ -6553,6 +6608,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			}
 			if (/^k[rad]:/u.test(callback.data)) {
 				await answerCrashCallback(cfg, callback);
+				return;
+			}
+			if (/^z[rd]:/u.test(callback.data)) {
+				await answerFrozenCallback(cfg, callback);
 				return;
 			}
 			if (callback.data.startsWith("t:")) {
@@ -10385,6 +10444,329 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		detach(() => redrawCrashCards(), "crash cards");
 	}
 
+	/** What each session's pane showed at the last probe pass, keyed by session and pid so a new process starts fresh. */
+	const paneProbes = new Map<string, PaneProbe>();
+	let frozenProbeInFlight = false;
+	let frozenRenderInFlight = false;
+	/** A Restart tap whose respawn is still running, so a second tap opens nothing. */
+	const frozenInFlight = new Set<string>();
+
+	function readFrozen(id: string): FrozenCard | null {
+		if (!isStateToken(id)) return null;
+		const raw = readJsonFile(join(FROZEN_CARD_DIR, `${id}.json`)) as Partial<Record<keyof FrozenCard, unknown>> | null;
+		if (raw === null || typeof raw.pid !== "number" || (raw.probe !== "render" && raw.probe !== "input")) return null;
+		const record = sessionRecordFrom(raw.record);
+		if (record === null) return null;
+		const text = (value: unknown): string => (typeof value === "string" ? value : "");
+		const count = (value: unknown): number => (typeof value === "number" ? value : 0);
+		return {
+			pid: raw.pid,
+			probe: raw.probe,
+			at: count(raw.at),
+			shown: text(raw.shown),
+			token: text(raw.token),
+			evidence: text(raw.evidence),
+			launch: text(raw.launch),
+			record,
+			messageId: typeof raw.messageId === "number" ? raw.messageId : null,
+			text: text(raw.text),
+			restartingAt: count(raw.restartingAt),
+			error: text(raw.error),
+			dismissed: raw.dismissed === true,
+			drewAgain: raw.drewAgain === true,
+		};
+	}
+
+	/** Another process now writes the frozen session's record, so the frozen one is gone. */
+	function runsAgain(id: string, card: FrozenCard): boolean {
+		const live = readSessionRecord(id);
+		return live !== null && live.pid !== card.pid && Date.now() - live.heartbeat <= LOCK_STALE_MS;
+	}
+
+	/** Probes each live session's pane for a stale render token or dead input. Run by the lock holder only. */
+	async function probeFrozen(): Promise<void> {
+		if (frozenProbeInFlight) return;
+		frozenProbeInFlight = true;
+		try {
+			const probed = new Set<string>();
+			for (const { id, record } of allRecords()) {
+				if (!isStateToken(id) || record.renderToken === "" || !/^%\d+$/u.test(record.tmuxPane)) continue;
+				if (record.boot !== BOOT_ID || Date.now() - record.heartbeat > LOCK_STALE_MS || !processRuns(record.pid))
+					continue;
+				const capture = await run("tmux", ["capture-pane", "-p", "-t", record.tmuxPane], 2_000);
+				if (!capture.ok || !ownsLock()) continue;
+				// Read after the capture, so its tokens are never older than the ones the pane can show.
+				const latest = readSessionRecord(id);
+				if (latest === null || latest.pid !== record.pid) continue;
+				const key = `${id}\u0000${latest.pid}`;
+				probed.add(key);
+				const { state, verdict } = judgePane(paneProbes.get(key), {
+					capture: capture.stdout,
+					token: latest.renderToken,
+					prev: latest.renderPrev,
+					inputAt: latest.inputMono,
+					editorAt: latest.editorMono,
+					now: monotonicMs(),
+					awake: awakeFor(),
+				});
+				paneProbes.set(key, state);
+				const card = readFrozen(id);
+				const same = card !== null && card.pid === latest.pid;
+				if (verdict.kind === "healthy" && same && !card.drewAgain && !card.dismissed) {
+					writePrivateJson(FROZEN_CARD_DIR, `${id}.json`, { ...card, drewAgain: true });
+				}
+				if (verdict.kind !== "frozen" || (same && !card.drewAgain)) continue;
+				// Evidence goes first, since the process a restart ends is the only place it lives.
+				const evidence = join(
+					FROZEN_DIR,
+					id,
+					`${new Date(Date.now()).toISOString().replaceAll(":", "-")}-${latest.pid}`,
+				);
+				mkdirSync(evidence, { recursive: true, mode: 0o700 });
+				writeFileSync(join(evidence, "record.json"), JSON.stringify(latest, null, 2), { mode: 0o600 });
+				writeFileSync(join(evidence, "pane.txt"), capture.stdout, { mode: 0o600 });
+				writeFileSync(
+					join(evidence, "probe.json"),
+					JSON.stringify({ ...verdict, ...state, now: monotonicMs(), awake: awakeFor() }, null, 2),
+					{ mode: 0o600 },
+				);
+				const logName = new RegExp(`/omp\\.\\d{4}-\\d{2}-\\d{2}\\.${latest.pid}\\.log$`, "u");
+				let log = "";
+				try {
+					for (const fd of readdirSync(`/proc/${latest.pid}/fd`)) {
+						try {
+							const target = readlinkSync(`/proc/${latest.pid}/fd/${fd}`);
+							if (logName.test(target)) log = target;
+						} catch {}
+					}
+				} catch {}
+				if (log !== "") {
+					const handle = openSync(log, "r");
+					try {
+						const size = statSync(log).size;
+						const tail = Buffer.alloc(Math.min(size, FROZEN_LOG_TAIL_BYTES));
+						readSync(handle, tail, 0, tail.length, size - tail.length);
+						writeFileSync(join(evidence, basename(log)), tail, { mode: 0o600 });
+					} finally {
+						closeSync(handle);
+					}
+				}
+				let launch = "";
+				try {
+					const variable = readFileSync(`/proc/${latest.pid}/environ`, "utf8")
+						.split("\0")
+						.find((entry) => entry.startsWith(`${LAUNCH_ENV}=`));
+					const value = variable?.slice(LAUNCH_ENV.length + 1) ?? "";
+					if (isStateToken(value)) launch = value;
+				} catch {}
+				if (card !== null && !same && card.messageId !== null) {
+					const retired = card.messageId;
+					detach(() => stripKeyboard(retired), "frozen card retire");
+				}
+				const raised: FrozenCard = {
+					pid: latest.pid,
+					probe: verdict.probe,
+					at: Date.now(),
+					shown: verdict.shown,
+					token: latest.renderToken,
+					evidence,
+					launch,
+					record: latest,
+					messageId: same ? card.messageId : null,
+					text: "",
+					restartingAt: 0,
+					error: "",
+					dismissed: false,
+					drewAgain: false,
+				};
+				writePrivateJson(FROZEN_CARD_DIR, `${id}.json`, raised);
+				pi.logger.warn("notify-telegram: a session's terminal looks frozen", {
+					id,
+					pid: latest.pid,
+					probe: verdict.probe,
+					evidence,
+				});
+			}
+			for (const key of paneProbes.keys()) if (!probed.has(key)) paneProbes.delete(key);
+		} finally {
+			frozenProbeInFlight = false;
+		}
+	}
+
+	/** Sends or edits each frozen card whose text changed. Only the poller renders them, like the crash cards. */
+	async function redrawFrozenCards(): Promise<void> {
+		if (config === null || frozenRenderInFlight) return;
+		const cfg = config;
+		frozenRenderInFlight = true;
+		try {
+			for (const entry of listJson(FROZEN_CARD_DIR)) {
+				const id = entry.slice(0, -5);
+				const card = readFrozen(id);
+				if (card === null) continue;
+				const { record } = card;
+				const restarted = runsAgain(id, card);
+				if (restarted) removeStatePath(RESTART_HOLD_DIR, `${id}.json`);
+				const exited = !restarted && !processRuns(card.pid);
+				const restarting = frozenInFlight.has(id) || Date.now() - card.restartingAt < RESUME_START_MS;
+				const outcome = restarted
+					? "\u2705 restarted"
+					: card.dismissed
+						? "dismissed"
+						: restarting
+							? "\u25B6\uFE0F restarting"
+							: card.error.length > 0
+								? `\u26A0\uFE0F ${card.error}`
+								: card.restartingAt > 0
+									? "\u26A0\uFE0F did not come back within a minute"
+									: exited
+										? "its process exited"
+										: card.drewAgain
+											? "\u2705 it drew again by itself"
+											: "";
+				const title = crashTitle(record);
+				const offered = !restarted && !card.dismissed && !exited && !card.drewAgain && !restarting && id.length <= 61;
+				const rows: InlineButton[][] = offered
+					? [
+							[{ text: buttonText(`Restart ${title}`), callback_data: `zr:${id}`, style: "success" }],
+							[{ text: "Dismiss", callback_data: `zd:${id}` }],
+						]
+					: [];
+				const tab =
+					record.tmux !== "" && record.tmuxWindow !== null ? inTab(`${record.tmux}:${record.tmuxWindow}`) : "";
+				const what =
+					card.probe === "render"
+						? `stopped drawing its terminal. Its pane still shows \`${card.shown}\` while the session has drawn \`${card.token}\` since`
+						: "stopped taking input. A key typed into it changed neither its editor nor its pane for a minute";
+				const text = [
+					`\u{1F9CA} **${title}**${tab} \u00B7 \`${homeRelative(record.cwd)}\` ${what}. Noticed ${relativeTime(card.at)}.`,
+					`Evidence: \`${homeRelative(card.evidence)}\``,
+					...(outcome.length > 0 ? [outcome] : []),
+					...(offered ? ["", "Restart reopens it with `omp --resume` in the same pane."] : []),
+				].join("\n");
+				const shown = JSON.stringify({ text, rows });
+				if (shown === card.text) continue;
+				const body = {
+					chat_id: cfg.chatId,
+					text: toTelegramHtml(fitToTelegram(text, "")),
+					parse_mode: "HTML",
+					reply_markup: { inline_keyboard: rows },
+				};
+				let refusal = "";
+				const noteRefusal = (failure: TelegramFailure): void => {
+					refusal = failure.description;
+					pi.logger.warn("telegram call failed", { ...failure });
+				};
+				const sent =
+					card.messageId === null
+						? await callTelegramRaw<TelegramMessage>(cfg, "sendMessage", body, 15_000, noteRefusal)
+						: await callTelegramRaw(
+								cfg,
+								"editMessageText",
+								{ ...body, message_id: card.messageId },
+								15_000,
+								noteRefusal,
+							);
+				// A tap or a probe may have changed the card during the send, and only the message id and text are this render's.
+				const latest = readFrozen(id);
+				if (latest === null || latest.pid !== card.pid) continue;
+				if (sent === null) {
+					const verdict = editVerdict(refusal);
+					if (card.messageId !== null && verdict === "gone") {
+						writePrivateJson(FROZEN_CARD_DIR, entry, { ...latest, messageId: null, text: "" });
+					} else if (verdict === "current") {
+						writePrivateJson(FROZEN_CARD_DIR, entry, { ...latest, text: shown });
+					}
+					continue;
+				}
+				const messageId = card.messageId ?? (sent as TelegramMessage).message_id;
+				writePrivateJson(FROZEN_CARD_DIR, entry, { ...latest, messageId, text: shown });
+			}
+		} finally {
+			frozenRenderInFlight = false;
+		}
+	}
+
+	/**
+	 * Respawns the frozen session's own pane with its resume, then kills the old process if tmux left it running.
+	 * Returns the reason it failed, empty on success.
+	 */
+	async function respawnFrozen(id: string, card: FrozenCard): Promise<string> {
+		const { record } = card;
+		if (!existsSync(record.cwd)) return "its folder is gone";
+		const pane = await paneOf(record);
+		if (pane === "") return "its pane is gone";
+		// The dying process keeps its record and open questions for the resume, and the reaper leaves it alone.
+		const marker = { at: Date.now(), pid: card.pid };
+		writePrivateJson(RESTART_MARKER_DIR, `${id}.json`, marker);
+		writePrivateJson(RESTART_HOLD_DIR, `${id}.json`, marker);
+		const quote = (text: string): string => `'${text.replaceAll("'", "'\\''")}'`;
+		const command = ["omp", ...record.argv, "--resume", id].map(quote).join(" ");
+		const env = card.launch === "" ? [] : ["-e", `${LAUNCH_ENV}=${card.launch}`];
+		const respawned = await run("tmux", ["respawn-pane", "-k", "-t", pane, "-c", record.cwd, ...env, command], 10_000);
+		if (!respawned.ok) {
+			removeStatePath(RESTART_MARKER_DIR, `${id}.json`);
+			removeStatePath(RESTART_HOLD_DIR, `${id}.json`);
+			return `tmux refused the respawn: ${clip(respawned.stderr, 120)}`;
+		}
+		const deadline = monotonicMs() + FROZEN_EXIT_WAIT_MS;
+		while (processRuns(card.pid) && monotonicMs() < deadline) await sleepMs(100);
+		// Two processes on one transcript corrupt it, so the old one goes even when it ignores the hangup.
+		if (processRuns(card.pid)) {
+			try {
+				process.kill(card.pid, "SIGKILL");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+			}
+		}
+		return "";
+	}
+
+	async function answerFrozenCallback(cfg: Config, callback: TelegramCallbackQuery): Promise<void> {
+		const data = callback.data ?? "";
+		const id = data.slice(3);
+		const card = readFrozen(id);
+		let toast: string;
+		let restart: (() => Promise<void>) | null = null;
+		if (card === null) {
+			const messageId = callback.message?.message_id;
+			if (typeof messageId === "number") detach(() => stripKeyboard(messageId), "expired frozen card");
+			toast = "That frozen session is no longer on record.";
+		} else if (runsAgain(id, card)) {
+			toast = "That session already runs again.";
+		} else if (data.startsWith("zd:")) {
+			writePrivateJson(FROZEN_CARD_DIR, `${id}.json`, { ...card, dismissed: true });
+			toast = "Dismissed. The session keeps running as it is.";
+		} else if (card.dismissed) {
+			toast = "That freeze was dismissed. omp --resume still reopens it by hand.";
+		} else if (frozenInFlight.has(id) || Date.now() - card.restartingAt < RESUME_START_MS) {
+			toast = ALREADY_STARTING;
+		} else if (!processRuns(card.pid)) {
+			toast = "That process has exited.";
+		} else if (card.drewAgain) {
+			toast = "That session drew again by itself, so nothing was restarted.";
+		} else {
+			frozenInFlight.add(id);
+			writePrivateJson(FROZEN_CARD_DIR, `${id}.json`, { ...card, restartingAt: Date.now(), error: "" });
+			restart = async () => {
+				let error: string;
+				try {
+					error = await respawnFrozen(id, card);
+				} finally {
+					frozenInFlight.delete(id);
+				}
+				const current = readFrozen(id);
+				if (current !== null && current.pid === card.pid && error !== "") {
+					writePrivateJson(FROZEN_CARD_DIR, `${id}.json`, { ...current, restartingAt: 0, error });
+				}
+				await redrawFrozenCards();
+			};
+			toast = `Restarting ${crashTitle(card.record)}.`;
+		}
+		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text: toast }, 10_000);
+		// A frozen poller restarts its own pane, so the toast goes out before the respawn ends this process.
+		detach(restart ?? (() => redrawFrozenCards()), restart === null ? "frozen cards" : "frozen restart");
+	}
+
 	async function sendDependencyGraph(cfg: Config, filter: string): Promise<void> {
 		const now = Date.now();
 		const { nodes, prs } = graphSnapshot();
@@ -14096,8 +14478,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		detach(() => startInhibitor(), "shutdown inhibitor");
 
 		if (ctx.hasUI) {
-			unsubscribeInput = ctx.ui.onTerminalInput(() => {
+			unsubscribeInput = ctx.ui.onTerminalInput((data) => {
 				lastLocalInput = Date.now();
+				// A typed key the editor never shows, while the pane stays as it was, is how dead input looks to the poller.
+				if (TYPED_TEXT.test(data)) {
+					inputMono = monotonicMs();
+					const before = ctx.ui.getEditorText();
+					setTimeout(() => {
+						if (ctx.ui.getEditorText() !== before) editorMono = monotonicMs();
+					}, EDITOR_SAMPLE_MS).unref();
+				}
 				return undefined;
 			});
 		}
@@ -14107,6 +14497,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			try {
 				reloadConfig();
 				detach(() => followSession(ctx), "session follow");
+				// The token drawn now must be on disk only after it was handed to the TUI, so a pane showing it is current.
+				if (ctx.hasUI) {
+					drawnPrev = drawnToken;
+					drawnToken = renderToken(new Date(Date.now()));
+					ctx.ui.setStatus(RENDER_STATUS_KEY, drawnToken);
+				}
 				writeSessionRecord(ctx);
 				if (registered && badgeEmoji.length === 0) detach(() => claimBadgeIfMissing(ctx), "badge claim");
 				detach(() => readTmuxPlace(), "tmux place");
@@ -14158,6 +14554,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					reapDeadSessions(true);
 					detachBackground(() => retryPendingUnpins(), "pending pin cleanup");
 					detachBackground(() => redrawCrashCards(), "crash cards");
+					detach(async () => {
+						await probeFrozen();
+						detachBackground(() => redrawFrozenCards(), "frozen cards");
+					}, "frozen probe");
 					detach(() => retryMedia(), "media retry");
 					restartConfirmations(stampNow);
 					if (!waveInFlight) {

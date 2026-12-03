@@ -322,6 +322,8 @@ const settle = (ms = 90) => new Promise((r) => setTimeout(r, ms));
 const baseNow = Date.now;
 let clockSkew = 0;
 Date.now = () => baseNow() + clockSkew;
+const baseMonotonic = process.hrtime.bigint;
+process.hrtime.bigint = () => baseMonotonic() + BigInt(clockSkew) * 1_000_000n;
 const jump = (ms) => {
 	clockSkew += ms;
 };
@@ -6224,6 +6226,8 @@ await orphanSess.fire("session_start");
 			typed = fn;
 			return () => {};
 		},
+		setStatus: () => {},
+		getEditorText: () => "",
 	};
 	await settle(1100);
 	await fw.fire("session_start");
@@ -28381,6 +28385,305 @@ heading("review reply sets");
 	await send({ pr: "owner/other#7", action: "clear", replies: [] });
 	await sender.fire("session_shutdown");
 	await one.fire("session_shutdown");
+}
+
+heading("frozen terminals");
+{
+	const stateDir = join(root, "notify-telegram");
+	const frozenBin = join(root, "frozen-bin");
+	const frozenState = join(root, "frozen-state");
+	const frozenTmuxLog = join(root, "frozen-tmux.log");
+	mkdirSync(frozenBin, { recursive: true });
+	mkdirSync(frozenState, { recursive: true });
+	writeFileSync(
+		join(frozenBin, "tmux"),
+		`#!/bin/sh
+echo "$*" >> "${frozenTmuxLog}"
+case "$1" in
+  capture-pane) cat "${frozenState}/capture-$(echo "$4" | tr -d %)" 2>/dev/null ;;
+  display-message) case "$5" in *pane_id*) echo "$4" ;; esac ;;
+  respawn-pane) printf '%s\\n' "$@" > "${frozenState}/respawn" ;;
+esac
+exit 0
+`,
+		{ mode: 0o755 },
+	);
+	const savedPath = process.env.PATH;
+	process.env.PATH = `${frozenBin}:${savedPath}`;
+	const paneShows = (pane, text) => writeFileSync(join(frozenState, `capture-${pane}`), text);
+	const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+	const frozenCards = () =>
+		api.calls.filter(
+			(c) =>
+				(c.method === "sendMessage" || c.method === "editMessageText") && String(c.body.text).includes("\u{1F9CA}"),
+		);
+	const cardOf = (id) =>
+		frozenCards().filter((c) => String(c.body.text).includes(id === frozenId ? "Frozen pane" : id));
+	const buttonsOf = (body) => (body?.reply_markup?.inline_keyboard ?? []).flat().map((b) => b.callback_data);
+	const tapFrozen = async (who, updateId, data, messageId) => {
+		api.queued = [
+			{
+				update_id: updateId,
+				callback_query: {
+					id: `cb-${updateId}`,
+					from: { id: CHAT },
+					message: { message_id: messageId, chat: { id: CHAT } },
+					data,
+				},
+			},
+		];
+		await who.pump(300);
+		return lastCall("answerCallbackQuery")?.body.text ?? "";
+	};
+
+	rmSync(join(stateDir, "poller.lock"), { force: true });
+	const poller = spawn("0f5e0001-0000-7000-8000-000000000001", join(root, "frozen-work", "poller"));
+	mkdirSync(poller.ctx.cwd, { recursive: true });
+	await poller.fire("session_start");
+	poller.heartbeat();
+	await settle(100);
+	check(
+		"the frozen-terminal poller holds the lock",
+		JSON.parse(readFileSync(join(stateDir, "poller.lock"), "utf8")).sessionId === poller.id,
+	);
+
+	// A healthy idle session draws every token it sets.
+	const healthyId = "0f5e0002-0000-7000-8000-000000000002";
+	process.env.TMUX_PANE = "%21";
+	const healthy = spawn(healthyId, join(root, "frozen-work", "healthy"), "Healthy idle");
+	delete process.env.TMUX_PANE;
+	const drawnByHealthy = [];
+	healthy.ctx.hasUI = true;
+	healthy.ctx.ui = {
+		onTerminalInput: () => () => {},
+		setStatus: (key, text) => {
+			drawnByHealthy.push({ key, text });
+			paneShows(21, `user: ship it\n\nomp: shipped\n\n> \n~/healthy \u00B7 main\n${text}\n`);
+		},
+		getEditorText: () => "",
+	};
+	await healthy.fire("session_start");
+
+	// A session that stopped drawing is a record kept fresh by a process that holds its omp log open.
+	const frozenId = "0f5e0003-0000-7000-8000-000000000003";
+	const frozenDir = join(root, "frozen-work", "frozen");
+	mkdirSync(frozenDir, { recursive: true });
+	const logDir = join(root, "frozen-logs");
+	mkdirSync(logDir, { recursive: true });
+	const launchId = "0f5e00aa-0000-7000-8000-0000000000aa";
+	const frozenProcess = startProcess(
+		"sh",
+		[
+			"-c",
+			`exec 3>>"${logDir}/omp.2026-12-03.$$.log"; echo "usage fetch at 22:26" >&3; trap '' HUP TERM; exec sleep 600`,
+		],
+		{ detached: true, stdio: "ignore", env: { ...process.env, OMP_TELEGRAM_LAUNCH: launchId } },
+	);
+	let frozenExited = false;
+	frozenProcess.on("exit", () => {
+		frozenExited = true;
+	});
+	await settle(200);
+	const stamp = record(poller.id).codeStamp;
+	let frozenToken = "";
+	let frozenPrev = "";
+	const writeFrozen = (overrides = {}) =>
+		writeFileSync(
+			join(sessionsDir, `${frozenId}.json`),
+			JSON.stringify({
+				instance: "frozen-instance",
+				pid: frozenProcess.pid,
+				tag: "frzn0",
+				name: "",
+				cwd: frozenDir,
+				emoji: "\u{1F9EA}",
+				label: "Frozen pane",
+				state: "idle",
+				heartbeat: Date.now(),
+				boot: bootId,
+				argv: ["--model", "opus"],
+				tmux: "main",
+				tmuxWindow: 24,
+				tmuxPane: "%24",
+				codeStamp: stamp,
+				renderToken: frozenToken,
+				renderPrev: frozenPrev,
+				inputMono: 0,
+				editorMono: 0,
+				...overrides,
+			}),
+		);
+	const stuckToken = "\u2665 22:26:15";
+	paneShows(24, `user: watch CI\n\nomp: watching #665\n\n> \n~/frozen \u00B7 main\n${stuckToken}\n`);
+	frozenToken = stuckToken;
+	writeFrozen();
+
+	/** Four seconds a step, short of a gap that reads as sleep, with every session ticking as omp would. */
+	const step = async (count, extra = async () => {}) => {
+		for (let i = 0; i < count; i++) {
+			jump(4_000);
+			frozenPrev = frozenToken;
+			frozenToken = `\u2665 ${new Date(Date.now()).toTimeString().slice(0, 8)}`;
+			writeFrozen();
+			// The poller ticks first, so its lock never looks stale to a session ticking after a sleep.
+			poller.heartbeat();
+			healthy.heartbeat();
+			await extra();
+			await settle(60);
+		}
+	};
+	const cardsBefore = frozenCards().length;
+	await step(25);
+	check(
+		"the session draws a fresh token every heartbeat and records it with the previous one",
+		drawnByHealthy.length >= 25 &&
+			drawnByHealthy.every(({ key }) => key === "telegram") &&
+			record(healthyId).renderToken === drawnByHealthy.at(-1).text &&
+			record(healthyId).renderPrev === drawnByHealthy.at(-2).text,
+	);
+	check("a pane stale for under two minutes raises nothing", frozenCards().length === cardsBefore);
+
+	// A sleep longer than the wake gap restarts the stretch the poller must watch awake.
+	jump(10 * 60_000);
+	await step(20);
+	check(
+		"a stale pane is not judged until the poller stayed awake two minutes after a sleep",
+		frozenCards().length === cardsBefore,
+	);
+	await step(15);
+	const raised = cardOf(frozenId).at(-1)?.body;
+	check(
+		"a pane stuck on an old token raises a card naming the session, its tab, the token and the evidence",
+		raised?.text.includes("stopped drawing its terminal") === true &&
+			raised.text.includes(stuckToken) &&
+			raised.text.includes("main:24") &&
+			raised.text.includes("frozen/"),
+	);
+	check("the card offers Restart and Dismiss", buttonsOf(raised).join(",") === `zr:${frozenId},zd:${frozenId}`);
+	check(
+		"the healthy idle pane never raises a card",
+		!frozenCards().some((c) => String(c.body.text).includes("Healthy idle")),
+	);
+	const evidenceRoot = join(stateDir, "frozen", frozenId);
+	const evidence = existsSync(evidenceRoot) ? join(evidenceRoot, readdirSync(evidenceRoot)[0]) : "";
+	const evidenceFiles = evidence === "" ? [] : readdirSync(evidence).sort();
+	check(
+		"the evidence keeps the session record, the pane, the probe and the tail of the process's omp log",
+		evidenceFiles.join(",") === `omp.2026-12-03.${frozenProcess.pid}.log,pane.txt,probe.json,record.json` &&
+			JSON.parse(readFileSync(join(evidence, "record.json"), "utf8")).pid === frozenProcess.pid &&
+			readFileSync(join(evidence, `omp.2026-12-03.${frozenProcess.pid}.log`), "utf8").includes(
+				"usage fetch at 22:26",
+			) &&
+			readFileSync(join(evidence, "pane.txt"), "utf8").includes(stuckToken),
+	);
+	const cardCount = frozenCards().length;
+	await step(5);
+	check("a frozen pane raises its card once", frozenCards().length === cardCount);
+	check("one evidence folder per freeze", readdirSync(evidenceRoot).length === 1);
+
+	const cardId = api.calls.find((c) => c === cardOf(frozenId)[0])?.result?.message_id;
+	writeFileSync(frozenTmuxLog, "");
+	const toast = await tapFrozen(poller, 9701, `zr:${frozenId}`, cardId);
+	check("Restart answers before it respawns", /restarting/i.test(toast));
+	const deadline = performance.now() + 8_000;
+	while (!frozenExited && performance.now() < deadline) await settle(100);
+	const respawn = existsSync(join(frozenState, "respawn"))
+		? readFileSync(join(frozenState, "respawn"), "utf8").trim().split("\n")
+		: [];
+	check(
+		"Restart respawns the session's own pane with its folder, launch id and resume",
+		respawn.join(" ") ===
+			`respawn-pane -k -t %24 -c ${frozenDir} -e OMP_TELEGRAM_LAUNCH=${launchId} 'omp' '--model' 'opus' '--resume' '${frozenId}'`,
+	);
+	check(
+		"the restart marker lets the dying process keep its record for the resume",
+		existsSync(join(stateDir, "restart-pending", `${frozenId}.json`)),
+	);
+	check("a process that ignores the hangup is killed once the respawn bound passes", frozenExited);
+	const again = await tapFrozen(poller, 9702, `zr:${frozenId}`, cardId);
+	check("a second tap while it restarts opens nothing", again.includes("already starting"));
+
+	frozenToken = "\u2665 23:59:00";
+	writeFrozen({ pid: process.pid, instance: "resumed" });
+	poller.heartbeat();
+	await settle(150);
+	const settled = cardOf(frozenId).at(-1)?.body;
+	check(
+		"the card reads restarted and loses its buttons once the resumed process writes the record",
+		settled?.text.includes("restarted") === true && buttonsOf(settled).length === 0,
+	);
+	rmSync(join(sessionsDir, `${frozenId}.json`), { force: true });
+
+	// Dead input: a pane with no token, a typed key the editor never shows.
+	const inputId = "0f5e0004-0000-7000-8000-000000000004";
+	process.env.TMUX_PANE = "%31";
+	const typing = spawn(inputId, join(root, "frozen-work", "typing"), "Dead input");
+	delete process.env.TMUX_PANE;
+	let typed = null;
+	let editor = "";
+	typing.ctx.hasUI = true;
+	typing.ctx.ui = {
+		onTerminalInput: (fn) => {
+			typed = fn;
+			return () => {};
+		},
+		setStatus: () => {},
+		getEditorText: () => editor,
+	};
+	await typing.fire("session_start");
+	paneShows(31, "omp ready\n> \n");
+	const tickTyping = async () => typing.heartbeat();
+	await step(2, tickTyping);
+	typed("h");
+	editor = "h";
+	await settle(400);
+	typed("\u001b");
+	await step(20, tickTyping);
+	check(
+		"a key the editor shows and an Escape raise nothing on a pane without tokens",
+		!frozenCards().some((c) => String(c.body.text).includes("Dead input")),
+	);
+	typed("z");
+	await settle(400);
+	await step(18, tickTyping);
+	const deadCard = frozenCards()
+		.filter((c) => String(c.body.text).includes("Dead input"))
+		.at(-1)?.body;
+	check(
+		"a typed key that changed neither the editor nor the pane for a minute raises a dead-input card",
+		deadCard?.text.includes("stopped taking input") === true &&
+			buttonsOf(deadCard).join(",") === `zr:${inputId},zd:${inputId}`,
+	);
+	paneShows(31, `omp ready\n> \n${record(inputId).renderToken || "\u2665 00:00:00"}\n`);
+	typing.ctx.ui.setStatus = (_key, text) => paneShows(31, `omp ready\n> z\n${text}\n`);
+	await step(2, tickTyping);
+	const drew = frozenCards()
+		.filter((c) => String(c.body.text).includes("Dead input"))
+		.at(-1)?.body;
+	check(
+		"a pane that draws again by itself turns its card into a note without buttons",
+		drew?.text.includes("drew again by itself") === true && buttonsOf(drew).length === 0,
+	);
+	const inputCardId = api.calls.find((c) => c.method === "sendMessage" && String(c.body.text).includes("Dead input"))
+		?.result?.message_id;
+	writeFileSync(join(frozenState, "respawn"), "");
+	const noRestart = await tapFrozen(poller, 9703, `zr:${inputId}`, inputCardId);
+	check(
+		"Restart on a pane that drew again restarts nothing",
+		noRestart.includes("drew again") && readFileSync(join(frozenState, "respawn"), "utf8") === "",
+	);
+	const dismissed = await tapFrozen(poller, 9704, `zd:${inputId}`, inputCardId);
+	check("Dismiss is acknowledged", dismissed.includes("Dismissed"));
+	const expired = await tapFrozen(poller, 9705, "zr:0f5e0009-0000-7000-8000-000000000009", 4242);
+	check(
+		"a tap on a card no longer on record says so and strips its buttons",
+		expired.includes("no longer on record") && called("editMessageReplyMarkup").some((c) => c.body.message_id === 4242),
+	);
+
+	await typing.fire("session_shutdown");
+	await healthy.fire("session_shutdown");
+	await poller.fire("session_shutdown");
+	process.env.PATH = savedPath;
 }
 console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILURE(S)`);
 process.exit(fails === 0 ? 0 : 1);
