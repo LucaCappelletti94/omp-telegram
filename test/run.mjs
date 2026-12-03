@@ -28400,9 +28400,11 @@ heading("frozen terminals");
 		`#!/bin/sh
 echo "$*" >> "${frozenTmuxLog}"
 case "$1" in
-  capture-pane) cat "${frozenState}/capture-$(echo "$4" | tr -d %)" 2>/dev/null ;;
+  capture-pane) cat "${frozenState}/capture-$(echo "$4" | tr -d %)" 2>/dev/null || exit 1 ;;
   display-message) case "$5" in *pane_id*) echo "$4" ;; esac ;;
-  respawn-pane) printf '%s\\n' "$@" > "${frozenState}/respawn" ;;
+  respawn-pane)
+    if [ -e "${frozenState}/refuse" ]; then echo "no server running" >&2; exit 1; fi
+    printf '%s\\n' "$@" > "${frozenState}/respawn" ;;
 esac
 exit 0
 `,
@@ -28612,6 +28614,8 @@ exit 0
 		"the card reads restarted and loses its buttons once the resumed process writes the record",
 		settled?.text.includes("restarted") === true && buttonsOf(settled).length === 0,
 	);
+	const rerun = await tapFrozen(poller, 9706, `zr:${frozenId}`, cardId);
+	check("Restart on a session that already runs again opens nothing", rerun.includes("already runs again"));
 	rmSync(join(sessionsDir, `${frozenId}.json`), { force: true });
 
 	// Dead input: a pane with no token, a typed key the editor never shows.
@@ -28679,9 +28683,231 @@ exit 0
 		"a tap on a card no longer on record says so and strips its buttons",
 		expired.includes("no longer on record") && called("editMessageReplyMarkup").some((c) => c.body.message_id === 4242),
 	);
-
+	const afterDismiss = await tapFrozen(poller, 9707, `zr:${inputId}`, inputCardId);
+	check("Restart on a dismissed freeze opens nothing", afterDismiss.includes("was dismissed"));
 	await typing.fire("session_shutdown");
 	await healthy.fire("session_shutdown");
+
+	const cardsDir = join(stateDir, "frozen", "cards");
+	const edgeDir = join(root, "frozen-work", "edge");
+	mkdirSync(edgeDir, { recursive: true });
+	const sessionFor = (id, overrides) => ({
+		instance: `edge-${id.slice(-2)}`,
+		tag: `edg${id.slice(-2)}`,
+		name: "",
+		cwd: edgeDir,
+		emoji: "\u{1F9EA}",
+		state: "idle",
+		heartbeat: Date.now(),
+		boot: bootId,
+		argv: [],
+		tmux: "main",
+		tmuxWindow: 40,
+		tmuxPane: "%51",
+		codeStamp: stamp,
+		renderToken: "",
+		renderPrev: "",
+		inputMono: 0,
+		editorMono: 0,
+		...overrides,
+	});
+	const writeCard = (id, card) => writeFileSync(join(cardsDir, `${id}.json`), JSON.stringify(card));
+	const readCard = (id) => JSON.parse(readFileSync(join(cardsDir, `${id}.json`), "utf8"));
+	const cardsNamed = (label) => frozenCards().filter((c) => String(c.body.text).includes(label));
+	const sleepers = [];
+	const sleeper = () => {
+		const child = startProcess("sleep", ["600"], { detached: true, stdio: "ignore" });
+		sleepers.push(child);
+		return child.pid;
+	};
+	const redraw = async () => {
+		poller.heartbeat();
+		await settle(200);
+	};
+
+	const escaped = await tapFrozen(poller, 9708, "zr:../escape", 4243);
+	check("a tap naming no session id counts as off record", escaped.includes("no longer on record"));
+	const brokenId = "0f5e0005-0000-7000-8000-000000000005";
+	writeCard(brokenId, { pid: 1, probe: "render", record: null });
+	const broken = await tapFrozen(poller, 9709, `zr:${brokenId}`, 4244);
+	check("a card without a readable session record counts as off record", broken.includes("no longer on record"));
+
+	// A card holding only what identifies it, for a process that has exited.
+	const goneId = "0f5e0006-0000-7000-8000-000000000006";
+	writeCard(goneId, {
+		pid: frozenProcess.pid,
+		probe: "input",
+		record: sessionFor(goneId, { pid: frozenProcess.pid, label: "Gone pane" }),
+	});
+	await redraw();
+	const gone = cardsNamed("Gone pane").at(-1)?.body;
+	check(
+		"a card whose process exited says so and offers nothing",
+		gone?.text.includes("its process exited") === true && buttonsOf(gone).length === 0,
+	);
+	const goneToast = await tapFrozen(poller, 9710, `zr:${goneId}`, 4245);
+	check("Restart on an exited process opens nothing", goneToast.includes("process has exited"));
+
+	// A restart that never came back, then Telegram refusing the card's edits.
+	const slowId = "0f5e0007-0000-7000-8000-000000000007";
+	const slowPid = sleeper();
+	writeCard(slowId, {
+		pid: slowPid,
+		probe: "render",
+		shown: "\u2665 01:00:00",
+		token: "\u2665 01:02:00",
+		record: sessionFor(slowId, { pid: slowPid, label: "Slow pane" }),
+		restartingAt: Date.now() - 5 * 60_000,
+	});
+	await redraw();
+	const slow = cardsNamed("Slow pane").at(-1)?.body;
+	check(
+		"a restart that did not come back says so and offers Restart again",
+		slow?.text.includes("did not come back within a minute") === true &&
+			buttonsOf(slow).join(",") === `zr:${slowId},zd:${slowId}`,
+	);
+	const slowMessage = readCard(slowId).messageId;
+	api.editRefusals = [slowMessage];
+	writeCard(slowId, { ...readCard(slowId), error: "first fault" });
+	await redraw();
+	api.editRefusals = [];
+	await redraw();
+	check(
+		"a card whose message is gone is sent again as a new message",
+		readCard(slowId).messageId !== slowMessage &&
+			cardsNamed("Slow pane").at(-1)?.method === "sendMessage" &&
+			cardsNamed("Slow pane").at(-1)?.body.text.includes("first fault"),
+	);
+	api.failMethods = ["editMessageText"];
+	api.failDescription = "Bad Request: message is not modified";
+	writeCard(slowId, { ...readCard(slowId), error: "second fault" });
+	await redraw();
+	api.failMethods = [];
+	api.failDescription = undefined;
+	const editsBefore = cardsNamed("second fault").length;
+	await redraw();
+	check(
+		"a card Telegram already shows is recorded as shown and not edited again",
+		readCard(slowId).text.includes("second fault") && cardsNamed("second fault").length === editsBefore,
+	);
+	const gate = Promise.withResolvers();
+	api.editMessageGate = gate.promise;
+	writeCard(slowId, { ...readCard(slowId), error: "third fault" });
+	poller.heartbeat();
+	await settle(150);
+	poller.heartbeat();
+	await settle(150);
+	gate.resolve();
+	api.editMessageGate = null;
+	await settle(150);
+	check("a redraw waiting on Telegram is never run twice at once", cardsNamed("third fault").length === 1);
+
+	// Restarts tmux cannot carry out leave the error on the card.
+	const panelessId = "0f5e0008-0000-7000-8000-000000000008";
+	const panelessPid = sleeper();
+	writeCard(panelessId, {
+		pid: panelessPid,
+		probe: "render",
+		record: sessionFor(panelessId, { pid: panelessPid, label: "Paneless", tmux: "", tmuxWindow: null, tmuxPane: "" }),
+	});
+	const paneless = await tapFrozen(poller, 9711, `zr:${panelessId}`, 4246);
+	await settle(300);
+	check(
+		"Restart of a session whose pane is gone reports it on the card",
+		/restarting/i.test(paneless) &&
+			readCard(panelessId).error === "its pane is gone" &&
+			cardsNamed("Paneless").at(-1)?.body.text.includes("its pane is gone") === true,
+	);
+	const refusedId = "0f5e000a-0000-7000-8000-00000000000a";
+	const refusedPid = sleeper();
+	writeCard(refusedId, {
+		pid: refusedPid,
+		probe: "render",
+		record: sessionFor(refusedId, { pid: refusedPid, label: "Refused pane" }),
+	});
+	writeFileSync(join(frozenState, "refuse"), "");
+	await tapFrozen(poller, 9712, `zr:${refusedId}`, 4247);
+	await settle(300);
+	rmSync(join(frozenState, "refuse"));
+	check(
+		"a respawn tmux refuses is reported and takes its restart marker back",
+		readCard(refusedId).error === "tmux refused the respawn: no server running" &&
+			!existsSync(join(stateDir, "restart-pending", `${refusedId}.json`)) &&
+			!existsSync(join(stateDir, "restart-held", `${refusedId}.json`)),
+	);
+
+	// A process whose /proc entries are unreadable freezes twice, and its earlier card for another process retires.
+	const initId = "0f5e000b-0000-7000-8000-00000000000b";
+	writeCard(initId, {
+		pid: frozenProcess.pid,
+		probe: "render",
+		record: sessionFor(initId, { pid: frozenProcess.pid, label: "Init pane" }),
+		messageId: 4250,
+	});
+	let initToken = "\u2665 01:00:00";
+	let initPrev = "";
+	const stepInit = async (count, drawn) => {
+		for (let i = 0; i < count; i++) {
+			jump(4_000);
+			initPrev = initToken;
+			initToken = `\u2665 ${new Date(Date.now()).toTimeString().slice(0, 8)}`;
+			writeFileSync(
+				join(sessionsDir, `${initId}.json`),
+				JSON.stringify(
+					sessionFor(initId, {
+						pid: 1,
+						label: "Init pane",
+						cwd: join(root, "frozen-work", "missing"),
+						tmuxWindow: 41,
+						tmuxPane: "%41",
+						renderToken: initToken,
+						renderPrev: initPrev,
+					}),
+				),
+			);
+			if (drawn) paneShows(41, `> \n${initToken}\n`);
+			// Two passes at once, as a slow capture makes them, must still judge the pane once.
+			poller.heartbeat();
+			poller.heartbeat();
+			await settle(60);
+		}
+	};
+	// The pane cannot be captured at first, which judges nothing.
+	await stepInit(2, false);
+	paneShows(41, `> \n${initToken}\n`);
+	await stepInit(34, false);
+	const initCard = readCard(initId);
+	check(
+		"a frozen process with unreadable /proc entries still raises a card, without launch id or log",
+		initCard.pid === 1 &&
+			initCard.launch === "" &&
+			readdirSync(initCard.evidence).sort().join(",") === "pane.txt,probe.json,record.json",
+	);
+	check(
+		"the card of an earlier process loses its buttons when a new freeze replaces it",
+		called("editMessageReplyMarkup").some((c) => c.body.message_id === 4250) && initCard.messageId !== 4250,
+	);
+	const firstInitMessage = readCard(initId).messageId;
+	await stepInit(2, true);
+	check("a pane drawing again marks its card", readCard(initId).drewAgain === true);
+	await stepInit(34, false);
+	check(
+		"a second freeze of the same process reuses its card and keeps its evidence apart",
+		readCard(initId).drewAgain === false &&
+			readCard(initId).messageId === firstInitMessage &&
+			readdirSync(join(stateDir, "frozen", initId)).length === 2,
+	);
+	const initToast = await tapFrozen(poller, 9713, `zr:${initId}`, firstInitMessage);
+	await settle(300);
+	check(
+		"Restart of a session whose folder is gone reports it and offers Restart again",
+		/restarting/i.test(initToast) &&
+			readCard(initId).error === "its folder is gone" &&
+			buttonsOf(cardsNamed("Init pane").at(-1)?.body).join(",") === `zr:${initId},zd:${initId}`,
+	);
+	rmSync(join(sessionsDir, `${initId}.json`), { force: true });
+	for (const child of sleepers) child.kill("SIGKILL");
+
 	await poller.fire("session_shutdown");
 	process.env.PATH = savedPath;
 }
