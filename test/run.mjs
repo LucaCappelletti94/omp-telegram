@@ -21558,8 +21558,8 @@ echo done >> ${wghLog}
 	);
 	check("fully green CI reaches the watcher", news[1].message.content.includes("CI green on its head commit"));
 	check(
-		"a review and CI turning green reach an idle watcher with its next turn, starting none",
-		news.every((n) => n.options.deliverAs === "nextTurn" && n.options.triggerTurn === false),
+		"a review and CI turning green wake an idle watcher",
+		news.every((n) => n.options.deliverAs === "aside" && n.options.triggerTurn === true),
 	);
 	const afterReview = w1.customs.length;
 	check(
@@ -21583,11 +21583,12 @@ echo done >> ${wghLog}
 	await tick(w1, [w1], [w1]);
 	const conflictNews = w1.customs.slice(afterReview);
 	check(
-		"a pull request turning unmergeable reaches the live watcher once, with its next turn",
+		"a pull request turning unmergeable wakes the idle watcher once",
 		conflictNews.length === 1 &&
 			conflictNews[0].message.content.includes("someorg/widget/pull/9") &&
 			conflictNews[0].message.content.includes("conflicts with its base branch") &&
-			conflictNews[0].options.deliverAs === "nextTurn" &&
+			conflictNews[0].options.deliverAs === "aside" &&
+			conflictNews[0].options.triggerTurn === true &&
 			watchOf(w1Id, "someorg", "widget", 9).conflictSent === true,
 	);
 	await tick(w1, [w1], [w1]);
@@ -21848,9 +21849,11 @@ echo done >> ${wghLog}
 	});
 	await tick(w3, [w1, w3], [w1]);
 	check(
-		"an errored status context counts as red",
+		"an errored status context counts as red and wakes the idle watcher",
 		w1.customs.at(-1).message.content.includes("CI red on its head commit") &&
-			w1.customs.at(-1).message.content.includes("Failing checks: deploy"),
+			w1.customs.at(-1).message.content.includes("Failing checks: deploy") &&
+			w1.customs.at(-1).options.deliverAs === "aside" &&
+			w1.customs.at(-1).options.triggerTurn === true,
 	);
 	const redState = w1.customs.length;
 	setGhTable({

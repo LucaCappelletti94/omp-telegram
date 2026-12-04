@@ -1380,7 +1380,7 @@ type PendingItem =
 	 * `about` names the session the news concerns, so leads about one session arrive together.
 	 */
 	| { kind: "lead"; at: number; task: string; text: string; about?: string }
-	/** A watched pull request's news, written by no one. Only its merge, close or disappearance starts a turn. */
+	/** A watched pull request's news, written by no one. Every event starts a turn, since the watcher acts on each. */
 	| {
 			kind: "pr";
 			at: number;
@@ -8659,13 +8659,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				leads.push(item);
 				continue;
 			}
-			// A PR-watch event is a status update, so it is written by no one and answers to no one. Only the end of the
-			// pull request is waited on.
+			// A PR-watch event is a status update, so it is written by no one and answers to no one. The watcher acts on
+			// every one of them, a green check included, so each starts a turn.
 			if (item.kind === "pr") {
-				const ended = item.event === "merged" || item.event === "closed" || item.event === "gone";
 				pi.sendMessage(
 					{ customType: DEPENDENCY_MESSAGE_TYPE, content: prText(item), display: true, details: item },
-					ended ? wake : news,
+					wake,
 				);
 				continue;
 			}
@@ -12244,7 +12243,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "pr_watch",
 		label: "PR Watch",
-		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, when the head commit's CI turns red or fully green, and when it starts to conflict with its base branch so GitHub cannot merge it. A merge or close wakes you when idle. A review, a CI change or a conflict joins your running turn, or waits for your next turn once you have ended it. The pull requests a \`gh pr create\` in bash opens for you, those opened within a week for a branch you pushed from bash, and the one you name in \`session_graph\` are watched without asking, so other pull requests need \`add\`.`,
+		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, when the head commit's CI turns red or fully green, and when it starts to conflict with its base branch so GitHub cannot merge it. Each update joins your running turn, or wakes you when idle. The pull requests a \`gh pr create\` in bash opens for you, those opened within a week for a branch you pushed from bash, and the one you name in \`session_graph\` are watched without asking, so other pull requests need \`add\`.`,
 		approval: "read",
 		parameters: z.object({
 			action: z.string().optional(),
