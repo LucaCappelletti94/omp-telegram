@@ -29,6 +29,7 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { judgePane, monotonicMs, type PaneProbe, RENDER_STATUS_KEY, renderToken, TYPED_TEXT } from "./freeze.ts";
 import {
 	AGENT_STATUSES,
+	blockersOf,
 	blockingPath,
 	buildWatchQuery,
 	classifyPr,
@@ -250,6 +251,8 @@ const HEARTBEAT_MS = 15_000;
 const REACTION_ROUTE_LOCK_STALE_MS = 2 * HEARTBEAT_MS;
 const LOCK_STALE_MS = 45_000;
 const DRAIN_MS = 1_000;
+/** How often an idle session re-reads the waits its pane sleeps on. */
+const WAIT_RECHECK_MS = 30_000;
 /** A drain tick this late means the process did not run, as when the machine slept. */
 const WAKE_GAP_MS = 5_000;
 /** Two pin attempts and the maximum retry-after, rounded up. */
@@ -296,12 +299,16 @@ const SPINNER_FRAMES = new Set([
 	"\u280F",
 ]);
 const STATUS_SUMMARY_MAX = 160;
+/** Names as one phrase, "a", "a and b", "a, b and c". */
+function namesList(names: readonly string[]): string {
+	return names.length === 1 ? (names[0] as string) : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
 /** The lines closing a turn-end message whose session still waits on a background job or on the named waits. */
 function waitLines(waitsOnJob: boolean, waits: readonly string[]): string[] {
 	const lines = waitsOnJob ? ["\u23F3 This session waits on a background job and wakes when it finishes."] : [];
 	if (waits.length === 0) return lines;
-	const named = waits.length === 1 ? waits[0] : `${waits.slice(0, -1).join(", ")} and ${waits.at(-1)}`;
-	return [...lines, `\u23F3 Still waiting on ${named}.`];
+	return [...lines, `\u23F3 Still waiting on ${namesList(waits)}.`];
 }
 
 const CAPTION_MAX = 1024;
@@ -3119,6 +3126,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	const restartEntries = new Map<string, RestartEntry>();
 	let turnActive = false;
 	let waitingOnJob = false;
+	/** The waits a turn end left the pane sleeping on, re-checked while idle because a card outcome ends one silently. */
+	let parkedWaits: string[] = [];
+	let parkedCheckedAt = 0;
 	/** Set from a step's start to its end, while leads wait so the step's news arrives together at its boundary. */
 	let stepRunning = false;
 	let sessionAlive = true;
@@ -8087,7 +8097,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			"Record the turn-end Telegram notification, which is all the user sees when away from the terminal. Call it once, immediately before finishing a turn. `summary`: one or two plain sentences when no choice is attached, Markdown subset allowed. Be proactive about what comes next: name the concrete next steps when some exist. `remaining` lists every piece of work left, such as the next plan phase, a stacked pull request or a follow-up the turn named, and each entry becomes two options, starting it in this session or proposing a new session for it. A green status requires `remaining`, and `[]` says nothing at all remains, the only case in which Telegram offers to close the session. Never invent a next step just to have one to offer. When you believe the work is complete, weigh the follow-ups that fit what the turn was. After a bug fix, offer to hunt for surviving bugs of the same family, to complete the test coverage around the fix, and to run mutation testing to grade that coverage. After a feature, offer the related feature that naturally follows once this one is committed, a switch to a cleaner abstraction you found (a trait, generics, a blanket impl) before committing, a pass hunting for cleaner code, criterion benchmarks, or a strict review of the change as the repository's maintainer would run it. `urgency`: green when done and idle, orange when a reply is wanted, red when blocked on the user. " +
 			`A green status also takes \`effect\`, the animation Telegram plays over the summary, chosen for how the turn went: ${EFFECT_GUIDE}. A green status without an effect, or any other status with one, is refused. ` +
 			`${BALLOT_GUIDE} Pass both as \`focus\` and \`resources\`: while another session is live a status without them is refused, and \`priority_vote\` with no arguments lists the sessions to rank. ` +
-			'Whenever any user action is wanted, also set `question` and 2 to 6 `options` drawn from those real next steps. Every option is an object with a short `label` naming the action and a one-line `description` of what choosing it does or costs, and at most one of `recommended`, `lukewarm` or `discouraged` to colour the button. The description is not optional: the button is the whole of what a phone shows, so an option with no description is refused and no status is recorded. Labels and descriptions name who acts, as in "Agent will rebase the branch" or "User will review the diff" with the user\'s name in place of User when it is known, and never I, me, you, your, we or us, because a tapped button starts the next turn as the user\'s own words and a pronoun there could mean either side, so such an option is refused too. Never use only a phase number or letter, such as `Start Phase 7`. Each description becomes its own section under the summary, and the buttons start the next turn with the most likely choice first. Omit `question` and `options` when there is genuinely nothing to ask, never pad with filler choices. The notification must be answerable from a phone without terminal context, so the `summary` names the decision and says why it is needed now. The next steps are held to the same standard as the work: the option that finishes the work properly belongs in the list and carries `recommended`, effort is never a reason to demote it, and any option that leaves a known defect standing says so in its own description and is marked `lukewarm` or `discouraged`. Text the user is meant to copy, an issue body, a PR post, a patch, goes out through `notify_snippet` instead of riding in the summary.',
+			'Whenever any user action is wanted, also set `question` and 2 to 6 `options` drawn from those real next steps. Every option is an object with a short `label` naming the action and a one-line `description` of what choosing it does or costs, and at most one of `recommended`, `lukewarm` or `discouraged` to colour the button. The description is not optional: the button is the whole of what a phone shows, so an option with no description is refused and no status is recorded. Labels and descriptions name who acts, as in "Agent will rebase the branch" or "User will review the diff" with the user\'s name in place of User when it is known, and never I, me, you, your, we or us, because a tapped button starts the next turn as the user\'s own words and a pronoun there could mean either side, so such an option is refused too. Never use only a phase number or letter, such as `Start Phase 7`. Each description becomes its own section under the summary, and the buttons start the next turn with the most likely choice first. Omit `question` and `options` when there is genuinely nothing to ask, never pad with filler choices. An orange status asks for a reply, so it carries `question` or a choice of options, and one with neither is refused. The notification must be answerable from a phone without terminal context, so the `summary` names the decision and says why it is needed now. The next steps are held to the same standard as the work: the option that finishes the work properly belongs in the list and carries `recommended`, effort is never a reason to demote it, and any option that leaves a known defect standing says so in its own description and is marked `lukewarm` or `discouraged`. Text the user is meant to copy, an issue body, a PR post, a patch, goes out through `notify_snippet` instead of riding in the summary.',
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -8207,6 +8217,18 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					isError: true,
 				};
 			}
+			const question = typeof p.question === "string" ? p.question.trim() : "";
+			if (urgency === "orange" && question.length === 0 && choices.length < STATUS_OPTIONS_MIN) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: nothing was recorded because an orange status asks the user for a reply, and this one carries no `question` and no choice of options, so the user would see a reply wanted with nothing to answer. Set `question` to what the reply should settle, with 2 to 6 options when the answer is a choice. A report that wants nothing from the user is green, and one blocked on an action only the user can take is red.",
+						},
+					],
+					isError: true,
+				};
+			}
 			const cast = castBallot(p.focus, p.resources, true);
 			if ("refusal" in cast) {
 				return {
@@ -8230,12 +8252,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				text: clip(summary, SUMMARY_MAX),
 				urgency,
 				effect: effect.effect,
-				question:
-					typeof p.question === "string" && p.question.trim().length > 0
-						? p.question.trim()
-						: named.length > 0
-							? "What should start next?"
-							: undefined,
+				question: question.length > 0 ? question : named.length > 0 ? "What should start next?" : undefined,
 				options: offered.length > 0 ? offered : undefined,
 			};
 			const told = [`Status recorded (${urgency}${offered.length > 0 ? ", with choices" : ""}).`];
@@ -8606,22 +8623,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/**
-	 * What wakes this session later besides a background job, each named for its turn-end line: unfinished
-	 * sessions its node waits on, pull requests it watches, and its launch cards still open to a tap.
+	 * What wakes this session later besides a background job, each named for its turn-end line. These are the
+	 * unfinished sessions it waits on, the pull requests it watches and its launch cards still open to a tap.
 	 */
 	function pendingWaits(): string[] {
 		const waits: string[] = [];
 		const { nodes, prs } = graphSnapshot();
-		const own = nodes.find((node) => node.session === sessionId);
-		if (own !== undefined) {
-			const byId = new Map(nodes.map((node) => [node.session, node]));
-			for (const edge of own.edges) {
-				if (edge.type !== "upstream" && edge.type !== "waits-on") continue;
-				const target = byId.get(edge.to);
-				if (target !== undefined && !isFinished(displayedStatus(target, prs.get(edge.to)))) {
-					waits.push(nodeTitle(target));
-				}
-			}
+		const byId = new Map(nodes.map((node) => [node.session, node]));
+		for (const id of blockersOf(nodes, sessionId)) {
+			const target = byId.get(id);
+			if (target !== undefined && !isFinished(displayedStatus(target, prs.get(id)))) waits.push(nodeTitle(target));
 		}
 		const watches = join(WATCH_DIR, sessionId);
 		for (const entry of listJson(watches)) {
@@ -8642,6 +8653,34 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			}
 		}
 		return [...new Set(waits)];
+	}
+
+	/** Leaves the pane's sleep to the idle re-check, which wakes the session once these waits have all ended. */
+	function park(state: "urgent" | "reply" | "sleeping" | "done", waits: string[]): void {
+		parkedWaits = state === "sleeping" ? waits : [];
+		parkedCheckedAt = Date.now();
+	}
+
+	/**
+	 * Wakes an idle session once nothing its pane sleeps on is pending. Most waits end with a wake of their own,
+	 * and any turn start forgets the parked list, so this wake comes only for the ones that end silently.
+	 */
+	function recheckParkedWaits(): void {
+		if (parkedWaits.length === 0 || turnActive || waitingOnJob || !registered || !sessionAlive) return;
+		if (sessionCtx === null || !sessionCtx.isIdle() || Date.now() - parkedCheckedAt < WAIT_RECHECK_MS) return;
+		parkedCheckedAt = Date.now();
+		if (pendingWaits().length > 0) return;
+		const ended = parkedWaits;
+		parkedWaits = [];
+		pi.sendMessage(
+			{
+				customType: DEPENDENCY_MESSAGE_TYPE,
+				content: `Automatic dependency update, written by no one: nothing this session waited on is pending any more (${namesList(ended)}). Act on what changed, then end the turn with notify_status. This is a status update, not a message, so there is no one to reply to.`,
+				display: true,
+				details: { kind: "waits-ended", waits: ended },
+			},
+			{ deliverAs: "aside", triggerTurn: true },
+		);
 	}
 
 	/** A badge or tag of a live session, or an id prefix of any live session or graph node, when unambiguous. */
@@ -14638,6 +14677,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (windDown(ctx)) return;
 				detach(() => drainInbox(), "inbox drain");
 				drainPending();
+				recheckParkedWaits();
 				closeWhenNoticed();
 				maybeType();
 				maybeDraft();
@@ -14908,6 +14948,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	pi.on("input", async (_event, ctx) => {
 		clearPaneState();
+		parkedWaits = [];
 		turnSummary = null;
 		chainHop = null;
 		statusBlockUsed = false;
@@ -14919,6 +14960,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	// submissions that never start a turn, which left the typing status stuck on.
 	pi.on("agent_start", async (_event, ctx) => {
 		clearPaneState();
+		parkedWaits = [];
 		if (sessionCtx !== null) await followSession(ctx);
 		turnActive = true;
 		waitingOnJob = false;
@@ -15286,6 +15328,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	 */
 	async function reportTurn(ctx: ExtensionContext, waitsOnJob: boolean) {
 		waitingOnJob = waitsOnJob;
+		parkedWaits = [];
 		turnActive = false;
 		replyOwedAt = 0;
 		approvalWaiting = false;
@@ -15333,9 +15376,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const recorded =
 				lines.length > 0 ? { ...turnSummary, text: [turnSummary.text, ...lines].join("\n\n") } : turnSummary;
 			if (!waitsOnJob) {
-				setPaneState(
-					endTurnPaneState(recorded.urgency, recorded.options !== undefined, asksQuestion || open, waits.length > 0),
+				const state = endTurnPaneState(
+					recorded.urgency,
+					recorded.options !== undefined,
+					asksQuestion || open,
+					waits.length > 0,
 				);
+				setPaneState(state);
+				park(state, waits);
 			}
 			// Only a turn end that asks replaces the open question. One that asks nothing, as after an automatic
 			// wake, leaves it standing, its pin up and its unsent message retrying.
@@ -15432,7 +15480,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const tail = lastAssistantTail(ctx);
 		const wantsReply = /\?\s*$/.test(tail);
 		const waits = pendingWaits();
-		if (!waitsOnJob) setPaneState(endTurnPaneState(null, false, wantsReply || open, waits.length > 0));
+		if (!waitsOnJob) {
+			const state = endTurnPaneState(null, false, wantsReply || open, waits.length > 0);
+			setPaneState(state);
+			park(state, waits);
+		}
 		const title = wantsReply ? "\u{1F7E0} Reply wanted" : "\u{1F7E2} Turn finished";
 		const tailBody =
 			tail.length === 0
