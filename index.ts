@@ -782,7 +782,7 @@ interface TurnStatus {
 	question?: string;
 	options?: StatusOption[];
 	/** The work left that this session would do itself, offered as options only on a turn end that waits on nothing. */
-	remaining?: string[];
+	remaining: string[];
 }
 
 /**
@@ -870,7 +870,7 @@ function remainingOptions(remaining: string[]): StatusOption[] {
 
 /** The status a turn end shows: its `remaining` work becomes options only while the session waits on nothing. */
 function presentedStatus(status: TurnStatus, waiting: boolean): TurnStatus {
-	const named = waiting ? [] : remainingOptions(status.remaining ?? []);
+	const named = waiting ? [] : remainingOptions(status.remaining);
 	const choices = [...(status.options ?? []), ...named];
 	return {
 		...status,
