@@ -8564,11 +8564,25 @@ heading("work a green turn names as next");
 	);
 
 	await nx.fire("input");
-	await status("nx7", { summary: "Phase 5 is blocked on review.", urgency: "orange", remaining: ["phase 6"] });
+	const remainingOnly = await status("nx7", {
+		summary: "Phase 5 is blocked on review.",
+		urgency: "orange",
+		remaining: ["phase 6"],
+	});
+	check(
+		"an orange status whose only choices come from remaining work is refused",
+		remainingOnly.isError === true && remainingOnly.content[0].text.includes("`question`"),
+	);
+	await status("nx7q", {
+		summary: "Phase 5 is blocked on review.",
+		urgency: "orange",
+		question: "Should phase 5 wait for the review?",
+		remaining: ["phase 6"],
+	});
 	await nx.fire("session_stop");
 	await settle(150);
 	check(
-		"an orange status turns named next work into options too",
+		"an orange status with its own question turns named next work into options too",
 		buttonsOf(lastCall("sendMessage").body).some((b) => b.text === "Agent proposes a new session for phase 6"),
 	);
 	await nx.fire("input");
@@ -23444,6 +23458,39 @@ esac
 			closeButtons(lastStatus()).length === 0,
 	);
 
+	await freshTurn();
+	await notify("p6r", {
+		summary: "Waiting on the target.",
+		urgency: "green",
+		remaining: ["the follow-up once the target lands"],
+		effect: "none",
+	});
+	await stopTurn();
+	check(
+		"a green turn end that waits on a session offers none of its remaining work and sleeps the pane",
+		(lastStatus().reply_markup?.inline_keyboard ?? []).flat().length === 0 &&
+			!lastStatus().text.includes("What should start next?") &&
+			lastStatus().text.includes("Still waiting on The target") &&
+			paneValue("%78") === "sleeping",
+	);
+
+	await freshTurn();
+	await notify("p6m", {
+		summary: "Pick one while waiting.",
+		urgency: "green",
+		remaining: ["the follow-up once the target lands"],
+		effect: "none",
+		options: opts("A", "B"),
+	});
+	await stopTurn();
+	check(
+		"a green choice that waits on a session keeps only its own options",
+		lastStatus()
+			.reply_markup.inline_keyboard.flat()
+			.map((button) => button.text)
+			.join("|") === "A|B",
+	);
+
 	gtNode("done");
 	await freshTurn();
 	await notify("p7", { summary: "The target finished.", urgency: "green", remaining: [], effect: "none" });
@@ -23695,6 +23742,22 @@ esac
 	check(
 		"an async end that reported green sleeps the pane on its job",
 		paneLogText().includes("set-option -p -t %78 @omp_state sleeping") && paneValue("%78") === "sleeping",
+	);
+
+	await freshTurn();
+	await notify("p12r", {
+		summary: "The job runs on its own.",
+		urgency: "green",
+		remaining: ["phase 6"],
+		effect: "none",
+	});
+	await ps.fire("agent_end", { awaitingAsyncWork: true });
+	await settle(150);
+	check(
+		"an async end offers none of its remaining work and sleeps the pane on its job",
+		paneValue("%78") === "sleeping" &&
+			(lastStatus().reply_markup?.inline_keyboard ?? []).flat().length === 0 &&
+			!lastStatus().text.includes("What should start next?"),
 	);
 
 	tail = "Wait for the job before cleaning up?";
