@@ -2,6 +2,7 @@
 
 import { readFileSync } from "node:fs";
 import {
+	blockersOf,
 	blockingPath,
 	buildWatchQuery,
 	ciVerdict,
@@ -173,6 +174,17 @@ check(
 		"child",
 	).length === 2,
 );
+const self = node("self", { edges: [{ from: "self", to: "self", type: "waits-on", at: NOW }] });
+check(
+	"a session waits on its upstream child through the edge stored on the child's node",
+	JSON.stringify(blockersOf(all, "grand")) === JSON.stringify(["child"]),
+);
+check("a session never waits on the parent whose upstream edge points at it", blockersOf(all, "child").length === 0);
+check(
+	"waits-on edges block, follows-up and related edges do not",
+	JSON.stringify(blockersOf(all, "parent")) === JSON.stringify(["child"]) && blockersOf(all, "later").length === 0,
+);
+check("a session never waits on itself", blockersOf([...all, self], "self").length === 0);
 
 heading("selection");
 const DAY = 24 * 60 * 60 * 1000;
