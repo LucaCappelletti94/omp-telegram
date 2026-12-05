@@ -23558,9 +23558,12 @@ esac
 	await ps.fire("agent_start");
 	await notify("p7r", { summary: "Launch requested.", urgency: "green", remaining: [], effect: "none" });
 	await stopTurn();
-	launchCard("cancelled");
 	await ps.pump(50);
 	check("a parked session is not re-checked right after its turn end", waitWakes().length === 0);
+	jump(30_000);
+	await ps.pump(50);
+	check("a parked session whose waits still hold is not woken by the re-check", waitWakes().length === 0);
+	launchCard("cancelled");
 	jump(30_000);
 	await ps.pump(50);
 	const waitWake = waitWakes().at(-1);
