@@ -13250,6 +13250,24 @@ process.exit(result.status ?? 1);
 		JSON.stringify(requestOf(onDown.details.id)),
 	);
 	await tap(onDown.details.id, "c");
+	// A server still loading its model accepts the connection and never answers.
+	const silentServer = createServer(() => {});
+	await new Promise((resolve) => silentServer.listen(0, "127.0.0.1", resolve));
+	localModel.baseUrl = `http://127.0.0.1:${silentServer.address().port}/v1`;
+	const onSilent = await invoke(modelFields);
+	await tap(onSilent.details.id, "l");
+	const silentDeadline = performance.now() + 8000;
+	while (requestOf(onSilent.details.id).state === "running" && performance.now() < silentDeadline) await settle(100);
+	check(
+		"a model server that accepts but never answers fails the session launch after the probe times out",
+		requestOf(onSilent.details.id).state === "failed" &&
+			requestOf(onSilent.details.id).error.includes(`${localModel.baseUrl} did not answer (TimeoutError`) &&
+			windowLines().length === windowsBeforeDown,
+		JSON.stringify(requestOf(onSilent.details.id)),
+	);
+	silentServer.closeAllConnections();
+	await new Promise((resolve) => silentServer.close(resolve));
+	await tap(onSilent.details.id, "c");
 	const long = await invoke({ ...fields, prompt: "雪".repeat(5000) });
 	const document = called("sendDocument").find((call) => call.files?.document === `session-${long.details.id}.md`);
 	check(
@@ -16299,6 +16317,24 @@ esac
 				"Launch on Qwen4 35B-A3B · high=l,Launch on Claude Opus 5.5=d|Cancel=c,Upstreaming has already started=a",
 			JSON.stringify(cardKeyboard(localId)),
 		);
+		const resolveWithDefault = up.ctx.models;
+		up.ctx.models = { resolve: (spec) => (spec === "@default" ? undefined : resolveModel(spec)) };
+		const plain = await launchTool("k5", {
+			...problemFor("LucaCappelletti94/plain"),
+			model: "@local",
+			modelReason: "Mechanical.",
+		});
+		up.ctx.models = resolveWithDefault;
+		check(
+			"a proposal without a thinking level and an unresolvable default names both plainly",
+			cardKeyboard(plain.details?.id)
+				.flat()
+				.filter((button) => button.text.startsWith("Launch on"))
+				.map((button) => button.text)
+				.join("|") === "Launch on Qwen4 35B-A3B|Launch on the default model",
+			JSON.stringify(cardKeyboard(plain.details?.id)),
+		);
+		await retract("k5b", plain.details?.id);
 		freshLogs();
 		await tap(localId, "l");
 		await settle(500);

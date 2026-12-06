@@ -1231,21 +1231,19 @@ interface ModelChoice {
 /** A record written before models could be proposed reads as one proposing none. */
 function parseModelChoice(request: Record<string, unknown>): ModelChoice {
 	const raw = request.model;
-	if (raw === null || typeof raw !== "object") return { model: null, launchModel: "" };
-	const fields: Record<string, unknown> = { ...raw };
+	const fields: Record<string, unknown> = raw !== null && typeof raw === "object" ? { ...raw } : {};
 	const { selector, name, reason, baseUrl, defaultName } = fields;
+	const launchModel = request.launchModel;
 	if (
 		typeof selector !== "string" ||
 		typeof name !== "string" ||
 		typeof reason !== "string" ||
 		typeof baseUrl !== "string" ||
-		typeof defaultName !== "string"
+		typeof defaultName !== "string" ||
+		typeof launchModel !== "string"
 	)
 		return { model: null, launchModel: "" };
-	return {
-		model: { selector, name, reason, baseUrl, defaultName },
-		launchModel: typeof request.launchModel === "string" ? request.launchModel : "",
-	};
+	return { model: { selector, name, reason, baseUrl, defaultName }, launchModel };
 }
 
 interface LaunchRequest extends RequestBase, ModelChoice {
