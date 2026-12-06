@@ -6230,7 +6230,13 @@ await orphanSess.fire("session_start");
 	await cs.fire("input");
 	await cs.tools
 		.get("notify_status")
-		.execute("g2", { summary: "Reply wanted.", urgency: "orange" }, undefined, undefined, cs.ctx);
+		.execute(
+			"g2",
+			{ summary: "Reply wanted.", urgency: "orange", question: "Which way?" },
+			undefined,
+			undefined,
+			cs.ctx,
+		);
 	await cs.fire("session_stop");
 	await settle(150);
 	check(
@@ -6535,7 +6541,13 @@ await orphanSess.fire("session_start");
 	await cc.fire("input");
 	await cc.tools
 		.get("notify_status")
-		.execute("cl1", { summary: "First note.", urgency: "orange" }, undefined, undefined, cc.ctx);
+		.execute(
+			"cl1",
+			{ summary: "First note.", urgency: "orange", question: "Which way?" },
+			undefined,
+			undefined,
+			cc.ctx,
+		);
 	await cc.fire("session_stop");
 	await settle(150);
 	const first = record(cc.id).recent.at(-1);
@@ -6560,7 +6572,13 @@ await orphanSess.fire("session_start");
 	await other.fire("input");
 	await other.tools
 		.get("notify_status")
-		.execute("cl2", { summary: "Other note.", urgency: "orange" }, undefined, undefined, other.ctx);
+		.execute(
+			"cl2",
+			{ summary: "Other note.", urgency: "orange", question: "Which way?" },
+			undefined,
+			undefined,
+			other.ctx,
+		);
 	await other.fire("session_stop");
 	await settle(150);
 	const otherMsg = record(other.id).recent.at(-1);
@@ -6874,7 +6892,7 @@ await orphanSess.fire("session_start");
 	await in1.fire("input");
 	await in1.tools
 		.get("notify_status")
-		.execute("it1", { summary: "A note.", urgency: "orange" }, undefined, undefined, in1.ctx);
+		.execute("it1", { summary: "A note.", urgency: "orange", question: "Which way?" }, undefined, undefined, in1.ctx);
 	await in1.fire("session_stop");
 	await settle(150);
 	const note = record(in1.id).recent.at(-1);
@@ -6932,7 +6950,13 @@ await orphanSess.fire("session_start");
 	);
 	await in2.tools
 		.get("notify_status")
-		.execute("it2", { summary: "Another note.", urgency: "orange" }, undefined, undefined, in2.ctx);
+		.execute(
+			"it2",
+			{ summary: "Another note.", urgency: "orange", question: "Which way?" },
+			undefined,
+			undefined,
+			in2.ctx,
+		);
 	await in2.fire("session_stop");
 	await settle(150);
 	for (const entry of readdirSync(sessionsDir)) {
@@ -8574,7 +8598,7 @@ heading("work a green turn names as next");
 		buttonsOf(lastCall("sendMessage").body).some((b) => b.text === "Agent proposes a new session for phase 6"),
 	);
 	await nx.fire("input");
-	const orange = await status("nx8", { summary: "Reply wanted.", urgency: "orange" });
+	const orange = await status("nx8", { summary: "Reply wanted.", urgency: "orange", question: "Which way?" });
 	check("an orange status needs no remaining list", orange.isError !== true);
 	await nx.fire("session_stop");
 	await settle(150);
@@ -9000,7 +9024,12 @@ heading("a bad options list costs a retry, never the notification");
 	check("more than six options say so", /option/i.test(tooMany.note));
 
 	// d. One option is not a choice, so no fake single button, but the summary lives.
-	const lonely = await send("bo4", { summary: "Only one left.", urgency: "orange", options: opts("Only this") });
+	const lonely = await send("bo4", {
+		summary: "Only one left.",
+		urgency: "orange",
+		question: "Go on?",
+		options: opts("Only this"),
+	});
 	check("a single option still sends the summary", lonely.text.includes("Only one left."));
 	check("a single option offers no buttons", lonely.buttons.length === 0);
 
@@ -10052,7 +10081,13 @@ heading("one standard message head");
 	await hd.fire("input");
 	await hd.tools
 		.get("notify_status")
-		.execute("hd5", { summary: "Attached now.", urgency: "orange" }, undefined, undefined, hd.ctx);
+		.execute(
+			"hd5",
+			{ summary: "Attached now.", urgency: "orange", question: "Which way?" },
+			undefined,
+			undefined,
+			hd.ctx,
+		);
 	await hd.fire("session_stop");
 	await settle(150);
 	const hdAttached = lastCall("sendMessage").body.text;
@@ -23433,7 +23468,7 @@ esac
 	};
 	const gtId = "0c2c000a-0000-7000-8000-00000000000a";
 	const fakeId = "0c2c9999-9999-9999-9999-999999999999";
-	const gtNode = (status) =>
+	const gtNode = (status, edges = []) =>
 		writeFileSync(
 			join(root, "notify-telegram/graph/nodes", `${gtId}.json`),
 			JSON.stringify({
@@ -23444,7 +23479,7 @@ esac
 				cwd: "/nowhere",
 				status,
 				note: "",
-				edges: [],
+				edges,
 				createdAt: Date.now(),
 				updatedAt: Date.now(),
 			}),
@@ -23498,7 +23533,13 @@ esac
 	);
 
 	await freshTurn();
-	await notify("p2", { summary: "Where to next.", urgency: "orange" });
+	const bareOrange = await notify("p2x", { summary: "Where to next.", urgency: "orange" });
+	const lonelyOrange = await notify("p2y", { summary: "Where to next.", urgency: "orange", options: opts("Only") });
+	check(
+		"an orange status with neither a question nor a choice is refused",
+		bareOrange.isError === true && bareOrange.content[0].text.includes("`question`") && lonelyOrange.isError === true,
+	);
+	await notify("p2", { summary: "Where to next.", urgency: "orange", question: "Which module comes next?" });
 	await stopTurn();
 	check(
 		"an orange turn end asks the pane for a reply",
@@ -23682,6 +23723,102 @@ esac
 	check("a green turn end whose launch card is settled offers Close", closeButtons(lastStatus()).length === 2);
 	rmSync(psRequest, { force: true });
 
+	const parentId = "0c2c000b-0000-7000-8000-00000000000b";
+	ownNode([{ from: parentId, to: psId, type: "upstream", at: Date.now() }]);
+	await freshTurn();
+	await ps.fire("agent_start");
+	await notify("p7u", { summary: "The fix is pushed.", urgency: "green", remaining: [], effect: "none" });
+	await stopTurn();
+	check(
+		"an upstream session waits on nothing through its parent's edge, so its pane is done and Close is offered",
+		paneValue("%78") === "done" &&
+			closeButtons(lastStatus()).length === 2 &&
+			!lastStatus().text.includes("Still waiting on"),
+	);
+	ownNode([]);
+
+	gtNode("pushed", [{ from: psId, to: gtId, type: "upstream", at: Date.now() }]);
+	await freshTurn();
+	await ps.fire("agent_start");
+	await notify("p7p", { summary: "The upstream is launched.", urgency: "green", remaining: [], effect: "none" });
+	await stopTurn();
+	check(
+		"a parent whose upstream child is unfinished sleeps the pane, names the child and offers no Close",
+		paneValue("%78") === "sleeping" &&
+			closeButtons(lastStatus()).length === 0 &&
+			lastStatus().text.includes("Still waiting on The target"),
+	);
+	gtNode("done");
+
+	const launchesDir = join(root, "notify-telegram/graph/launches");
+	const launchId = "0c2c000c-0000-7000-8000-00000000000c";
+	mkdirSync(launchesDir, { recursive: true });
+	writeFileSync(
+		join(launchesDir, `${launchId}.json`),
+		JSON.stringify({
+			id: launchId,
+			parent: psId,
+			repo: "acme/lib",
+			branch: "fix-lib",
+			problem: "Fix the lib",
+			worktree: "/nowhere/lib",
+			at: Date.now(),
+		}),
+	);
+	await freshTurn();
+	await ps.fire("agent_start");
+	await notify("p7n", { summary: "The upstream tab opens.", urgency: "green", remaining: [], effect: "none" });
+	await stopTurn();
+	check(
+		"a parent whose launch is not yet claimed sleeps the pane on it and offers no Close",
+		paneValue("%78") === "sleeping" &&
+			closeButtons(lastStatus()).length === 0 &&
+			lastStatus().text.includes("Still waiting on Fix the lib"),
+	);
+	rmSync(join(launchesDir, `${launchId}.json`), { force: true });
+
+	const waitWakes = () => ps.customs.filter((custom) => custom.message?.details?.kind === "waits-ended");
+	launchCard("pending");
+	await freshTurn();
+	await ps.fire("agent_start");
+	await notify("p7r", { summary: "Launch requested.", urgency: "green", remaining: [], effect: "none" });
+	await stopTurn();
+	await ps.pump(50);
+	check("a parked session is not re-checked right after its turn end", waitWakes().length === 0);
+	jump(30_000);
+	await ps.pump(50);
+	check("a parked session whose waits still hold is not woken by the re-check", waitWakes().length === 0);
+	launchCard("cancelled");
+	jump(30_000);
+	await ps.pump(50);
+	const waitWake = waitWakes().at(-1);
+	check(
+		"a parked session whose waits all ended without a wake is woken once, naming them",
+		waitWakes().length === 1 &&
+			waitWake.options?.triggerTurn === true &&
+			waitWake.message.content.includes("the launch card for acme/lib"),
+	);
+	jump(30_000);
+	await ps.pump(50);
+	check("a parked session is woken only once for the same ended waits", waitWakes().length === 1);
+
+	launchCard("pending");
+	await freshTurn();
+	await ps.fire("agent_start");
+	await notify("p7s", { summary: "Launch requested again.", urgency: "green", remaining: [], effect: "none" });
+	await stopTurn();
+	await ps.fire("agent_start");
+	launchCard("cancelled");
+	jump(30_000);
+	await ps.pump(50);
+	check("a parked session already woken into a turn is not woken by the re-check", waitWakes().length === 1);
+	await notify("p7t", { summary: "Launch cancelled.", urgency: "green", remaining: [], effect: "none" });
+	await stopTurn();
+	jump(30_000);
+	await ps.pump(50);
+	check("a turn end that waits on nothing leaves nothing to re-check", waitWakes().length === 1);
+	rmSync(psRequest, { force: true });
+
 	await freshTurn();
 	await notify("p7q", {
 		summary: "Built it.",
@@ -23753,7 +23890,7 @@ esac
 	);
 
 	await freshTurn();
-	await notify("p10", { summary: "Waiting on the answer.", urgency: "orange" });
+	await notify("p10", { summary: "Waiting on the answer.", urgency: "orange", question: "Which answer applies?" });
 	await ps.fire("agent_end", { awaitingAsyncWork: true });
 	await settle(150);
 	check(
@@ -24124,7 +24261,7 @@ esac
 			!listing.includes(`tag ${tagOf("alpha")} `),
 	);
 
-	const missing = await rawStatus("alpha", { summary: "done", urgency: "orange" });
+	const missing = await rawStatus("alpha", { summary: "done", urgency: "orange", question: "Which way?" });
 	check(
 		"a status without rankings is refused while another session is live, and the refusal lists whom to rank",
 		missing.isError === true &&
@@ -24135,6 +24272,7 @@ esac
 	const selfRanked = await rawStatus("alpha", {
 		summary: "done",
 		urgency: "orange",
+		question: "Which way?",
 		focus: [tagOf("alpha")],
 		resources: [tagOf("beta")],
 	});
@@ -24142,7 +24280,13 @@ esac
 		"a ranking naming its own session is refused",
 		selfRanked.isError === true && selfRanked.content[0].text.includes("this session itself"),
 	);
-	const unknown = await rawStatus("alpha", { summary: "done", urgency: "orange", focus: ["zzzzz"], resources: [] });
+	const unknown = await rawStatus("alpha", {
+		summary: "done",
+		urgency: "orange",
+		question: "Which way?",
+		focus: ["zzzzz"],
+		resources: [],
+	});
 	check(
 		"an unknown session and an empty ranking are both named in the refusal",
 		unknown.isError === true &&
@@ -24153,6 +24297,7 @@ esac
 	const cast = await rawStatus("alpha", {
 		summary: "done",
 		urgency: "orange",
+		question: "Which way?",
 		focus: [tagOf("beta"), tagOf("gamma")],
 		resources: [tagOf("gamma"), tagOf("beta")],
 	});
@@ -25304,7 +25449,9 @@ heading("conductors hear of sessions they have not judged");
 	const other = spawn(ids.other, join(tasksDir, "other"));
 	await other.fire("session_start");
 	const endTurn = async (s, summary) => {
-		await s.tools.get("notify_status").execute("lead", { summary, urgency: "orange" }, undefined, undefined, s.ctx);
+		await s.tools
+			.get("notify_status")
+			.execute("lead", { summary, urgency: "orange", question: "Which way?" }, undefined, undefined, s.ctx);
 		await s.fire("session_stop");
 		await settle(200);
 	};
@@ -25682,7 +25829,9 @@ heading("members leaving a task and its conductor closing");
 			.filter((text) => text.startsWith("Automatic conductor update"));
 	};
 	const endTurn = async (s, summary) => {
-		await s.tools.get("notify_status").execute("end", { summary, urgency: "orange" }, undefined, undefined, s.ctx);
+		await s.tools
+			.get("notify_status")
+			.execute("end", { summary, urgency: "orange", question: "Which way?" }, undefined, undefined, s.ctx);
 		await s.fire("session_stop");
 		await settle(200);
 	};

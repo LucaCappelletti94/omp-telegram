@@ -540,6 +540,16 @@ export function dependentsOf(nodes: readonly GraphNode[], session: string): stri
 	return [...found];
 }
 
+/** Sessions `session` waits on, the far ends of its `upstream` and `waits-on` edges on whichever node holds them. */
+export function blockersOf(nodes: readonly GraphNode[], session: string): string[] {
+	const found = new Set<string>();
+	for (const edge of uniqueEdges(nodes)) {
+		if (edge.from !== session || edge.to === session) continue;
+		if (edge.type === "upstream" || edge.type === "waits-on") found.add(edge.to);
+	}
+	return [...found];
+}
+
 /**
  * The chain of blocking edges by which `to` already waits on `from`, from `to` to `from`, or null. A new
  * blocking edge from `from` to `to` would close exactly that loop, and neither side could ever be woken.
