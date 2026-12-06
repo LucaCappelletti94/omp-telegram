@@ -785,6 +785,9 @@ interface TurnStatus {
 	remaining: string[];
 }
 
+/** The tmux pane option `@omp_state` a turn end leaves, `sleeping` on a background job and `upstream` on named waits. */
+type PaneState = "urgent" | "reply" | "sleeping" | "upstream" | "done";
+
 /**
  * A bare string is the label, which the caller then refuses for carrying no description. Anything
  * else must be an object holding one. `null` means malformed.
@@ -4720,7 +4723,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** The bar state the pane advertises for this session, written fire-and-forget so a slow tmux never holds a turn end. */
-	function setPaneState(value: "urgent" | "reply" | "sleeping" | "done"): void {
+	function setPaneState(value: PaneState): void {
 		const pane = process.env.TMUX_PANE;
 		if (pane === undefined) return;
 		detach(() => run("tmux", ["set-option", "-p", "-t", pane, "@omp_state", value], 2_000), "pane state");
@@ -8780,8 +8783,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** Leaves the pane's sleep to the idle re-check, which wakes the session once these waits have all ended. */
-	function park(state: "urgent" | "reply" | "sleeping" | "done", waits: string[]): void {
-		parkedWaits = state === "sleeping" ? waits : [];
+	function park(state: PaneState, waits: string[]): void {
+		parkedWaits = state === "upstream" ? waits : [];
 		parkedCheckedAt = Date.now();
 	}
 
@@ -15487,12 +15490,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		urgency: "green" | "orange" | "red" | null,
 		offersChoice: boolean,
 		asksReply: boolean,
-		waits: boolean,
-	): "urgent" | "reply" | "sleeping" | "done" {
+		waitsOnJob: boolean,
+		waitsUpstream: boolean,
+	): PaneState {
 		if (urgency === "red") return "urgent";
 		if (urgency === "orange") return "reply";
 		if (offersChoice || asksReply) return "reply";
-		return waits ? "sleeping" : "done";
+		if (waitsOnJob) return "sleeping";
+		return waitsUpstream ? "upstream" : "done";
 	}
 
 	/** Queues the final report before allowing a machine shutdown. */
@@ -15521,7 +15526,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		if (waitsOnJob) {
 			const summary = turnSummary;
 			const asksReply = open || (summary === null && /\?\s*$/.test(lastAssistantTail(ctx)));
-			setPaneState(endTurnPaneState(summary?.urgency ?? null, summary?.options !== undefined, asksReply, waitsOnJob));
+			setPaneState(
+				endTurnPaneState(summary?.urgency ?? null, summary?.options !== undefined, asksReply, true, waits.length > 0),
+			);
 		}
 		if (recoveryTurn) {
 			recoveryTurn = false;
@@ -15562,6 +15569,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					recorded.urgency,
 					recorded.options !== undefined,
 					asksQuestion || open,
+					false,
 					waits.length > 0,
 				);
 				setPaneState(state);
@@ -15662,7 +15670,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const tail = lastAssistantTail(ctx);
 		const wantsReply = /\?\s*$/.test(tail);
 		if (!waitsOnJob) {
-			const state = endTurnPaneState(null, false, wantsReply || open, waits.length > 0);
+			const state = endTurnPaneState(null, false, wantsReply || open, false, waits.length > 0);
 			setPaneState(state);
 			park(state, waits);
 		}

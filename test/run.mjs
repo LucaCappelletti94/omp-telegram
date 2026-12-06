@@ -23656,8 +23656,8 @@ esac
 	await notify("p6", { summary: "The graph is green.", urgency: "green", remaining: [], effect: "none" });
 	await stopTurn();
 	check(
-		"a green turn end that waits on an unfinished session sleeps the pane",
-		paneLogText().includes("set-option -p -t %78 @omp_state sleeping") && paneValue("%78") === "sleeping",
+		"a green turn end that waits on an unfinished session marks the pane waiting upstream",
+		paneLogText().includes("set-option -p -t %78 @omp_state upstream") && paneValue("%78") === "upstream",
 	);
 	check(
 		"a green turn end that waits on an unfinished session offers no Close and names the session",
@@ -23692,11 +23692,11 @@ esac
 	});
 	await stopTurn();
 	check(
-		"a green turn end that waits on a session offers none of its remaining work and sleeps the pane",
+		"a green turn end that waits on a session offers none of its remaining work and shows it waits upstream",
 		(lastStatus().reply_markup?.inline_keyboard ?? []).flat().length === 0 &&
 			!lastStatus().text.includes("What should start next?") &&
 			lastStatus().text.includes("Still waiting on The target") &&
-			paneValue("%78") === "sleeping",
+			paneValue("%78") === "upstream",
 	);
 
 	await freshTurn();
@@ -23731,8 +23731,8 @@ esac
 	await notify("p7w", { summary: "PR opened, CI running.", urgency: "green", remaining: [], effect: "none" });
 	await stopTurn();
 	check(
-		"a green turn end with an open watched pull request sleeps the pane",
-		paneLogText().includes("set-option -p -t %78 @omp_state sleeping") && paneValue("%78") === "sleeping",
+		"a green turn end with an open watched pull request marks the pane waiting upstream",
+		paneLogText().includes("set-option -p -t %78 @omp_state upstream") && paneValue("%78") === "upstream",
 	);
 	check(
 		"a green turn end with an open watched pull request offers no Close and names the pull request",
@@ -23757,10 +23757,10 @@ esac
 		await notify(`p7l-${state}`, { summary: "Launch requested.", urgency: "green", remaining: [], effect: "none" });
 		await stopTurn();
 		check(
-			`a green turn end with a ${state} launch card offers no Close, names it and sleeps the pane`,
+			`a green turn end with a ${state} launch card offers no Close, names it and marks the pane waiting upstream`,
 			closeButtons(lastStatus()).length === 0 &&
 				lastStatus().text.includes("the launch card for acme/lib") &&
-				paneValue("%78") === "sleeping",
+				paneValue("%78") === "upstream",
 		);
 	}
 	launchCard("cancelled");
@@ -23790,8 +23790,8 @@ esac
 	await notify("p7p", { summary: "The upstream is launched.", urgency: "green", remaining: [], effect: "none" });
 	await stopTurn();
 	check(
-		"a parent whose upstream child is unfinished sleeps the pane, names the child and offers no Close",
-		paneValue("%78") === "sleeping" &&
+		"a parent whose upstream child is unfinished marks the pane waiting upstream, names the child and offers no Close",
+		paneValue("%78") === "upstream" &&
 			closeButtons(lastStatus()).length === 0 &&
 			lastStatus().text.includes("Still waiting on The target"),
 	);
@@ -23817,8 +23817,8 @@ esac
 	await notify("p7n", { summary: "The upstream tab opens.", urgency: "green", remaining: [], effect: "none" });
 	await stopTurn();
 	check(
-		"a parent whose launch is not yet claimed sleeps the pane on it and offers no Close",
-		paneValue("%78") === "sleeping" &&
+		"a parent whose launch is not yet claimed marks the pane waiting upstream on it and offers no Close",
+		paneValue("%78") === "upstream" &&
 			closeButtons(lastStatus()).length === 0 &&
 			lastStatus().text.includes("Still waiting on Fix the lib"),
 	);
@@ -23905,8 +23905,8 @@ esac
 	await freshTurn();
 	await stopTurn();
 	check(
-		"a fallback turn end that waits on an unfinished session sleeps the pane",
-		paneLogText().includes("set-option -p -t %78 @omp_state sleeping") && paneValue("%78") === "sleeping",
+		"a fallback turn end that waits on an unfinished session marks the pane waiting upstream",
+		paneLogText().includes("set-option -p -t %78 @omp_state upstream") && paneValue("%78") === "upstream",
 	);
 
 	ownNode([]);
@@ -23916,7 +23916,7 @@ esac
 	await stopTurn();
 	check(
 		"a failed pane write is ignored and the pane keeps its value",
-		paneLogText().includes("set-option -p -t %78 @omp_state done") && paneValue("%78") === "sleeping",
+		paneLogText().includes("set-option -p -t %78 @omp_state done") && paneValue("%78") === "upstream",
 	);
 	unlinkSync(paneFail);
 	await freshTurn();
