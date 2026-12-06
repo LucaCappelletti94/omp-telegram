@@ -8539,6 +8539,37 @@ heading("work a green turn names as next");
 			named.isError === true && named.content[0].text.includes(entry),
 		);
 	}
+	const long = "Agent moves the engine pin to svgoat 16578bc and writes the joins into the playlists";
+	const tooLong = await status("nx2l", { summary: "Done.", urgency: "green", effect: "none", remaining: [long] });
+	check(
+		"a remaining entry longer than a button shows is refused, quoting it and naming the limit",
+		tooLong.isError === true && tooLong.content[0].text.includes(long) && tooLong.content[0].text.includes("60"),
+	);
+	const fits = await status("nx2f", {
+		summary: "Done.",
+		urgency: "green",
+		effect: "none",
+		remaining: ["Agent moves the engine pin to svgoat 16578bc and replays it."],
+	});
+	check("a remaining entry of exactly 60 characters is recorded", fits.isError !== true);
+	for (const [summary, what] of [
+		["NXWK checked the upstreaming, and all three pull requests are merged.", "its own code"],
+		[`Next steps: tell ${record(nx.id).tag} to move the pin.`, "its own tag"],
+		[`${record(nx.id).emoji} The pin moved.`, "its own badge"],
+	]) {
+		const self = await status("nx2n", { summary, urgency: "green", effect: "none", remaining: [] });
+		check(
+			`a summary naming the session by ${what} is refused`,
+			self.isError === true && /names this session/.test(self.content[0].text),
+		);
+	}
+	const others = await status("nx2o", {
+		summary: "OTHR merged its pull request.",
+		urgency: "green",
+		effect: "none",
+		remaining: [],
+	});
+	check("a summary naming another session is recorded", others.isError !== true);
 	await other.fire("session_shutdown");
 
 	const named = await status("nx3", {

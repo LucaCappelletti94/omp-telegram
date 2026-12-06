@@ -84,6 +84,7 @@ import {
 	type AskOption,
 	type AskQuestion,
 	askFormHtml,
+	BUTTON_TEXT_MAX,
 	badgeLine,
 	buttonText,
 	clip,
@@ -879,10 +880,19 @@ function holdsWord(text: string, word: string): boolean {
 	);
 }
 
+/** Whether `text` names `session` by its code, tag or badge. */
+function mentions(text: string, session: NamedSession): boolean {
+	return (
+		holdsWord(text, session.code) ||
+		holdsWord(text, session.tag) ||
+		(session.emoji.length > 0 && text.includes(session.emoji))
+	);
+}
+
 /**
- * Why each `remaining` entry cannot be a button. An entry is the agent's own next action, so it begins with
- * `Agent` and names no session and not the user: another session's work is a wait, this session is `Agent`
- * already, and what the user does is a question or a red status.
+ * Why each `remaining` entry cannot be a button. An entry is the agent's own next action that fits a button whole,
+ * so it begins with `Agent` and names no session and not the user: another session's work is a wait, this
+ * session is `Agent` already, and what the user does is a question or a red status.
  */
 function remainingFaults(remaining: string[], userName: string | null, sessions: NamedSession[]): string[] {
 	const faults: string[] = [];
@@ -891,12 +901,11 @@ function remainingFaults(remaining: string[], userName: string | null, sessions:
 			faults.push(`"${entry}" does not begin with \`Agent\``);
 			continue;
 		}
-		const named = sessions.find(
-			(session) =>
-				holdsWord(entry, session.code) ||
-				holdsWord(entry, session.tag) ||
-				(session.emoji.length > 0 && entry.includes(session.emoji)),
-		);
+		if (entry.length > BUTTON_TEXT_MAX) {
+			faults.push(`"${entry}" is longer than the ${BUTTON_TEXT_MAX} characters a button shows`);
+			continue;
+		}
+		const named = sessions.find((session) => mentions(entry, session));
 		if (named !== undefined) {
 			faults.push(
 				named.own
@@ -8268,7 +8277,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		name: "notify_status",
 		label: "Notify Status",
 		description:
-			"Record the turn-end Telegram notification, which is all the user sees when away from the terminal. Call it once, immediately before finishing a turn. `summary`: one or two plain sentences when no choice is attached, Markdown subset allowed. Be proactive about what comes next: name the concrete next steps when some exist. `remaining` lists every piece of work left that this session would do itself, such as the next plan phase, a stacked pull request or a follow-up the turn named, each written as this session's own next action beginning with `Agent`, such as \"Agent runs the postgres tests\". On a turn end that waits on nothing each entry becomes one button with that label, which starts it in this session. An entry that does not begin with `Agent`, names any session by code, tag or badge, this one included, or names the user is refused: work another session or an upstream owns is a wait, recorded with `session_graph` or `pr_watch`, and what the user does is a `question` or a red status. While the session waits on anything, a background job included, the entries offer nothing. A green status requires `remaining`, and `[]` says nothing at all remains, the only case in which Telegram offers to close the session. Never invent a next step just to have one to offer. When you believe the work is complete, weigh the follow-ups that fit what the turn was. After a bug fix, offer to hunt for surviving bugs of the same family, to complete the test coverage around the fix, and to run mutation testing to grade that coverage. After a feature, offer the related feature that naturally follows once this one is committed, a switch to a cleaner abstraction you found (a trait, generics, a blanket impl) before committing, a pass hunting for cleaner code, criterion benchmarks, or a strict review of the change as the repository's maintainer would run it. `urgency`: green when done and idle, orange when a reply is wanted, red when blocked on the user. " +
+			"Record the turn-end Telegram notification, which is all the user sees when away from the terminal. Call it once, immediately before finishing a turn. `summary`: one or two plain sentences when no choice is attached, Markdown subset allowed, never naming this session by its code, tag or badge, which the head of every message already shows, so a summary that does is refused. Be proactive about what comes next: name the concrete next steps when some exist. `remaining` lists every piece of work left that this session would do itself, such as the next plan phase, a stacked pull request or a follow-up the turn named, each written as this session's own next action beginning with `Agent` in at most 60 characters, such as \"Agent runs the postgres tests\". On a turn end that waits on nothing each entry becomes one button with that label, which starts it in this session. An entry that does not begin with `Agent`, runs past 60 characters, names any session by code, tag or badge, this one included, or names the user is refused: work another session or an upstream owns is a wait, recorded with `session_graph` or `pr_watch`, and what the user does is a `question` or a red status. While the session waits on anything, a background job included, the entries offer nothing. A green status requires `remaining`, and `[]` says nothing at all remains, the only case in which Telegram offers to close the session. Never invent a next step just to have one to offer. When you believe the work is complete, weigh the follow-ups that fit what the turn was. After a bug fix, offer to hunt for surviving bugs of the same family, to complete the test coverage around the fix, and to run mutation testing to grade that coverage. After a feature, offer the related feature that naturally follows once this one is committed, a switch to a cleaner abstraction you found (a trait, generics, a blanket impl) before committing, a pass hunting for cleaner code, criterion benchmarks, or a strict review of the change as the repository's maintainer would run it. `urgency`: green when done and idle, orange when a reply is wanted, red when blocked on the user. " +
 			`A green status also takes \`effect\`, the animation Telegram plays over the summary, chosen for how the turn went: ${EFFECT_GUIDE}. A green status without an effect, or any other status with one, is refused. ` +
 			`${BALLOT_GUIDE} Pass both as \`focus\` and \`resources\`: while another session is live a status without them is refused, and \`priority_vote\` with no arguments lists the sessions to rank. ` +
 			'Whenever any user action is wanted, also set `question` and 2 to 6 `options` drawn from those real next steps. Every option is an object with a short `label` naming the action and a one-line `description` of what choosing it does or costs, and at most one of `recommended`, `lukewarm` or `discouraged` to colour the button. The description is not optional: the button is the whole of what a phone shows, so an option with no description is refused and no status is recorded. Labels and descriptions name who acts, as in "Agent will rebase the branch" or "User will review the diff" with the user\'s name in place of User when it is known, and never I, me, you, your, we or us, because a tapped button starts the next turn as the user\'s own words and a pronoun there could mean either side, so such an option is refused too. Never use only a phase number or letter, such as `Start Phase 7`. Each description becomes its own section under the summary, and the buttons start the next turn with the most likely choice first. Omit `question` and `options` when there is genuinely nothing to ask, never pad with filler choices. An orange status asks for a reply, so it carries `question` or a choice of its own options, `remaining` entries not counting, and one with neither is refused. The notification must be answerable from a phone without terminal context, so the `summary` names the decision and says why it is needed now. The next steps are held to the same standard as the work: the option that finishes the work properly belongs in the list and carries `recommended`, effort is never a reason to demote it, and any option that leaves a known defect standing says so in its own description and is marked `lukewarm` or `discouraged`. Text the user is meant to copy, an issue body, a PR post, a patch, goes out through `notify_snippet` instead of riding in the summary.',
@@ -8345,8 +8354,20 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				};
 			}
 			const own = readSessionRecord(sessionId);
+			const self: NamedSession = { code: own?.code ?? "", tag: sessionTag, emoji: badgeEmoji, own: true };
+			if (mentions(summary, self)) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: nothing was recorded because the summary names this session by its code, tag or badge, which the head of every message already shows. Describe the work without naming the session. Call notify_status again with the summary rewritten.",
+						},
+					],
+					isError: true,
+				};
+			}
 			const sessions: NamedSession[] = [
-				{ code: own?.code ?? "", tag: sessionTag, emoji: badgeEmoji, own: true },
+				self,
 				...otherLiveRecords().map((record) => ({
 					code: record.code,
 					tag: record.tag,
@@ -15740,7 +15761,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return {
 				decision: "block" as const,
 				reason:
-					'Before finishing, call notify_status with a one-or-two-sentence summary when no choice is attached and an urgency (green done, orange reply wanted, red blocked), plus, on green, an effect that fits how the turn went and `remaining`, the list of every piece of work left that this session would do itself, such as the next plan phase, a stacked pull request or a follow-up the turn named, each written as its own next action beginning with `Agent`. On a turn end that waits on nothing each entry becomes one button that starts it in this session, and `[]` says nothing at all remains, the only case in which Telegram offers to close the session. An entry naming any session or the user is refused: work another session or an upstream owns is a wait recorded with session_graph or pr_watch, and what the user does is a question or a red status. Be proactive about next steps: name the concrete ones when they exist. Never invent a next step just to have one to offer. When you believe the work is complete, weigh the follow-ups that fit what the turn was. After a bug fix, offer to hunt for surviving bugs of the same family, to complete the test coverage around the fix, and to run mutation testing to grade that coverage. After a feature, offer the related feature that naturally follows once this one is committed, a switch to a cleaner abstraction you found (a trait, generics, a blanket impl) before committing, a pass hunting for cleaner code, criterion benchmarks, or a strict review of the change as the repository\'s maintainer would run it. If any user action is wanted, also set question and 2 to 6 options drawn from those real next steps. Every option is an object with a short label naming the action and a one-line description saying what choosing it does or costs: a button is all a phone shows, so an option with no description is refused and nothing is recorded. Labels and descriptions name who acts, as in "Agent will rebase the branch" or "User will review the diff" with the user\'s name in place of User when it is known, and never I, me, you, your, we or us, because a tapped button starts the next turn as the user\'s own words and a pronoun there could mean either side, so such an option is refused too. The notification must be answerable from a phone without terminal context. Never use only a phase number or letter, such as `Start Phase 7`. The buttons start the next turn, and the most likely choice goes first. Omit them when there is genuinely nothing to ask. The next steps are held to the same standard as the work: the option that finishes the work properly belongs in the list and carries `recommended`, effort is never a reason to demote it, and any option that leaves a known defect standing says so in its own description and is marked `lukewarm` or `discouraged`.',
+					'Before finishing, call notify_status with a one-or-two-sentence summary when no choice is attached, never naming this session by its code, tag or badge, and an urgency (green done, orange reply wanted, red blocked), plus, on green, an effect that fits how the turn went and `remaining`, the list of every piece of work left that this session would do itself, such as the next plan phase, a stacked pull request or a follow-up the turn named, each written as its own next action beginning with `Agent` in at most 60 characters. On a turn end that waits on nothing each entry becomes one button that starts it in this session, and `[]` says nothing at all remains, the only case in which Telegram offers to close the session. An entry naming any session or the user is refused: work another session or an upstream owns is a wait recorded with session_graph or pr_watch, and what the user does is a question or a red status. Be proactive about next steps: name the concrete ones when they exist. Never invent a next step just to have one to offer. When you believe the work is complete, weigh the follow-ups that fit what the turn was. After a bug fix, offer to hunt for surviving bugs of the same family, to complete the test coverage around the fix, and to run mutation testing to grade that coverage. After a feature, offer the related feature that naturally follows once this one is committed, a switch to a cleaner abstraction you found (a trait, generics, a blanket impl) before committing, a pass hunting for cleaner code, criterion benchmarks, or a strict review of the change as the repository\'s maintainer would run it. If any user action is wanted, also set question and 2 to 6 options drawn from those real next steps. Every option is an object with a short label naming the action and a one-line description saying what choosing it does or costs: a button is all a phone shows, so an option with no description is refused and nothing is recorded. Labels and descriptions name who acts, as in "Agent will rebase the branch" or "User will review the diff" with the user\'s name in place of User when it is known, and never I, me, you, your, we or us, because a tapped button starts the next turn as the user\'s own words and a pronoun there could mean either side, so such an option is refused too. The notification must be answerable from a phone without terminal context. Never use only a phase number or letter, such as `Start Phase 7`. The buttons start the next turn, and the most likely choice goes first. Omit them when there is genuinely nothing to ask. The next steps are held to the same standard as the work: the option that finishes the work properly belongs in the list and carries `recommended`, effort is never a reason to demote it, and any option that leaves a known defect standing says so in its own description and is marked `lukewarm` or `discouraged`.',
 			};
 		}
 
