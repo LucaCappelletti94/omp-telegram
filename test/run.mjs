@@ -16,6 +16,7 @@ import fs, {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import os, { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -189,7 +190,10 @@ const api = {
 	unpinMessageGate: null,
 	pinned: new Set(),
 };
+const networkFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
+	// Model server probes reach the suite's own listener, or find its closed port refused.
+	if (String(url).startsWith("http://127.0.0.1:")) return networkFetch(url, init);
 	if (String(url).includes("/file/bot")) {
 		api.calls.push({ method: "fileDownload", body: { url: String(url) } });
 		if (api.fileDownload === "throw") throw new TypeError("fetch failed");
@@ -427,6 +431,27 @@ const deadPid = await new Promise((resolve) => {
  */
 const killProcessOf = (id) =>
 	writeFileSync(join(sessionsDir, `${id}.json`), JSON.stringify({ ...record(id), pid: deadPid }));
+/** The local model `ctx.models.resolve` knows, with a server URL each test points where it needs. */
+const localModel = { provider: "qwen4", id: "qwen4-35b-a3b", name: "Qwen4 35B-A3B", baseUrl: "http://127.0.0.1:9/v1" };
+/** Resolves the way omp does: a thinking suffix is accepted and dropped, and an unknown selector is undefined. */
+const resolveModel = (spec) => {
+	const base = spec.replace(/:(?:off|minimal|low|medium|high|xhigh|max|auto)$/u, "");
+	if (base === "@default")
+		return {
+			provider: "anthropic",
+			id: "claude-opus-5-5",
+			name: "Claude Opus 5.5",
+			baseUrl: "https://example.invalid",
+		};
+	return base === "qwen4/qwen4-35b-a3b" || base === "@local" ? localModel : undefined;
+};
+/** A model server that answers every request, so a probe of `localModel.baseUrl` finds it up. */
+const startModelServer = async () => {
+	const server = createServer((_request, response) => response.writeHead(404).end());
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	localModel.baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+	return server;
+};
 
 const spawn = (id, cwd, title = "", extension = mod) => {
 	if (process.env.PATH.split(":").find((dir) => existsSync(join(dir, "busctl"))) !== systemdBin)
@@ -464,6 +489,7 @@ const spawn = (id, cwd, title = "", extension = mod) => {
 		// omp reports an unnamed session as undefined, never as an empty string.
 		sessionManager: { getSessionId: () => current, getSessionName: () => (name === "" ? undefined : name) },
 		model: { provider: "openai", id: "gpt-5.6-sol" },
+		models: { resolve: resolveModel },
 		ui: { onTerminalInput: () => () => {} },
 		setInterval: (fn) => timers.push(fn) - 1,
 		setTimeout: (fn) => timers.push(fn) - 1,
@@ -13150,6 +13176,98 @@ process.exit(result.status ?? 1);
 	store({ ...requestOf(running.details.id), state: "failed" });
 	await tap(running.details.id, "c");
 	check("failed session can be declined", requestOf(running.details.id).state === "declined");
+	for (const [label, input, needle] of [
+		["an unknown model", { ...fields, model: "nowhere/none", modelReason: "Cheap." }, "nowhere/none"],
+		["a model without its reason", { ...fields, model: "qwen4/qwen4-35b-a3b:high" }, "Give `modelReason`"],
+		["a reason without a model", { ...fields, modelReason: "Cheap." }, "needs a `model`"],
+	]) {
+		const refused = await invoke(input);
+		check(
+			`session proposal refuses ${label}`,
+			refused.isError === true && refused.content[0].text.includes(needle),
+			refused.content[0].text,
+		);
+	}
+	const modelServer = await startModelServer();
+	const modelFields = { ...fields, model: "qwen4/qwen4-35b-a3b:high", modelReason: "A well defined rebase." };
+	const windowLines = () => readFileSync(commandsFile, "utf8").trim().split("\n").filter(Boolean);
+	const sessionEdit = (requestId) =>
+		called("editMessageText")
+			.map((call) => call.body)
+			.filter((body) => body.message_id === requestOf(requestId).messageId)
+			.at(-1);
+	const onLocal = await invoke(modelFields);
+	check(
+		"a session proposal with a model offers it, the default and Not yet",
+		cardOf(onLocal.details.id)
+			.reply_markup.inline_keyboard.map((row) =>
+				row.map((button) => `${button.text}=${button.callback_data.split(":").at(-1)}`).join(","),
+			)
+			.join("|") === "Launch on Qwen4 35B-A3B · high=l,Launch on Claude Opus 5.5=d|Not yet=c",
+		JSON.stringify(cardOf(onLocal.details.id).reply_markup),
+	);
+	check(
+		"the session card names the proposed model and its reason",
+		cardOf(onLocal.details.id).text.includes("Qwen4 35B-A3B") &&
+			cardOf(onLocal.details.id).text.includes("A well defined rebase."),
+		cardOf(onLocal.details.id).text,
+	);
+	await tap(onLocal.details.id, "l");
+	await waitState(onLocal.details.id, "done");
+	const localWindow = JSON.parse(windowLines().at(-1));
+	const localOmp = localWindow.indexOf("omp");
+	check(
+		"Launch on the proposed model starts the fresh session on it",
+		localWindow[localOmp + 1] === "--model" &&
+			localWindow[localOmp + 2] === "qwen4/qwen4-35b-a3b:high" &&
+			localWindow[localOmp + 3]?.startsWith("@"),
+		JSON.stringify(localWindow),
+	);
+	check(
+		"the settled session card names the model it launched on",
+		String(sessionEdit(onLocal.details.id)?.text).includes("on Qwen4 35B-A3B"),
+		sessionEdit(onLocal.details.id)?.text,
+	);
+	const onDefault = await invoke(modelFields);
+	await tap(onDefault.details.id, "d");
+	await waitState(onDefault.details.id, "done");
+	check(
+		"Launch on the default starts the fresh session without a model",
+		requestOf(onDefault.details.id).state === "done" && !JSON.parse(windowLines().at(-1)).includes("--model"),
+		windowLines().at(-1),
+	);
+	modelServer.closeAllConnections();
+	await new Promise((resolve) => modelServer.close(resolve));
+	const onDown = await invoke(modelFields);
+	const windowsBeforeDown = windowLines().length;
+	await tap(onDown.details.id, "l");
+	await waitState(onDown.details.id, "failed");
+	check(
+		"a model server that does not answer fails the session launch before it opens",
+		requestOf(onDown.details.id).state === "failed" &&
+			requestOf(onDown.details.id).error.includes(`${localModel.baseUrl} did not answer`) &&
+			windowLines().length === windowsBeforeDown,
+		JSON.stringify(requestOf(onDown.details.id)),
+	);
+	await tap(onDown.details.id, "c");
+	// A server still loading its model accepts the connection and never answers.
+	const silentServer = createServer(() => {});
+	await new Promise((resolve) => silentServer.listen(0, "127.0.0.1", resolve));
+	localModel.baseUrl = `http://127.0.0.1:${silentServer.address().port}/v1`;
+	const onSilent = await invoke(modelFields);
+	await tap(onSilent.details.id, "l");
+	const silentDeadline = performance.now() + 8000;
+	while (requestOf(onSilent.details.id).state === "running" && performance.now() < silentDeadline) await settle(100);
+	check(
+		"a model server that accepts but never answers fails the session launch after the probe times out",
+		requestOf(onSilent.details.id).state === "failed" &&
+			requestOf(onSilent.details.id).error.includes(`${localModel.baseUrl} did not answer (TimeoutError`) &&
+			windowLines().length === windowsBeforeDown,
+		JSON.stringify(requestOf(onSilent.details.id)),
+	);
+	silentServer.closeAllConnections();
+	await new Promise((resolve) => silentServer.close(resolve));
+	await tap(onSilent.details.id, "c");
 	const long = await invoke({ ...fields, prompt: "雪".repeat(5000) });
 	const document = called("sendDocument").find((call) => call.files?.document === `session-${long.details.id}.md`);
 	check(
@@ -16159,6 +16277,113 @@ esac
 			"a retract of an expired request is refused",
 			reExpired.isError === true && reExpired.content[0].text.includes("expired"),
 		);
+		await deliver();
+	}
+
+	// k. A proposed model: the card offers it beside the default, and Launch probes its server before any work.
+	{
+		const problemFor = (repo) => ({ repo, document: "req.md", problem: `Rebase ${repo}.` });
+		for (const [label, extra, needle] of [
+			["an unknown model", { model: "nowhere/none", modelReason: "Cheap." }, "nowhere/none"],
+			["a model without its reason", { model: "qwen4/qwen4-35b-a3b:high" }, "Give `modelReason`"],
+			["a reason without a model", { modelReason: "Cheap." }, "needs a `model`"],
+		]) {
+			const refused = await launchTool("k0", { ...problemFor("LucaCappelletti94/refused"), ...extra });
+			check(
+				`an upstream request refuses ${label}`,
+				refused.isError === true && refused.content[0].text.includes(needle),
+				refused.content[0].text,
+			);
+		}
+		const server = await startModelServer();
+		const proposeOn = (tag, repo) =>
+			launchTool(tag, {
+				...problemFor(repo),
+				model: "qwen4/qwen4-35b-a3b:high",
+				modelReason: "A well defined rebase.",
+			});
+		const local = await proposeOn("k1", "LucaCappelletti94/modelled");
+		const localId = local.details?.id;
+		check(
+			"the launch card names the proposed model and its reason",
+			cardOf(localId).text.includes("Qwen4 35B-A3B") && cardOf(localId).text.includes("A well defined rebase."),
+			cardOf(localId).text,
+		);
+		check(
+			"a launch card with a proposed model offers it, the default, Cancel and already started",
+			cardKeyboard(localId)
+				.map((row) => row.map((button) => `${button.text}=${button.callback_data.split(":").at(-1)}`).join(","))
+				.join("|") ===
+				"Launch on Qwen4 35B-A3B · high=l,Launch on Claude Opus 5.5=d|Cancel=c,Upstreaming has already started=a",
+			JSON.stringify(cardKeyboard(localId)),
+		);
+		const resolveWithDefault = up.ctx.models;
+		up.ctx.models = { resolve: (spec) => (spec === "@default" ? undefined : resolveModel(spec)) };
+		const plain = await launchTool("k5", {
+			...problemFor("LucaCappelletti94/plain"),
+			model: "@local",
+			modelReason: "Mechanical.",
+		});
+		up.ctx.models = resolveWithDefault;
+		check(
+			"a proposal without a thinking level and an unresolvable default names both plainly",
+			cardKeyboard(plain.details?.id)
+				.flat()
+				.filter((button) => button.text.startsWith("Launch on"))
+				.map((button) => button.text)
+				.join("|") === "Launch on Qwen4 35B-A3B|Launch on the default model",
+			JSON.stringify(cardKeyboard(plain.details?.id)),
+		);
+		await retract("k5b", plain.details?.id);
+		freshLogs();
+		await tap(localId, "l");
+		await settle(500);
+		check(
+			"Launch on the proposed model starts the upstream session on it",
+			requestOf(localId).state === "launched" &&
+				tmuxText().includes(" omp --model qwen4/qwen4-35b-a3b:high @upstream/request.md "),
+			tmuxText(),
+		);
+		const localCard = await waitForEdit(requestOf(localId).messageId, (e) => String(e.text).includes("launched"));
+		check(
+			"the settled launch card names the model it launched on",
+			String(localCard?.text).includes("on Qwen4 35B-A3B"),
+			localCard?.text,
+		);
+		const fallback = await proposeOn("k2", "LucaCappelletti94/defaulted");
+		freshLogs();
+		await tap(fallback.details?.id, "d");
+		await settle(500);
+		check(
+			"Launch on the default starts the upstream session without a model",
+			requestOf(fallback.details?.id).state === "launched" &&
+				tmuxText().includes(" omp @upstream/request.md ") &&
+				!tmuxText().includes("--model"),
+			tmuxText(),
+		);
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+		const down = await proposeOn("k3", "LucaCappelletti94/downed");
+		const downId = down.details?.id;
+		freshLogs();
+		await tap(downId, "l");
+		await settle(500);
+		check(
+			"a model server that does not answer fails the upstream launch before any work",
+			requestOf(downId).state === "failed" &&
+				requestOf(downId).error.includes(`${localModel.baseUrl} did not answer`) &&
+				ghText() === "" &&
+				gitText() === "" &&
+				!tmuxText().includes("new-window"),
+			JSON.stringify(requestOf(downId)),
+		);
+		check(
+			"a launch failed on its model server keeps both launch buttons for a retry",
+			cardKeyboard(downId)
+				.flat()
+				.some((button) => button.callback_data.endsWith(":d")),
+		);
+		await retract("k4", downId);
 		await deliver();
 	}
 

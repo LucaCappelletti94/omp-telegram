@@ -1209,7 +1209,44 @@ interface RequestBase {
 	launchPid: number;
 }
 
-interface LaunchRequest extends RequestBase {
+/** A model the requesting agent proposed for the session a card launches, resolved when it asked. */
+interface ProposedModel {
+	/** What `omp --model` receives, thinking suffix included. */
+	selector: string;
+	/** The resolved model's name, with the selector's thinking level when it names one. */
+	name: string;
+	reason: string;
+	/** The provider endpoint a launch on this model probes first. */
+	baseUrl: string;
+	/** The default model's name, the card's other launch choice. */
+	defaultName: string;
+}
+
+interface ModelChoice {
+	model: ProposedModel | null;
+	/** What the tapped launch passes to `omp --model`, empty for the default model. */
+	launchModel: string;
+}
+
+/** A record written before models could be proposed reads as one proposing none. */
+function parseModelChoice(request: Record<string, unknown>): ModelChoice {
+	const raw = request.model;
+	const fields: Record<string, unknown> = raw !== null && typeof raw === "object" ? { ...raw } : {};
+	const { selector, name, reason, baseUrl, defaultName } = fields;
+	const launchModel = request.launchModel;
+	if (
+		typeof selector !== "string" ||
+		typeof name !== "string" ||
+		typeof reason !== "string" ||
+		typeof baseUrl !== "string" ||
+		typeof defaultName !== "string" ||
+		typeof launchModel !== "string"
+	)
+		return { model: null, launchModel: "" };
+	return { model: { selector, name, reason, baseUrl, defaultName }, launchModel };
+}
+
+interface LaunchRequest extends RequestBase, ModelChoice {
 	kind: "launch";
 	slug: string;
 	problem: string;
@@ -1290,7 +1327,7 @@ interface PushRequest extends RequestBase {
 	next: string;
 }
 
-interface SessionRequest extends RequestBase {
+interface SessionRequest extends RequestBase, ModelChoice {
 	kind: "session";
 	state: ActionRequestState;
 	title: string;
@@ -1369,7 +1406,7 @@ function parseSessionRequest(raw: unknown): SessionRequest | null {
 		const worktree = request.worktree as Record<string, unknown>;
 		if (["clone", "base", "branch"].some((key) => typeof worktree[key] !== "string")) return null;
 	}
-	return request as unknown as SessionRequest;
+	return { ...request, ...parseModelChoice(request) } as unknown as SessionRequest;
 }
 
 function parseRequest(raw: unknown): RequestCard | null {
@@ -1417,7 +1454,7 @@ function parseLaunchRequest(raw: unknown): LaunchRequest | null {
 	}
 	if (!LAUNCH_REQUEST_STATES.includes(request.state as LaunchRequestState)) return null;
 	const tmuxWindow = request.tmuxWindow === null || typeof request.tmuxWindow === "number" ? request.tmuxWindow : null;
-	return { ...request, tmuxWindow } as unknown as LaunchRequest;
+	return { ...request, tmuxWindow, ...parseModelChoice(request) } as unknown as LaunchRequest;
 }
 
 function readLaunchRequest(id: string): LaunchRequest | null {
@@ -2659,6 +2696,73 @@ interface LaunchArgs {
 	problem: string;
 }
 
+const THINKING_SUFFIX = /:(off|minimal|low|medium|high|xhigh|max|auto)$/u;
+
+const MODEL_PROPOSAL =
+	"Optional `model` proposes the model the launched session runs on, written the way `omp --model` takes it, such as `provider/id`, a bare id or a role alias like `@smol`, each with an optional `:level` thinking suffix. It needs `modelReason`, one sentence on the card saying why that model suits the work. The card then offers Launch on that model beside Launch on the default model, and a launch on the proposed model first checks that its server answers. Propose a cheaper or local model, such as the one the `smol` role names as `@smol:high`, whenever the work is well defined, easy to measure and fully described by the prompt or request document, such as a rebase, a mechanical refactor, a version bump or a fix whose reproduction proves it. Leave `model` out when the work needs judgement the prompt cannot spell out.";
+
+/** Resolves the model an agent proposes for a launched session, or explains the refusal. Neither field means none. */
+function proposeModel(
+	ctx: ExtensionContext,
+	model: unknown,
+	reason: unknown,
+): { ok: true; model: ProposedModel | null } | { ok: false; error: string } {
+	const selector = typeof model === "string" ? model.trim() : "";
+	const why = typeof reason === "string" ? reason.trim() : "";
+	if (selector.length === 0) {
+		if (why.length === 0) return { ok: true, model: null };
+		return {
+			ok: false,
+			error: "`modelReason` needs a `model` to explain. Pass both, or neither to launch on the default model.",
+		};
+	}
+	if (why.length === 0) return { ok: false, error: "Give `modelReason`, one sentence on why `model` suits this work." };
+	const resolved = ctx.models.resolve(selector);
+	if (resolved === undefined) {
+		return {
+			ok: false,
+			error: `No available model matches \`${selector}\`. Pass a provider/id, a bare id or a role alias such as @smol, optionally with a :level suffix.`,
+		};
+	}
+	const level = THINKING_SUFFIX.exec(selector)?.[1];
+	return {
+		ok: true,
+		model: {
+			selector,
+			name: level === undefined ? resolved.name : `${resolved.name} \u00B7 ${level}`,
+			reason: why,
+			baseUrl: resolved.baseUrl,
+			defaultName: ctx.models.resolve("@default")?.name ?? "the default model",
+		},
+	};
+}
+
+/** The name of the model a tapped launch runs on, empty when the card proposed none. */
+function launchedOn(choice: ModelChoice): string {
+	if (choice.model === null) return "";
+	return choice.launchModel.length > 0 ? choice.model.name : choice.model.defaultName;
+}
+
+/**
+ * Asks the proposed model's server for any answer, so a launch on a stopped local server fails before any
+ * work. Empty when it answered or when the launch runs on the default model.
+ */
+async function probeModelServer(choice: ModelChoice): Promise<string> {
+	const model = choice.model;
+	if (model === null || choice.launchModel.length === 0 || model.baseUrl.length === 0) return "";
+	try {
+		const response = await fetch(model.baseUrl, { signal: AbortSignal.timeout(5_000) });
+		await response.body?.cancel();
+		return "";
+	} catch (error) {
+		const cause =
+			error instanceof Error && typeof error.cause === "object" && error.cause !== null && "code" in error.cause
+				? error.cause.code
+				: undefined;
+		return `The server of ${model.name} at ${model.baseUrl} did not answer (${typeof cause === "string" ? cause : String(error)}). Start it, or launch on ${model.defaultName}.`;
+	}
+}
+
 /** Where the branch goes: the user's own repository, a target the user may push to, or the user's fork. */
 type LaunchMode = "own" | "maintainer" | "fork";
 
@@ -2966,6 +3070,7 @@ async function openWorktree(
 	clone: PreparedClone,
 	parent: string,
 	tmuxSession: string,
+	launchModel: string,
 ): Promise<{ ok: true; worktreePath: string; branch: string; tab: string } | { ok: false; error: string }> {
 	const { clonePath, base } = clone;
 	const branch = `upstream/${a.slug}`;
@@ -3011,7 +3116,7 @@ async function openWorktree(
 		worktreePath,
 		`${a.name}\u2191`,
 		tmuxSession,
-		["@upstream/request.md", kickoff],
+		[...(launchModel.length > 0 ? ["--model", launchModel] : []), "@upstream/request.md", kickoff],
 		[`${LAUNCH_ENV}=${launch.id}`],
 	);
 	if (!window.ok) {
@@ -3027,13 +3132,18 @@ async function openWorktree(
  * the branch goes, ensure the clone, cut a worktree off the latest default branch, carry the request in, and
  * open a new omp session in a tmux tab. It writes only to GitHub repositories the user may push to and under `~/github`.
  */
-async function performUpstreamLaunch(a: LaunchArgs, parent: string, tmuxSession: string): Promise<LaunchOutcome> {
+async function performUpstreamLaunch(
+	a: LaunchArgs,
+	parent: string,
+	tmuxSession: string,
+	launchModel: string,
+): Promise<LaunchOutcome> {
 	const resolved = await resolveTarget(a);
 	if (!resolved.ok) return { ok: false, error: resolved.error };
 	const { target } = resolved;
 	const prepared = await prepareClone(a, target);
 	if (!prepared.ok) return { ok: false, error: prepared.error };
-	const opened = await openWorktree(a, target, prepared, parent, tmuxSession);
+	const opened = await openWorktree(a, target, prepared, parent, tmuxSession, launchModel);
 	if (!opened.ok) return { ok: false, error: opened.error };
 	return {
 		ok: true,
@@ -12010,13 +12120,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					: request.kind === "push"
 						? "Not pushing."
 						: "Not opening the PR.";
-		} else if (action === "l") {
+		} else if (action === "l" || (action === "d" && request.kind === "session" && request.model !== null)) {
 			const running = await changeRequest(request, {
 				state: "running",
 				stateAt: Date.now(),
 				launchPid: process.pid,
 				error: "",
-				...(request.kind === "session" ? { created: false } : {}),
+				...(request.kind === "session"
+					? { created: false, launchModel: action === "l" && request.model !== null ? request.model.selector : "" }
+					: {}),
 			});
 			if (running === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
 			else {
@@ -12046,13 +12158,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const prompt = request.document
 			? "The prompt is in the Markdown document above."
 			: `${fence}\n${request.prompt}\n${fence}`;
+		const launched = launchedOn(request);
 		const state =
 			request.state === "done"
-				? `Opened in tmux \`${request.tab}\`.`
+				? `Opened in tmux \`${request.tab}\`${launched ? ` on ${launched}` : ""}.`
 				: request.state === "failed"
 					? `Failed. ${clip(request.error, 400)}`
 					: `State \`${request.state}\`.`;
-		return `🧭 **Fresh session proposal**\n${request.title}\n${location}\n${state}\n\n${prompt}`;
+		const proposed = request.model === null ? "" : `\nProposed model ${request.model.name}. ${request.model.reason}`;
+		return `🧭 **Fresh session proposal**\n${request.title}\n${location}${proposed}\n${state}\n\n${prompt}`;
 	}
 
 	async function runSessionRequest(cfg: Config, running: SessionRequest): Promise<void> {
@@ -12060,6 +12174,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		let promptWritten = false;
 		let tab: string;
 		try {
+			const unreachable = await probeModelServer(request);
+			if (unreachable) throw new Error(unreachable);
 			const refusal = await validateSessionDestination(request);
 			if (refusal) throw new Error(refusal);
 			if (request.worktree !== null) {
@@ -12099,7 +12215,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				request.dir,
 				request.title,
 				request.tmux,
-				[`@${promptPath}`],
+				[...(request.launchModel.length > 0 ? ["--model", request.launchModel] : []), `@${promptPath}`],
 				[],
 				ACTION_REQUEST_TIMEOUT_MS,
 			);
@@ -12114,10 +12230,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			});
 			return;
 		}
-		await settleActionRequest(cfg, request, "done", `Fresh session "${request.title}" opened in tmux \`${tab}\`.`, {
-			tab,
-			error: "",
-		});
+		const launched = launchedOn(request);
+		await settleActionRequest(
+			cfg,
+			request,
+			"done",
+			`Fresh session "${request.title}" opened in tmux \`${tab}\`${launched ? ` on ${launched}` : ""}.`,
+			{
+				tab,
+				error: "",
+			},
+		);
 	}
 
 	async function recoverSessionRequest(cfg: Config, request: SessionRequest): Promise<void> {
@@ -12152,25 +12275,44 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	/** The card's buttons while its request waits on a tap. A running launch shows none until it settles. */
 	function requestButtons(request: RequestCard): InlineButton[][] {
 		const open = request.state === "pending" || request.state === "failed";
-		if (request.kind !== "launch")
-			return [
-				[
-					{
-						text: request.kind === "push" ? "Push" : request.kind === "session" ? "Launch" : "Open the PR",
-						callback_data: `u:${request.id}:l`,
-						style: open ? "success" : undefined,
-						...(!open ? { disabled: {} } : {}),
-					},
-					{ text: "Not yet", callback_data: `u:${request.id}:c`, ...(!open ? { disabled: {} } : {}) },
-				],
-			];
+		const proposed = request.kind === "launch" || request.kind === "session" ? request.model : null;
+		if (request.kind !== "launch") {
+			const closed = !open ? { disabled: {} } : {};
+			const launches: InlineButton[] =
+				proposed === null
+					? [
+							{
+								text: request.kind === "push" ? "Push" : request.kind === "session" ? "Launch" : "Open the PR",
+								callback_data: `u:${request.id}:l`,
+								style: open ? "success" : undefined,
+								...closed,
+							},
+						]
+					: [
+							{
+								text: `Launch on ${proposed.name}`,
+								callback_data: `u:${request.id}:l`,
+								style: open ? "success" : undefined,
+								...closed,
+							},
+							{ text: `Launch on ${proposed.defaultName}`, callback_data: `u:${request.id}:d`, ...closed },
+						];
+			const notYet: InlineButton = { text: "Not yet", callback_data: `u:${request.id}:c`, ...closed };
+			return proposed === null ? [[...launches, notYet]] : [launches, [notYet]];
+		}
 		if (!open) return [];
+		const cancel: InlineButton[] = [
+			{ text: "Cancel", callback_data: `u:${request.id}:c` },
+			{ text: "Upstreaming has already started", callback_data: `u:${request.id}:a` },
+		];
+		if (proposed === null)
+			return [[{ text: "Launch", callback_data: `u:${request.id}:l`, style: "success" }, ...cancel]];
 		return [
 			[
-				{ text: "Launch", callback_data: `u:${request.id}:l`, style: "success" },
-				{ text: "Cancel", callback_data: `u:${request.id}:c` },
-				{ text: "Upstreaming has already started", callback_data: `u:${request.id}:a` },
+				{ text: `Launch on ${proposed.name}`, callback_data: `u:${request.id}:l`, style: "success" },
+				{ text: `Launch on ${proposed.defaultName}`, callback_data: `u:${request.id}:d` },
 			],
+			cancel,
 		];
 	}
 
@@ -12178,15 +12320,19 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	function launchCardBody(request: LaunchRequest): string {
 		const repo = `${request.owner}/${request.name}`;
 		const tab = inTab(tabOf({ tmuxSession: request.tmux, tmuxWindow: request.tmuxWindow }));
+		const launched = launchedOn(request);
+		const on = launched ? ` on ${launched}` : "";
+		const proposedLine =
+			request.model === null ? "" : `\nProposed model ${request.model.name}. ${request.model.reason}`;
 		switch (request.state) {
 			case "pending":
-				return `⬆️ **Upstream launch request**\n${repo} — ${request.problem}\nRequest document \`${request.docPath}\`, requested by ${titleOf(request.requester)}${tab}. Nothing has launched yet.`;
+				return `⬆️ **Upstream launch request**\n${repo} — ${request.problem}\nRequest document \`${request.docPath}\`, requested by ${titleOf(request.requester)}${tab}. Nothing has launched yet.${proposedLine}`;
 			case "launching":
-				return `⬆️ **Upstream launch**\n${repo} — ${request.problem}\nLaunching \`${request.slug}\`${tab}.`;
+				return `⬆️ **Upstream launch**\n${repo} — ${request.problem}\nLaunching \`${request.slug}\`${tab}${on}.`;
 			case "launched":
-				return `✅ **Upstream launched**\n${repo} — ${request.problem}\nBranch \`${request.branch}\` in tmux \`${request.tab}\`.`;
+				return `✅ **Upstream launched**\n${repo} — ${request.problem}\nBranch \`${request.branch}\` in tmux \`${request.tab}\`${on}.`;
 			case "failed":
-				return `❌ **Upstream launch failed**\n${repo} — ${request.problem}\n${clip(request.error, 300)}\nLaunch again, or cancel.`;
+				return `❌ **Upstream launch failed**\n${repo} — ${request.problem}\n${clip(request.error, 300)}\nLaunch again, or cancel.${proposedLine}`;
 			case "cancelled":
 				return `Cancelled. Nothing was launched for ${repo}.`;
 			case "already-started":
@@ -12297,17 +12443,22 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	 * only fires when the launch's own process is dead, so the passed request still names this launch.
 	 */
 	async function runLaunch(cfg: Config, launching: LaunchRequest): Promise<void> {
-		const outcome = await performUpstreamLaunch(
-			{
-				owner: launching.owner,
-				name: launching.name,
-				slug: launching.slug,
-				doc: launching.doc,
-				problem: launching.problem,
-			},
-			launching.requester,
-			launching.tmux,
-		);
+		const unreachable = await probeModelServer(launching);
+		const outcome: LaunchOutcome =
+			unreachable.length > 0
+				? { ok: false, error: unreachable }
+				: await performUpstreamLaunch(
+						{
+							owner: launching.owner,
+							name: launching.name,
+							slug: launching.slug,
+							doc: launching.doc,
+							problem: launching.problem,
+						},
+						launching.requester,
+						launching.tmux,
+						launching.launchModel,
+					);
 		const id = launching.id;
 		if (outcome.ok) {
 			const done: LaunchRequest = {
@@ -12321,7 +12472,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			detach(() => redrawRequestCard(cfg, done), "launch card");
 			tellRequester(
 				done,
-				`The upstream launch for ${done.owner}/${done.name} opened branch \`${outcome.branch}\` in tmux \`${outcome.tab}\`.`,
+				`The upstream launch for ${done.owner}/${done.name} opened branch \`${outcome.branch}\` in tmux \`${outcome.tab}\`${launchedOn(done) ? ` on ${launchedOn(done)}` : ""}.`,
 			);
 		} else {
 			const failed: LaunchRequest = {
@@ -12370,7 +12521,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		const open = request.state === "pending" || request.state === "failed";
-		if (!open || (action !== "l" && action !== "c" && action !== "a")) {
+		const launches = action === "l" || (action === "d" && request.model !== null);
+		if (!open || (!launches && action !== "c" && action !== "a")) {
 			const messageId = callback.message?.message_id;
 			if (typeof messageId === "number") detach(() => stripKeyboard(messageId), "launch card retire");
 			await callTelegram(
@@ -12382,7 +12534,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		const now = Date.now();
-		if (action === "l") {
+		if (launches) {
 			// The state write lands before the launch runs, so a tap queued behind it sees `launching`.
 			const launching: LaunchRequest = {
 				...request,
@@ -12390,6 +12542,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				stateAt: now,
 				launchPid: process.pid,
 				error: "",
+				launchModel: action === "l" && request.model !== null ? request.model.selector : "",
 			};
 			writePrivateJson(REQUESTS_DIR, `${request.id}.json`, launching);
 			detach(() => runLaunch(cfg, launching), "upstream launch");
@@ -13858,8 +14011,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "notify_session",
 		label: "Fresh Session Proposal",
-		description:
-			"Propose a fresh omp session through a Telegram Launch or Not yet card. `action` defaults to `propose`, or use `retract` with the returned `id`. Propose requires a short `title` naming the tab and card, the complete first-message `prompt`, and exactly one of `dir` (an existing directory) or `worktree` with `clone` (a local git repository), `base` (a commit ref) and `branch` (a new branch). Worktrees open under ~/github/<clone basename>.worktrees/<branch with slashes replaced by hyphens>. Long prompts arrive as Markdown documents before the card. Launch rechecks the destination, creates the worktree when requested, and opens omp in the requester's tmux session with the prompt in a private excluded file. Refuses missing fields, invalid destinations or refs, existing branches or target paths, oversized card headers, unavailable Telegram, and replacement of a running proposal. Correct the input or wait for the running result before retrying. Only the requester can retract a pending or failed proposal. Proposals expire after seven days.",
+		description: `Propose a fresh omp session through a Telegram Launch or Not yet card. \`action\` defaults to \`propose\`, or use \`retract\` with the returned \`id\`. Propose requires a short \`title\` naming the tab and card, the complete first-message \`prompt\`, and exactly one of \`dir\` (an existing directory) or \`worktree\` with \`clone\` (a local git repository), \`base\` (a commit ref) and \`branch\` (a new branch). Worktrees open under ~/github/<clone basename>.worktrees/<branch with slashes replaced by hyphens>. Long prompts arrive as Markdown documents before the card. Launch rechecks the destination, creates the worktree when requested, and opens omp in the requester's tmux session with the prompt in a private excluded file. Refuses missing fields, invalid destinations or refs, existing branches or target paths, oversized card headers, unavailable Telegram, and replacement of a running proposal. Correct the input or wait for the running result before retrying. Only the requester can retract a pending or failed proposal. Proposals expire after seven days. ${MODEL_PROPOSAL}`,
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -13869,6 +14021,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			prompt: z.string().optional(),
 			dir: z.string().optional(),
 			worktree: z.object({ clone: z.string(), base: z.string(), branch: z.string() }).optional(),
+			model: z.string().optional(),
+			modelReason: z.string().optional(),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const input = params as {
@@ -13878,6 +14032,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				prompt?: string;
 				dir?: string;
 				worktree?: { clone: string; base: string; branch: string };
+				model?: string;
+				modelReason?: string;
 			};
 			const fail = (message: string) => ({
 				content: [{ type: "text" as const, text: `Error: ${message}` }],
@@ -13917,6 +14073,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					: join(homedir(), "github", `${basename(worktree.clone)}.worktrees`, worktree.branch.replaceAll("/", "-"));
 			const refusal = await validateSessionDestination({ dir: directory, worktree });
 			if (refusal) return fail(refusal);
+			const proposal = proposeModel(ctx, input.model, input.modelReason);
+			if (!proposal.ok) return fail(proposal.error);
 			const matching = () =>
 				allRequests().filter(
 					(request): request is SessionRequest =>
@@ -13937,6 +14095,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				tab: "",
 				document: false,
 				created: false,
+				model: proposal.model,
+				launchModel: "",
 				state: "pending",
 				at: now,
 				stateAt: now,
@@ -14338,8 +14498,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "upstream_launch",
 		label: "Upstream Launch",
-		description:
-			"Request, list and retract upstream fixes through a Telegram card that the poller answers, so this call never blocks. `action` `request` (the default) validates the request, records it and sends the card offering Launch, Cancel and Upstreaming has already started. It returns the request's id at once with nothing launched yet. The decision and the launch's result join your running turn, or wait for your next turn once you have ended it, so end or continue the turn. Call `list` for the repository before requesting, and when another session has already started or requested the same upstream fix, retract your own request with `retract`. `action` `list` reports every request and every started upstream session for `repo`, or for all repositories when it is omitted. `action` `retract` withdraws this session's own request by `id`, which deletes its card. A failed launch keeps Launch and Cancel on its card, so a retry is one tap, and a pending or failed request expires after seven days. Launch uses the target repository when the user can push there, otherwise finds or creates the user's fork by its parent. It preserves existing remotes in `~/github/<name>`, creates a worktree on `upstream/<slug>` from the target's default branch, carries the request document and opens an `omp` session in a `tmux` tab of the requesting session's tmux session with the push remote. It operates under `~/github` and leaves this repository untouched. `repo` names the upstream repository as `owner/name`, `document` is the request path relative to this session's working directory, `problem` is the one-sentence defect shown on the card, and optional `slug` names the branch and worktree, defaulting from `problem`.",
+		description: `Request, list and retract upstream fixes through a Telegram card that the poller answers, so this call never blocks. \`action\` \`request\` (the default) validates the request, records it and sends the card offering Launch, Cancel and Upstreaming has already started. It returns the request's id at once with nothing launched yet. The decision and the launch's result join your running turn, or wait for your next turn once you have ended it, so end or continue the turn. Call \`list\` for the repository before requesting, and when another session has already started or requested the same upstream fix, retract your own request with \`retract\`. \`action\` \`list\` reports every request and every started upstream session for \`repo\`, or for all repositories when it is omitted. \`action\` \`retract\` withdraws this session's own request by \`id\`, which deletes its card. A failed launch keeps Launch and Cancel on its card, so a retry is one tap, and a pending or failed request expires after seven days. Launch uses the target repository when the user can push there, otherwise finds or creates the user's fork by its parent. It preserves existing remotes in \`~/github/<name>\`, creates a worktree on \`upstream/<slug>\` from the target's default branch, carries the request document and opens an \`omp\` session in a \`tmux\` tab of the requesting session's tmux session with the push remote. It operates under \`~/github\` and leaves this repository untouched. \`repo\` names the upstream repository as \`owner/name\`, \`document\` is the request path relative to this session's working directory, \`problem\` is the one-sentence defect shown on the card, and optional \`slug\` names the branch and worktree, defaulting from \`problem\`. ${MODEL_PROPOSAL}`,
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -14349,6 +14508,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			problem: z.string().optional(),
 			slug: z.string().optional(),
 			id: z.string().optional(),
+			model: z.string().optional(),
+			modelReason: z.string().optional(),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const p = params as {
@@ -14358,6 +14519,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				problem?: unknown;
 				slug?: unknown;
 				id?: unknown;
+				model?: unknown;
+				modelReason?: unknown;
 			};
 			const fail = (text: string): { content: { type: "text"; text: string }[]; isError: true } => ({
 				content: [{ type: "text", text: `Error: ${text}` }],
@@ -14438,6 +14601,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const validated = validateLaunchParams(p, ctx.cwd);
 			if (!validated.ok) return fail(validated.error);
 			const { args, docPath } = validated;
+			const proposal = proposeModel(ctx, p.model, p.modelReason);
+			if (!proposal.ok) return fail(proposal.error);
 			const id = randomUUID();
 			const at = Date.now();
 			const tab = tabOf(launchSpec);
@@ -14463,6 +14628,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				branch: "",
 				tab: "",
 				launchPid: 0,
+				model: proposal.model,
+				launchModel: "",
 			};
 			writePrivateJson(REQUESTS_DIR, `${id}.json`, request);
 			saveOwnNode(ctx);
