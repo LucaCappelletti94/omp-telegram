@@ -23751,6 +23751,51 @@ esac
 	);
 	rmSync(psWatches, { recursive: true, force: true });
 
+	// Machine pressure keeps the poller from granting the queued request while the turn ends.
+	setPressure({ cpu: 90 });
+	const psLeases = join(root, "notify-telegram/leases.json");
+	writeFileSync(
+		psLeases,
+		JSON.stringify({
+			granted: [],
+			queue: [
+				{
+					id: "l-0c2c0002abcd",
+					session: psId,
+					command: "cargo test --release",
+					cwd: "/home/dev/work/panestate",
+					requestedAt: Date.now(),
+				},
+			],
+		}),
+	);
+	await freshTurn();
+	await ps.fire("agent_start");
+	await notify("p7lq", {
+		summary: "The tests are queued.",
+		urgency: "green",
+		remaining: ["Agent runs the gates"],
+		effect: "none",
+	});
+	await stopTurn();
+	check(
+		"a green turn end with a queued resource lease sleeps the pane, names the lease and offers no buttons",
+		paneValue("%78") === "sleeping" &&
+			(lastStatus().reply_markup?.inline_keyboard ?? []).flat().length === 0 &&
+			lastStatus().text.includes("l-0c2c0002abcd") &&
+			lastStatus().text.includes("cargo test --release"),
+	);
+	tail = "The tests are queued behind the lease.";
+	await freshTurn();
+	await stopTurn();
+	check(
+		"a fallback turn end with a queued resource lease sleeps the pane and names the lease",
+		paneValue("%78") === "sleeping" && lastStatus().text.includes("l-0c2c0002abcd"),
+	);
+	tail = "";
+	rmSync(psLeases, { force: true });
+	setPressure();
+
 	for (const state of ["pending", "failed"]) {
 		launchCard(state);
 		await freshTurn();
