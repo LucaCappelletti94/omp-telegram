@@ -8491,6 +8491,7 @@ heading("rich status options");
 heading("work a green turn names as next");
 {
 	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	writeConfig({ userName: "Luca" });
 	const nx = spawn("01a06031-0000-0000-0000-000000000000", "/home/dev/work/nextwork");
 	await nx.fire("session_start");
 	const status = (id, params) => nx.tools.get("notify_status").execute(id, params, undefined, undefined, nx.ctx);
@@ -8505,12 +8506,46 @@ heading("work a green turn names as next");
 	);
 	const blank = await status("nx2", { summary: "Done.", urgency: "green", effect: "none", remaining: ["  "] });
 	check("a blank remaining entry is refused", blank.isError === true);
+	const brackets = await status("nx2b", { summary: "Done.", urgency: "green", effect: "none", remaining: ["[]"] });
+	check("a remaining entry holding no word, such as a literal [], is refused", brackets.isError === true);
+	const unvoiced = await status("nx2v", {
+		summary: "Done.",
+		urgency: "green",
+		effect: "none",
+		remaining: ["Run all gates"],
+	});
+	check(
+		"a remaining entry that does not begin with Agent is refused and says how to write it",
+		unvoiced.isError === true &&
+			unvoiced.content[0].text.includes("Run all gates") &&
+			/begin with `Agent`/.test(unvoiced.content[0].text),
+	);
+	await nx.tools.get("session_badge").execute("nxb", { code: "NXWK" }, undefined, undefined, nx.ctx);
+	const other = spawn("01a06032-0000-0000-0000-000000000000", "/home/dev/work/otherwork");
+	await other.fire("session_start");
+	await other.tools.get("session_badge").execute("nxo", { code: "OTHR" }, undefined, undefined, other.ctx);
+	await settle(100);
+	for (const [entry, what] of [
+		["Agent tells NXWK to rerun the tests", "this session's own code"],
+		[`Agent asks ${record(nx.id).tag} to rerun the tests`, "this session's own tag"],
+		["Agent bumps the crate once OTHR lands", "another live session's code"],
+		[`Agent waits for ${record(other.id).emoji} to merge`, "another live session's badge"],
+		["Agent merges after Luca reviews PR #664", "the user"],
+		["Agent waits for the user to send the logs", "the user"],
+	]) {
+		const named = await status("nx2s", { summary: "Done.", urgency: "green", effect: "none", remaining: [entry] });
+		check(
+			`a remaining entry naming ${what} is refused and quotes the entry`,
+			named.isError === true && named.content[0].text.includes(entry),
+		);
+	}
+	await other.fire("session_shutdown");
 
 	const named = await status("nx3", {
 		summary: "Phase 5 merged.",
 		urgency: "green",
 		effect: "none",
-		remaining: ["phase 6"],
+		remaining: ["Agent plans phase 6"],
 	});
 	check("a green status naming next work is recorded", named.isError !== true);
 	await nx.fire("session_stop");
@@ -8518,11 +8553,17 @@ heading("work a green turn names as next");
 	const offer = lastCall("sendMessage").body;
 	const offerButtons = buttonsOf(offer);
 	check(
-		"named next work becomes a start-here option and a new-session option",
+		"a single piece of named next work becomes one button labelled with the entry",
 		offerButtons
 			.filter((b) => b.callback_data?.startsWith("c:"))
 			.map((b) => b.text)
-			.join("|") === "Agent starts phase 6 in this session|Agent proposes a new session for phase 6",
+			.join("|") === "Agent plans phase 6",
+	);
+	check(
+		"named next work carries no repeated description and is explained once",
+		!offer.text.includes("keeping this session's context") &&
+			offer.text.split("next turn").length === 2 &&
+			!offer.text.includes("new session"),
 	);
 	check("named next work offers no Close", !closes(offerButtons) && record(nx.id).closeOffer === null);
 	check("named next work without a question asks what starts next", offer.text.includes("What should start next?"));
@@ -8531,10 +8572,7 @@ heading("work a green turn names as next");
 		JSON.stringify({ kind: "callback", value: `c:${record(nx.id).standing.id}:0`, messageId: 9101 }),
 	);
 	await nx.pump(250);
-	check(
-		"pressing the start-here option steers its label",
-		nx.steers.at(-1)?.text === "Agent starts phase 6 in this session",
-	);
+	check("pressing a named-work button steers its label", nx.steers.at(-1)?.text === "Agent plans phase 6");
 
 	await nx.fire("input");
 	await status("nx4", {
@@ -8543,7 +8581,7 @@ heading("work a green turn names as next");
 		effect: "none",
 		question: "Which first?",
 		options: opts("Agent runs mutation testing", "Agent hunts sibling bugs"),
-		remaining: ["phase 6"],
+		remaining: ["Agent plans phase 6"],
 	});
 	await nx.fire("session_stop");
 	await settle(150);
@@ -8553,8 +8591,7 @@ heading("work a green turn names as next");
 		buttonsOf(mixed)
 			.filter((b) => b.callback_data?.startsWith("c:"))
 			.map((b) => b.text)
-			.join("|") ===
-			"Agent runs mutation testing|Agent hunts sibling bugs|Agent starts phase 6 in this session|Agent proposes a new session for phase 6",
+			.join("|") === "Agent runs mutation testing|Agent hunts sibling bugs|Agent plans phase 6",
 	);
 	check(
 		"an explicit question replaces the default one",
@@ -8566,8 +8603,8 @@ heading("work a green turn names as next");
 		summary: "Phase 5 merged.",
 		urgency: "green",
 		effect: "none",
-		options: opts("One", "Two", "Three"),
-		remaining: ["phase 6", "phase 7"],
+		options: opts("Agent one", "Agent two", "Agent three", "Agent four", "Agent five"),
+		remaining: ["Agent plans phase 6", "Agent plans phase 7"],
 	});
 	check(
 		"named next work that pushes the options past six is refused",
@@ -8593,7 +8630,7 @@ heading("work a green turn names as next");
 	const remainingOnly = await status("nx7", {
 		summary: "Phase 5 is blocked on review.",
 		urgency: "orange",
-		remaining: ["phase 6"],
+		remaining: ["Agent plans phase 6"],
 	});
 	check(
 		"an orange status whose only choices come from remaining work is refused",
@@ -8603,19 +8640,20 @@ heading("work a green turn names as next");
 		summary: "Phase 5 is blocked on review.",
 		urgency: "orange",
 		question: "Should phase 5 wait for the review?",
-		remaining: ["phase 6"],
+		remaining: ["Agent plans phase 6"],
 	});
 	await nx.fire("session_stop");
 	await settle(150);
 	check(
 		"an orange status with its own question turns named next work into options too",
-		buttonsOf(lastCall("sendMessage").body).some((b) => b.text === "Agent proposes a new session for phase 6"),
+		buttonsOf(lastCall("sendMessage").body).some((b) => b.text === "Agent plans phase 6"),
 	);
 	await nx.fire("input");
 	const orange = await status("nx8", { summary: "Reply wanted.", urgency: "orange", question: "Which way?" });
 	check("an orange status needs no remaining list", orange.isError !== true);
 	await nx.fire("session_stop");
 	await settle(150);
+	writeConfig();
 }
 
 heading("aggregated status");
@@ -23687,7 +23725,7 @@ esac
 	await notify("p6r", {
 		summary: "Waiting on the target.",
 		urgency: "green",
-		remaining: ["the follow-up once the target lands"],
+		remaining: ["Agent writes the follow-up once the target lands"],
 		effect: "none",
 	});
 	await stopTurn();
@@ -23703,7 +23741,7 @@ esac
 	await notify("p6m", {
 		summary: "Pick one while waiting.",
 		urgency: "green",
-		remaining: ["the follow-up once the target lands"],
+		remaining: ["Agent writes the follow-up once the target lands"],
 		effect: "none",
 		options: opts("A", "B"),
 	});
@@ -24018,7 +24056,7 @@ esac
 	await notify("p12r", {
 		summary: "The job runs on its own.",
 		urgency: "green",
-		remaining: ["phase 6"],
+		remaining: ["Agent plans phase 6"],
 		effect: "none",
 	});
 	await ps.fire("agent_end", { awaitingAsyncWork: true });
