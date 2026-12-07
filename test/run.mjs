@@ -3353,6 +3353,39 @@ check(
 	blockedAgain.some((r) => r?.decision === "block"),
 );
 
+heading("turn ends on a provider error");
+{
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const failing = spawn("01a04380-0000-7000-8000-000000000000", "/home/dev/work/ratelimit");
+	failing.ctx.sessionManager.getBranch = () => [
+		{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Shall I continue?" }] } },
+	];
+	await failing.fire("session_start");
+	await failing.fire("input");
+	const failed = {
+		role: "assistant",
+		content: [],
+		stopReason: "error",
+		errorMessage: "429 rate_limit_error retry-after-ms=8332000",
+	};
+	let sentBack = 0;
+	// omp starts a fresh run for each blocked stop, so `agent_start` precedes every stop.
+	for (let run = 0; run < 3; run += 1) {
+		await failing.fire("agent_start");
+		await failing.fire("agent_end", { messages: [failed] });
+		const stop = await failing.fire("session_stop", { last_assistant_message: failed, stop_hook_active: run > 0 });
+		if (stop.some((r) => r?.decision === "block")) sentBack += 1;
+	}
+	await settle(150);
+	check("a run that ended on a provider error is never sent back for a status", sentBack === 0);
+	const report = lastCall("sendMessage").body.text;
+	check(
+		"the turn end names the provider error",
+		report.includes("\u{1F534} Turn failed") && report.includes("429 rate_limit_error"),
+	);
+	check("the turn end quotes no earlier answer", !report.includes("Shall I continue?"));
+}
+
 heading("turn ends that wait on a background job");
 const JOB_WAIT = { willContinue: true, awaitingAsyncWork: true };
 {
@@ -23544,6 +23577,19 @@ esac
 	check(
 		"a red turn end marks the pane urgent",
 		paneLogText().includes("set-option -p -t %78 @omp_state urgent") && paneValue("%78") === "urgent",
+	);
+
+	await freshTurn();
+	await ps.fire("session_stop", { last_assistant_message: { role: "assistant", content: [], stopReason: "error" } });
+	await settle(150);
+	check(
+		"a turn end on a provider error marks the pane urgent",
+		paneLogText().includes("set-option -p -t %78 @omp_state urgent") && paneValue("%78") === "urgent",
+	);
+	check(
+		"a provider error without a text still reports the failed turn",
+		lastCall("sendMessage").body.text.includes("\u{1F534} Turn failed") &&
+			lastCall("sendMessage").body.text.includes("The turn stopped on a failed model request."),
 	);
 
 	await freshTurn();

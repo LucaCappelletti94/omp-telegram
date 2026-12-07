@@ -15195,7 +15195,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		// omp titles a session during its first turn, after a badge may already have been chosen.
 		await syncSessionName(ctx, "");
 		// omp stops a turn that waits on a background job without `session_stop`, yet the turn has ended for the user.
-		if (event.awaitingAsyncWork === true) await endTurn(ctx, true);
+		if (event.awaitingAsyncWork === true) await endTurn(ctx, true, null);
 	});
 
 	pi.on("message_update", async (event) => {
@@ -15413,8 +15413,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		);
 	});
 
-	pi.on("session_stop", async (_event, ctx) => {
-		const verdict = await endTurn(ctx, false);
+	pi.on("session_stop", async (event, ctx) => {
+		// A run that ended on a provider error has no model left to answer a request for a status.
+		const last = event.last_assistant_message;
+		const failure = last?.role === "assistant" && last.stopReason === "error" ? (last.errorMessage ?? "") : null;
+		const verdict = await endTurn(ctx, false, failure);
 		const conducted = listTasks(TASKS_DIR).find((task) => task.conductor === sessionId);
 		if (verdict === undefined && conducted?.closing === true)
 			closeAfter = { mono: performance.now(), wall: Date.now() };
@@ -15501,18 +15504,20 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** Queues the final report before allowing a machine shutdown. */
-	async function endTurn(ctx: ExtensionContext, waitsOnJob: boolean) {
-		const verdict = await reportTurn(ctx, waitsOnJob);
+	async function endTurn(ctx: ExtensionContext, waitsOnJob: boolean, failure: string | null) {
+		const verdict = await reportTurn(ctx, waitsOnJob, failure);
 		if (verdict === undefined) windDown(ctx, true);
 		return verdict;
 	}
 
 	/**
 	 * Reports a finished turn to Telegram. A turn that waits on a background job cannot be held back for a
-	 * status and says the session waits on it. Close is offered only on a green end that waits on nothing,
-	 * so a session paused on a job, a session, a pull request, a launch card or a question keeps running.
+	 * status and says the session waits on it. Neither can a run that ended on a provider error, whose text
+	 * `failure` carries, since blocking its stop makes omp send the failed request again. Close is offered
+	 * only on a green end that waits on nothing, so a session paused on a job, a session, a pull request, a
+	 * launch card or a question keeps running.
 	 */
-	async function reportTurn(ctx: ExtensionContext, waitsOnJob: boolean) {
+	async function reportTurn(ctx: ExtensionContext, waitsOnJob: boolean, failure: string | null) {
 		waitingOnJob = waitsOnJob;
 		parkedWaits = [];
 		turnActive = false;
@@ -15655,7 +15660,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 
-		if (!statusBlockUsed && !waitsOnJob && activeShutdownPlan() === null) {
+		if (failure === null && !statusBlockUsed && !waitsOnJob && activeShutdownPlan() === null) {
 			statusBlockUsed = true;
 			if (pendingAsk === null && /\?\s*$/.test(lastAssistantTail(ctx))) {
 				return { decision: "block" as const, reason: QUESTION_STOP_REASON };
@@ -15667,22 +15672,27 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			};
 		}
 
-		const tail = lastAssistantTail(ctx);
+		// The last text in the branch predates a failed request, so it is no answer to report.
+		const tail = failure === null ? lastAssistantTail(ctx) : "";
 		const wantsReply = /\?\s*$/.test(tail);
 		if (!waitsOnJob) {
-			const state = endTurnPaneState(null, false, wantsReply || open, false, waits.length > 0);
+			const urgency = failure === null ? null : "red";
+			const state = endTurnPaneState(urgency, false, wantsReply || open, false, waits.length > 0);
 			setPaneState(state);
 			park(state, waits);
 		}
-		const title = wantsReply ? "\u{1F7E0} Reply wanted" : "\u{1F7E2} Turn finished";
+		const title =
+			failure !== null ? "\u{1F534} Turn failed" : wantsReply ? "\u{1F7E0} Reply wanted" : "\u{1F7E2} Turn finished";
 		const tailBody =
-			tail.length === 0
-				? "Awaiting your next instruction."
-				: tail.length <= 600
-					? tail
-					: wantsReply
-						? `...${clipEnd(tail, 600)}`
-						: `${clip(tail, 600)}...`;
+			failure !== null
+				? `The turn stopped on a failed model request.\n\n${clip(failure, PREVIEW_MAX)}`.trimEnd()
+				: tail.length === 0
+					? "Awaiting your next instruction."
+					: tail.length <= 600
+						? tail
+						: wantsReply
+							? `...${clipEnd(tail, 600)}`
+							: `${clip(tail, 600)}...`;
 		const lines = waitLines(waitsOnJob, waits);
 		const body = [tailBody, ...lines].join("\n\n");
 		const generation = redPinGeneration;
