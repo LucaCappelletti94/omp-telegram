@@ -73,6 +73,7 @@ import {
 	type Machine,
 	moveSessions,
 	parseLeases,
+	type Queued,
 	settle,
 	unwrapLeased,
 	wrapLeased,
@@ -304,9 +305,14 @@ function namesList(names: readonly string[]): string {
 	return names.length === 1 ? (names[0] as string) : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }
 
-/** The lines closing a turn-end message whose session still waits on a background job or on the named waits. */
-function waitLines(waitsOnJob: boolean, waits: readonly string[]): string[] {
+/** The lines closing a turn-end message whose session still waits on a background job, a resource lease or the named waits. */
+function waitLines(waitsOnJob: boolean, lease: Queued | null, waits: readonly string[]): string[] {
 	const lines = waitsOnJob ? ["\u23F3 This session waits on a background job and wakes when it finishes."] : [];
+	if (lease !== null) {
+		lines.push(
+			`\u23F3 This session waits on resource lease ${lease.id} for \`${clip(lease.command, 200)}\` and wakes when it is granted.`,
+		);
+	}
 	if (waits.length === 0) return lines;
 	return [...lines, `\u23F3 Still waiting on ${namesList(waits)}.`];
 }
@@ -15526,7 +15532,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		// A question an earlier turn left open still waits on the user, whatever this turn ends with.
 		const open = questionOpen();
 		const waits = pendingWaits();
-		if (turnSummary !== null) turnSummary = presentedStatus(turnSummary, waitsOnJob || waits.length > 0);
+		const lease =
+			parseLeases(readJsonFile(join(STATE_DIR, "leases.json"))).queue.find((entry) => entry.session === sessionId) ??
+			null;
+		if (turnSummary !== null) {
+			turnSummary = presentedStatus(turnSummary, waitsOnJob || lease !== null || waits.length > 0);
+		}
 		// A turn that ends while a background job runs sleeps on it unless it asked for something.
 		if (waitsOnJob) {
 			const summary = turnSummary;
@@ -15566,7 +15577,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const asksQuestion = turnSummary.options === undefined && turnSummary.question !== undefined;
 			const asks =
 				turnSummary.urgency !== "green" || turnSummary.question !== undefined || turnSummary.options !== undefined;
-			const lines = waitLines(waitsOnJob, waits);
+			const lines = waitLines(waitsOnJob, lease, waits);
 			const recorded =
 				lines.length > 0 ? { ...turnSummary, text: [turnSummary.text, ...lines].join("\n\n") } : turnSummary;
 			if (!waitsOnJob) {
@@ -15574,7 +15585,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					recorded.urgency,
 					recorded.options !== undefined,
 					asksQuestion || open,
-					false,
+					lease !== null,
 					waits.length > 0,
 				);
 				setPaneState(state);
@@ -15596,7 +15607,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			turnSummary = null;
 			// The record keeps the headline only: `/status` lists it beside every other session.
 			lastSummary = clip(recorded.text.split("\n")[0]?.trim() ?? "", STATUS_SUMMARY_MAX);
-			const offersClose = recorded.urgency === "green" && !waitsOnJob && waits.length === 0 && !asksQuestion && !open;
+			const offersClose =
+				recorded.urgency === "green" && !waitsOnJob && lease === null && waits.length === 0 && !asksQuestion && !open;
 			lastSummaryAt = Date.now();
 			if (recorded.options === undefined) {
 				const closeGeneration = closeOfferGeneration;
@@ -15677,7 +15689,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const wantsReply = /\?\s*$/.test(tail);
 		if (!waitsOnJob) {
 			const urgency = failure === null ? null : "red";
-			const state = endTurnPaneState(urgency, false, wantsReply || open, false, waits.length > 0);
+			const state = endTurnPaneState(urgency, false, wantsReply || open, lease !== null, waits.length > 0);
 			setPaneState(state);
 			park(state, waits);
 		}
@@ -15693,7 +15705,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						: wantsReply
 							? `...${clipEnd(tail, 600)}`
 							: `${clip(tail, 600)}...`;
-		const lines = waitLines(waitsOnJob, waits);
+		const lines = waitLines(waitsOnJob, lease, waits);
 		const body = [tailBody, ...lines].join("\n\n");
 		const generation = redPinGeneration;
 		detachTurnEnd(
