@@ -995,6 +995,11 @@ interface ReactionTransaction extends Partial<InboxEntry> {
 	feedback: Record<string, unknown>;
 }
 
+/** The fields that send a Telegram message as a reply, kept when the original is gone. */
+interface ReplyThread {
+	reply_parameters?: { message_id: number; allow_sending_without_reply: true };
+}
+
 interface IncomingFile {
 	kind: "photo" | "voice" | "audio" | "document";
 	fileId: string;
@@ -3328,6 +3333,26 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	let typingSentAt = 0;
 	/** When a delivered Telegram entry reached the agent; 0 once the turn carrying its answer ended. */
 	let replyOwedAt = 0;
+	/** The Telegram message the current turn answers, which every message the session sends in that turn replies to. */
+	let answering: number | null = null;
+	/** The reply fields that thread a send under the message the turn answers, or none. */
+	const thread = (): ReplyThread =>
+		answering === null ? {} : { reply_parameters: { message_id: answering, allow_sending_without_reply: true } };
+	/** `thread` for a multipart upload, whose fields are strings. */
+	const uploadThread = (): { reply_parameters?: string } =>
+		answering === null
+			? {}
+			: { reply_parameters: JSON.stringify({ message_id: answering, allow_sending_without_reply: true }) };
+	/** A turn end threads its message under what the turn answered, and the next turn answers nothing until told. */
+	const takeThread = (): ReplyThread => {
+		const taken = thread();
+		answering = null;
+		return taken;
+	};
+	/** A message from the user that reached the agent becomes what the turn answers. */
+	const answer = (messageId: number | undefined): void => {
+		if (isTelegramMessageId(messageId)) answering = messageId;
+	};
 	/** Highest hop of an agent message delivered here since the last user input, or null. */
 	let chainHop: number | null = null;
 	/** Session messages the user is waiting on right now, so typing is claimed only while one is out. */
@@ -7263,12 +7288,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		if (!showing()) return;
+		const replyThread = thread();
 		const sent = await deliverUntilTaken(
 			(onRefused) =>
 				sendOrEdit(
 					cfg,
 					"sendMessage",
-					{ chat_id: cfg.chatId, reply_markup: markup },
+					{ ...replyThread, chat_id: cfg.chatId, reply_markup: markup },
 					body,
 					"",
 					"question",
@@ -7397,7 +7423,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		recorded: TurnStatus,
 		quiet: boolean,
 		pinGeneration: number,
-		keep = "",
+		replyThread: ReplyThread,
+		keep: string,
 	): Promise<void> {
 		if (config === null || recorded.options === undefined) return;
 		const superseded = standingQuestion;
@@ -7439,6 +7466,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				sendStructured(
 					cfg,
 					{
+						...replyThread,
 						chat_id: cfg.chatId,
 						reply_markup: { inline_keyboard: keyboard, force_reply: true },
 						...urgencyExtras(recorded, quiet),
@@ -7922,6 +7950,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						}
 						if (label !== undefined) {
 							pi.sendUserMessage(label);
+							answer(entry.messageId);
 							replyOwedAt = Date.now();
 						}
 					} else {
@@ -7931,6 +7960,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				}
 				if (entry.kind === "callback") {
 					if (ask !== null) {
+						answer(entry.messageId);
 						applyCallback(ask, entry.value);
 						replyOwedAt = Date.now();
 					} else {
@@ -7970,6 +8000,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						const reference = replyReference(entry);
 						pi.sendUserMessage(reference === null ? sent : [reference, { type: "text", text: sent }]);
 					}
+					answer(entry.messageId);
 					replyOwedAt = Date.now();
 					ackDelivered(entry.messageId);
 					continue;
@@ -7983,6 +8014,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						focusTmuxWindow();
 						ask.custom[ask.index] = entry.value;
 						ask.selected[ask.index] = new Set<string>();
+						answer(entry.messageId);
 						advance(ask);
 						rmSync(processing, { force: true });
 						replyOwedAt = Date.now();
@@ -8001,6 +8033,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					focusTmuxWindow();
 					pi.sendUserMessage(entry.value);
 					rmSync(processing, { force: true });
+					answer(entry.messageId);
 					replyOwedAt = Date.now();
 					continue;
 				}
@@ -8010,6 +8043,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (ask !== null) {
 					ask.custom[ask.index] = entry.value;
 					ask.selected[ask.index] = new Set<string>();
+					answer(entry.messageId);
 					advance(ask);
 					replyOwedAt = Date.now();
 					continue;
@@ -8017,6 +8051,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				answerFromTelegram(owner, entry.replyTo);
 				const reference = replyReference(entry);
 				pi.sendUserMessage(reference === null ? entry.value : [reference, { type: "text", text: entry.value }]);
+				answer(entry.messageId);
 				replyOwedAt = Date.now();
 				ackDelivered(entry.messageId);
 			}
@@ -13302,7 +13337,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			let accepted = await uploadTelegram<TelegramMessage>(
 				cfg,
 				photoFallback === undefined ? "sendDocument" : "sendPhoto",
-				{ chat_id: cfg.chatId, caption, [kind]: "attach://f0" },
+				{ ...uploadThread(), chat_id: cfg.chatId, caption, [kind]: "attach://f0" },
 				[{ field: "f0", name: file.name, data: file.data }],
 			);
 			if (accepted === null && photoFallback !== undefined) {
@@ -13311,7 +13346,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				accepted = await uploadTelegram<TelegramMessage>(
 					cfg,
 					"sendDocument",
-					{ chat_id: cfg.chatId, caption, document: "attach://f0" },
+					{ ...uploadThread(), chat_id: cfg.chatId, caption, document: "attach://f0" },
 					[{ field: "f0", name: photoFallback.name, data: file.data }],
 				);
 			}
@@ -13424,7 +13459,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					const accepted = await uploadTelegram<TelegramMessage[]>(
 						cfg,
 						"sendMediaGroup",
-						{ ...base, media: JSON.stringify(media) },
+						{ ...uploadThread(), ...base, media: JSON.stringify(media) },
 						loaded.map((file, index) => ({
 							field: `f${index}`,
 							name: names[index] ?? file.original,
@@ -13856,7 +13891,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				isError: true,
 			};
 		}
-		const sent = await sendOrEdit(config, "sendMessage", { chat_id: config.chatId }, plain, "", "snippet");
+		const sent = await sendOrEdit(config, "sendMessage", { ...thread(), chat_id: config.chatId }, plain, "", "snippet");
 		if (sent === null) {
 			return {
 				content: [{ type: "text", text: `Error: Telegram rejected the snippet.${throttleNote()}${outageNote()}` }],
@@ -14130,6 +14165,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				cfg,
 				"sendMessage",
 				{
+					...thread(),
 					chat_id: cfg.chatId,
 					text: toTelegramHtml(requestText(request)),
 					parse_mode: "HTML",
@@ -14282,7 +14318,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const document = await uploadTelegram(
 					cfg,
 					"sendDocument",
-					{ chat_id: cfg.chatId, caption: `Fresh session prompt for ${title}` },
+					{ ...uploadThread(), chat_id: cfg.chatId, caption: `Fresh session prompt for ${title}` },
 					[{ field: "document", name: `session-${request.id}.md`, data: Buffer.from(prompt) }],
 				);
 				if (document === null) {
@@ -14294,6 +14330,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				cfg,
 				"sendMessage",
 				{
+					...thread(),
 					chat_id: cfg.chatId,
 					text: toTelegramHtml(requestText(request)),
 					parse_mode: "HTML",
@@ -14436,12 +14473,19 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const document = await uploadTelegram(
 					config,
 					"sendDocument",
-					{ chat_id: config.chatId, caption: `Issue draft for ${repo}` },
+					{ ...uploadThread(), chat_id: config.chatId, caption: `Issue draft for ${repo}` },
 					[{ field: "document", name: `issue-${randomUUID()}.md`, data: Buffer.from(content) }],
 				);
 				if (document === null) return fail("Telegram could not send the draft. Check the bot connection and retry.");
 			}
-			const sent = await sendOrEdit(config, "sendMessage", { chat_id: config.chatId }, message, "", "snippet");
+			const sent = await sendOrEdit(
+				config,
+				"sendMessage",
+				{ ...thread(), chat_id: config.chatId },
+				message,
+				"",
+				"snippet",
+			);
 			if (sent === null) return fail("Telegram could not send the issue draft. Check the bot connection and retry.");
 			lastNotifiedAt = Date.now();
 			writeSessionRecord(ctx);
@@ -14600,7 +14644,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const document = await uploadTelegram(
 					cfg,
 					"sendDocument",
-					{ chat_id: cfg.chatId, caption: `PR body for ${repo}` },
+					{ ...uploadThread(), chat_id: cfg.chatId, caption: `PR body for ${repo}` },
 					[{ field: "document", name: `pr-${request.id}.md`, data: Buffer.from(body) }],
 				);
 				if (document === null) {
@@ -14612,6 +14656,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				cfg,
 				"sendMessage",
 				{
+					...thread(),
 					chat_id: cfg.chatId,
 					text: toTelegramHtml(requestText(request)),
 					parse_mode: "HTML",
@@ -14785,6 +14830,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				cfg,
 				"sendMessage",
 				{
+					...thread(),
 					chat_id: cfg.chatId,
 					text: toTelegramHtml(fitToTelegram(requestText(request), "")),
 					parse_mode: "HTML",
@@ -15222,7 +15268,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		retireLeftRecords();
 	}
 
-	pi.on("input", async (_event, ctx) => {
+	pi.on("input", async (event, ctx) => {
+		// What the user typed at the terminal is what the turn answers now, and it has no Telegram message.
+		if (event.source !== "extension") answering = null;
 		clearPaneState();
 		parkedWaits = [];
 		turnSummary = null;
@@ -15632,6 +15680,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// Nothing left to do after a crash is not news. Only a request to continue reaches Telegram.
 			if (turnSummary === null || turnSummary.urgency === "green") {
 				turnSummary = null;
+				answering = null;
 				return;
 			}
 		}
@@ -15645,10 +15694,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				detach(() => reviewTurn(headline), "focus review");
 			}
 		}
-		if (config === null || !config.notifyOnTurnEnd) return;
+		if (config === null || !config.notifyOnTurnEnd) {
+			answering = null;
+			return;
+		}
 		const quiet = Date.now() - lastLocalInput < config.quietSeconds * 1000;
 
 		if (turnSummary !== null) {
+			const replyThread = takeThread();
 			const heads = {
 				green: "\u{1F7E2} Turn finished",
 				orange: "\u{1F7E0} Reply wanted",
@@ -15693,7 +15746,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			lastSummaryAt = Date.now();
 			if (recorded.options === undefined) {
 				const closeGeneration = closeOfferGeneration;
-				const extra: Record<string, unknown> = { ...urgencyExtras(recorded, quiet) };
+				const extra: Record<string, unknown> = { ...replyThread, ...urgencyExtras(recorded, quiet) };
 				if (offersClose) extra.reply_markup = { inline_keyboard: closeSessionButtons() };
 				// With no buttons the question would otherwise vanish, and a plain reply answers it fine.
 				const body = recorded.question === undefined ? recorded.text : `${recorded.text}\n\n${recorded.question}`;
@@ -15745,9 +15798,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			}
 			detachTurnEnd(
 				() =>
-					sendStandingQuestion(ctx, heads[recorded.urgency], recorded, quiet, pinGeneration, usageFooter()).finally(
-						sendEnded,
-					),
+					sendStandingQuestion(
+						ctx,
+						heads[recorded.urgency],
+						recorded,
+						quiet,
+						pinGeneration,
+						replyThread,
+						usageFooter(),
+					).finally(sendEnded),
 				"turn-end question",
 			);
 			return;
@@ -15765,6 +15824,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			};
 		}
 
+		const replyThread = takeThread();
 		const tail = lastAssistantTail(ctx);
 		const wantsReply = /\?\s*$/.test(tail);
 		if (!waitsOnJob) {
@@ -15793,7 +15853,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							"status",
 							title,
 							body,
-							quiet ? { disable_notification: true } : {},
+							{ ...replyThread, ...(quiet ? { disable_notification: true } : {}) },
 							usageFooter(),
 							undefined,
 							undefined,
@@ -15817,16 +15877,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			resolution: null,
 		};
 		approvalNotice = notice;
-		const work = notify(ctx, "approval", "\u{1F534} Approval needed", `${tool} is waiting for approval.`).then(
-			(sent) => {
-				notice.messageId = typeof sent?.message_id === "number" ? sent.message_id : null;
-				if (notice.messageId === null && notice.resolution !== null && approvalNotice === notice) {
-					approvalNotice = null;
-					return;
-				}
-				finishApprovalNotice(ctx, notice);
-			},
-		);
+		const work = notify(ctx, "approval", "\u{1F534} Approval needed", `${tool} is waiting for approval.`, {
+			...thread(),
+		}).then((sent) => {
+			notice.messageId = typeof sent?.message_id === "number" ? sent.message_id : null;
+			if (notice.messageId === null && notice.resolution !== null && approvalNotice === notice) {
+				approvalNotice = null;
+				return;
+			}
+			finishApprovalNotice(ctx, notice);
+		});
 		detach(() => work, "approval notice");
 	});
 

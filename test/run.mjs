@@ -9048,6 +9048,118 @@ heading("replies reach an idle session");
 	check("a service message is recorded for reply routing", record(ir.id).recent.includes(statusMessage));
 }
 
+heading("turn messages reply to the message they answer");
+{
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const rt = spawn("01a06081-0000-0000-0000-000000000000", "/home/dev/work/replythread");
+	await rt.fire("session_start");
+	const threadOf = (call) =>
+		typeof call?.body?.reply_parameters === "string"
+			? JSON.parse(call.body.reply_parameters)
+			: call?.body?.reply_parameters;
+	const threads = (call, messageId) =>
+		threadOf(call)?.message_id === messageId && threadOf(call)?.allow_sending_without_reply === true;
+	const endTurn = async (callId, extra = {}) => {
+		await rt.fire("agent_end");
+		await rt.tools
+			.get("notify_status")
+			.execute(
+				callId,
+				{ summary: "Done here.", urgency: "green", remaining: [], effect: "none", ...extra },
+				undefined,
+				undefined,
+				rt.ctx,
+			);
+		await rt.fire("session_stop");
+		await settle(150);
+	};
+
+	writeFileSync(
+		join(inboxOf(rt.id), "1.json"),
+		JSON.stringify({ kind: "text", value: "how is it going?", messageId: 960 }),
+	);
+	await rt.pump(250);
+	check("the message reaches the agent", steerText(rt.steers.at(-1)) === "how is it going?");
+	await rt.fire("agent_start");
+	await rt.tools
+		.get("notify_snippet")
+		.execute("rt-snippet", { purpose: "a command", text: "cargo test" }, undefined, undefined, rt.ctx);
+	check("a snippet sent during the turn replies to the message", threads(lastCall("sendMessage"), 960));
+	const shot = join(root, "reply-thread.png");
+	writeFileSync(shot, "png-bytes");
+	await rt.tools.get("notify_file").execute("rt-file", { paths: [shot] }, undefined, undefined, rt.ctx);
+	check("a file sent during the turn replies to the message", threads(lastCall("sendPhoto"), 960));
+	await endTurn("rt1");
+	check("the turn-end summary replies to the message", threads(lastCall("sendMessage"), 960));
+
+	await rt.fire("agent_start");
+	await endTurn("rt2");
+	check("a turn started by an automatic wake replies to nothing", threadOf(lastCall("sendMessage")) === undefined);
+
+	writeFileSync(
+		join(inboxOf(rt.id), "2.json"),
+		JSON.stringify({ kind: "text", value: "and the docs?", messageId: 961 }),
+	);
+	await rt.pump(250);
+	await rt.fire("input", { source: "interactive", text: "never mind, run the lints" });
+	await rt.fire("agent_start");
+	await endTurn("rt3");
+	check("terminal input leaves the turn replying to nothing", threadOf(lastCall("sendMessage")) === undefined);
+
+	writeFileSync(join(inboxOf(rt.id), "3.json"), JSON.stringify({ kind: "text", value: "which way?", messageId: 962 }));
+	await rt.pump(250);
+	await rt.fire("agent_start");
+	await endTurn("rt4", {
+		urgency: "orange",
+		question: "Which way?",
+		options: opts("Left", "Right"),
+		remaining: undefined,
+		effect: undefined,
+	});
+	const card = lastCall("sendMessage");
+	check("a turn-end choice card replies to the message", threads(card, 962));
+	writeFileSync(
+		join(inboxOf(rt.id), "4.json"),
+		JSON.stringify({
+			kind: "callback",
+			value: card.body.reply_markup.inline_keyboard[0][0].callback_data,
+			messageId: card.result.message_id,
+		}),
+	);
+	await rt.pump(250);
+	check("the tap reaches the agent", steerText(rt.steers.at(-1)) === "Left");
+	await rt.fire("agent_start");
+	await endTurn("rt5");
+	check("the turn a tap starts replies to the tapped card", threads(lastCall("sendMessage"), card.result.message_id));
+
+	writeFileSync(join(inboxOf(rt.id), "5.json"), JSON.stringify({ kind: "text", value: "quick one", messageId: 963 }));
+	await rt.pump(250);
+	await rt.fire("agent_start");
+	await rt.fire("agent_end");
+	await rt.fire("session_stop");
+	await settle(150);
+	check(
+		"a turn end sent after the missing-status block still replies to the message",
+		threads(lastCall("sendMessage"), 963),
+	);
+
+	writeFileSync(join(inboxOf(rt.id), "6.json"), JSON.stringify({ kind: "text", value: "pick one", messageId: 964 }));
+	await rt.pump(250);
+	await rt.fire("agent_start");
+	const askState = {};
+	const asking = rt.tools
+		.get("ask")
+		.execute("rt-ask", singleQuestion, undefined, undefined, stubbornCtx(rt.ctx, askState));
+	await settle(150);
+	check("an ask card sent during the turn replies to the message", threads(lastCall("sendMessage"), 964));
+	writeFileSync(join(inboxOf(rt.id), "7.json"), JSON.stringify({ kind: "text", value: "SQLite", messageId: 965 }));
+	await rt.pump(250);
+	await asking;
+	await endTurn("rt6");
+	check("the turn-end summary replies to the answer the ask took", threads(lastCall("sendMessage"), 965));
+	await rt.fire("session_shutdown");
+}
+
 heading("a bad options list costs a retry, never the notification");
 {
 	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });

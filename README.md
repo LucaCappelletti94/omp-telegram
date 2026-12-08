@@ -40,6 +40,7 @@ Setting `completion.notify` and `ask.notify` to `"off"` in `config.yml` stops om
 ## Answering
 
 - Tap a button, reply to a session's message, or send a bare message to the last session that notified you; while a question is open, any text to that session answers it.
+- Every message a session sends in a turn replies to your last message, file or tapped card that reached its agent in that turn, so each answer sits under what it answers. A turn started at the terminal or by an automatic wake replies to nothing.
 - Photos reach the agent as images; voice notes, audio files, and documents are saved to disk and handed over as file paths.
 - Files are named `<UTC stamp>__<kind>__<session>__<original name>`, incoming ones carrying the Telegram update id; a photo repeats the name in its caption because Telegram drops photo filenames.
 - The chat shows a typing status while the session works your answer and an upload status while a file goes up. Delivered messages get a thumbs-up reaction. An open question stays open, buttons and pin included, until you answer it or a newer question replaces it, so a turn woken by a lease grant, a pull request or another session leaves it standing. Red statuses are unpinned when answered, superseded, or closed, with failed cleanup retried across session restarts, and `/hidequestions` clears open question buttons.
