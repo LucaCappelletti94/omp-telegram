@@ -9106,6 +9106,17 @@ heading("turn messages reply to the message they answer");
 	await endTurn("rt3");
 	check("terminal input leaves the turn replying to nothing", threadOf(lastCall("sendMessage")) === undefined);
 
+	writeFileSync(
+		join(inboxOf(rt.id), "8.json"),
+		JSON.stringify({ kind: "text", value: "and the tests?", messageId: 966 }),
+	);
+	await rt.pump(250);
+	// omp raises `input` for what an extension sends too, as for the message just delivered.
+	await rt.fire("input", { source: "extension", text: "and the tests?" });
+	await rt.fire("agent_start");
+	await endTurn("rt3e");
+	check("input an extension sends keeps the turn replying to the message", threads(lastCall("sendMessage"), 966));
+
 	writeFileSync(join(inboxOf(rt.id), "3.json"), JSON.stringify({ kind: "text", value: "which way?", messageId: 962 }));
 	await rt.pump(250);
 	await rt.fire("agent_start");

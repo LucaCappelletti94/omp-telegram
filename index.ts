@@ -15877,16 +15877,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			resolution: null,
 		};
 		approvalNotice = notice;
-		const work = notify(ctx, "approval", "\u{1F534} Approval needed", `${tool} is waiting for approval.`, {
-			...thread(),
-		}).then((sent) => {
-			notice.messageId = typeof sent?.message_id === "number" ? sent.message_id : null;
-			if (notice.messageId === null && notice.resolution !== null && approvalNotice === notice) {
-				approvalNotice = null;
-				return;
-			}
-			finishApprovalNotice(ctx, notice);
-		});
+		const reply = { ...thread() };
+		const work = notify(ctx, "approval", "\u{1F534} Approval needed", `${tool} is waiting for approval.`, reply).then(
+			(sent) => {
+				notice.messageId = typeof sent?.message_id === "number" ? sent.message_id : null;
+				if (notice.messageId === null && notice.resolution !== null && approvalNotice === notice) {
+					approvalNotice = null;
+					return;
+				}
+				finishApprovalNotice(ctx, notice);
+			},
+		);
 		detach(() => work, "approval notice");
 	});
 
