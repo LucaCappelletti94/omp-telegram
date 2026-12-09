@@ -51,7 +51,7 @@ Setting `completion.notify` and `ask.notify` to `"off"` in `config.yml` stops om
 - `notify_review` saves a verdict and required changes in ignored `reviews/pr-N.md` files and delivers each review as a copyable `md` block or a document.
 - Agents use `notify_message` to list their sent message IDs, edit text or file captions, and delete messages. Edits keep the session head and buttons. Active `ask` messages must be answered or cancelled before editing or deletion.
 - `notify_pr` sends a vetted PR proposal with its pushed commit, template, labels and prepared creation link. Open the PR rechecks the head, opens the stored text and watches the result. Not yet declines, and an oversized body arrives as a Markdown document.
-- `notify_push` proposes the recorded branch commit with its commit list and force-push warning. Push rechecks the remote and uses a lease for force pushes. Not yet declines.
+- `notify_push` proposes the recorded commit of a named branch in a named worktree, listing the commits it adds and, for a force push, the commits it removes. It refuses the remote default branch and pushes that add no commits. Push rechecks the remote and uses a lease for force pushes. Not yet declines.
 - `notify_session` proposes a fresh session in an existing directory or a new worktree. Launch opens the prompt in the requester's `tmux` session, and Not yet declines.
 - `notify_issue` validates repository templates, form fields and labels, then sends a prepared issue link and copyable draft for you to open.
 - While a turn runs, the answer streams into an ephemeral draft bubble with the same head and the tool activity.
