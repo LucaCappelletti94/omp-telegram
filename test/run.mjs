@@ -12534,7 +12534,13 @@ heading("notify_push");
 	const invoke = (params = {}) =>
 		requester.tools
 			.get("notify_push")
-			.execute("push", { next: "Review the pushed change", ...params }, undefined, undefined, requester.ctx);
+			.execute(
+				"push",
+				{ next: "Review the pushed change", worktree: directory, branch: "feature", ...params },
+				undefined,
+				undefined,
+				requester.ctx,
+			);
 	const requests = join(root, "notify-telegram/graph/requests");
 	const requestOf = (id) => JSON.parse(readFileSync(join(requests, `${id}.json`), "utf8"));
 	let sequence = 8_000_000;
@@ -12560,6 +12566,9 @@ heading("notify_push");
 		{ remote: "bad remote" },
 		{ remote: "-origin" },
 		{ action: "retract", id: "missing" },
+		{ branch: "" },
+		{ worktree: "" },
+		{ worktree: "push-worktree" },
 	]) {
 		const refused = await invoke(params);
 		check(
@@ -12571,10 +12580,10 @@ heading("notify_push");
 	await outside.fire("session_start");
 	const bareResult = await outside.tools
 		.get("notify_push")
-		.execute("bare", { next: "Review" }, undefined, undefined, outside.ctx);
+		.execute("bare", { next: "Review", worktree: bare, branch: "main" }, undefined, undefined, outside.ctx);
 	check(
 		"bare repository refusal asks for a worktree",
-		bareResult.isError && bareResult.content[0].text.includes("Run from a git worktree"),
+		bareResult.isError && bareResult.content[0].text.includes("Pass a git worktree"),
 	);
 	await outside.fire("session_shutdown");
 	unlinkSync(join(root, "notify-telegram.json"));
@@ -12582,13 +12591,21 @@ heading("notify_push");
 	await unpaired.fire("session_start");
 	const unpairedResult = await unpaired.tools
 		.get("notify_push")
-		.execute("unpaired", { next: "Review" }, undefined, undefined, unpaired.ctx);
+		.execute("unpaired", { next: "Review", worktree: directory, branch: "main" }, undefined, undefined, unpaired.ctx);
 	check(
 		"unpaired push asks to pair Telegram",
 		unpairedResult.isError && unpairedResult.content[0].text.includes("Pair Telegram"),
 	);
 	await unpaired.fire("session_shutdown");
 	writeConfig({ github: { ownOwners: ["account"] } });
+	const defaultTarget = await invoke({ branch: "main" });
+	check(
+		"fast-forward to the remote default branch is refused",
+		defaultTarget.isError && defaultTarget.content[0].text.includes("main is the remote default branch"),
+	);
+	git("-C", directory, "push", "origin", "main");
+	git("-C", directory, "checkout", "-b", "feature");
+	git("-C", directory, "commit", "--allow-empty", "-m", "Feature");
 	check(
 		"oversized push card asks for shorter input",
 		(await invoke({ next: "x".repeat(5000) })).content[0].text.includes("Shorten next or branch"),
@@ -12611,24 +12628,50 @@ heading("notify_push");
 	);
 	await tap(proposed.details.id);
 	check(
-		"fast-forward proposal pushes the recorded commit",
-		requestOf(proposed.details.id).state === "done" &&
-			git("--git-dir", bare, "rev-parse", "main") === requestOf(proposed.details.id).sha,
-	);
-	check("nothing to push is refused", (await invoke()).isError === true);
-	git("-C", directory, "checkout", "-b", "feature");
-	git("-C", directory, "commit", "--allow-empty", "-m", "Feature");
-	const fresh = await invoke();
-	await tap(fresh.details.id);
-	check(
 		"new branch proposal pushes to the bare remote",
-		requestOf(fresh.details.id).state === "done" &&
-			git("--git-dir", bare, "rev-parse", "feature") === requestOf(fresh.details.id).sha,
+		requestOf(proposed.details.id).state === "done" &&
+			git("--git-dir", bare, "rev-parse", "feature") === requestOf(proposed.details.id).sha,
+	);
+	const nothing = await invoke();
+	check("nothing to push is refused", nothing.isError && nothing.content[0].text.includes("nothing to push"));
+	git("-C", directory, "commit", "--allow-empty", "-m", "Second feature");
+	const fastForward = await invoke();
+	await tap(fastForward.details.id);
+	check(
+		"fast-forward proposal pushes the recorded commit",
+		requestOf(fastForward.details.id).state === "done" &&
+			requestOf(fastForward.details.id).force === false &&
+			git("--git-dir", bare, "rev-parse", "feature") === requestOf(fastForward.details.id).sha,
+	);
+	const pushedFeature = git("--git-dir", bare, "rev-parse", "feature");
+	git("-C", directory, "reset", "--hard", "HEAD~1");
+	const ancestor = await invoke();
+	check(
+		"a push that only removes commits is refused",
+		ancestor.isError &&
+			ancestor.content[0].text.includes("adds no commits") &&
+			git("--git-dir", bare, "rev-parse", "feature") === pushedFeature,
 	);
 	git("-C", directory, "reset", "--hard", "main");
 	git("-C", directory, "commit", "--allow-empty", "-m", "Replacement");
 	const force = await invoke();
 	check("rewritten branch proposal warns about force", requestOf(force.details.id).force === true);
+	check(
+		"force card lists the commits it removes",
+		requestOf(force.details.id).removedCount === 2 &&
+			requestOf(force.details.id).removed.some((entry) => entry.endsWith(" Feature")) &&
+			requestOf(force.details.id).removed.some((entry) => entry.endsWith(" Second feature")) &&
+			called("sendMessage").some(
+				(call) => call.body.text?.includes("Removes 2 commits") && call.body.text.includes("Second feature"),
+			),
+	);
+	check(
+		"force result names the branch, commit and removed count",
+		force.content[0].text.includes(`branch feature at ${requestOf(force.details.id).sha}`) &&
+			force.content[0].text.includes("adding 1 commits and removing 2 (FORCE PUSH)") &&
+			force.details.force === true &&
+			force.details.removedCount === 2,
+	);
 	await tap(force.details.id);
 	check(
 		"force proposal pushes with a lease",
@@ -12653,6 +12696,17 @@ heading("notify_push");
 	git("--git-dir", bare, "update-ref", "refs/heads/feature", requestOf(raced.details.id).remoteSha);
 	await tap(raced.details.id);
 	check("failed push retries the recorded commit", requestOf(raced.details.id).state === "done");
+	git("-C", directory, "commit", "--allow-empty", "-m", "Renamed default");
+	const renamed = await invoke();
+	git("--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/feature");
+	await tap(renamed.details.id);
+	git("--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/main");
+	check(
+		"a branch that became the remote default is not pushed",
+		requestOf(renamed.details.id).state === "failed" &&
+			requestOf(renamed.details.id).error.includes("feature is the remote default branch") &&
+			git("--git-dir", bare, "rev-parse", "feature") === requestOf(renamed.details.id).remoteSha,
+	);
 	git("-C", directory, "commit", "--allow-empty", "-m", "Pending");
 	const stale = await invoke();
 	git("--git-dir", bare, "update-ref", "refs/heads/feature", git("-C", directory, "rev-parse", "main"));
@@ -12817,7 +12871,7 @@ heading("notify_push");
 	const missingDefault = await invoke({ branch: "no-default" });
 	check(
 		"new branch requires an advertised remote default",
-		missingDefault.isError && missingDefault.content[0].text.includes("Set the remote default branch"),
+		missingDefault.isError && missingDefault.content[0].text.includes("advertises no default branch"),
 	);
 	git("--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/main");
 	const malformed = await invoke();
@@ -12831,6 +12885,8 @@ heading("notify_push");
 		["count", { count: null }],
 		["force", { force: null }],
 		["shared", { shared: null }],
+		["removed list", { removed: null }],
+		["removed count", { removedCount: null }],
 	]) {
 		writeFileSync(join(requests, `${valid.id}.json`), JSON.stringify({ ...valid, ...changes }));
 		const refused = await invoke({ action: "retract", id: valid.id });
@@ -12914,6 +12970,34 @@ heading("notify_push");
 			),
 	);
 	git("-C", directory, "config", `url.${bare}.insteadOf`, "https://github.com/account/project.git");
+	const remoteMain = git("--git-dir", bare, "rev-parse", "main");
+	const linked = join(root, "push-linked");
+	git("-C", directory, "checkout", "main");
+	git("-C", directory, "reset", "--hard", "main~1");
+	git("-C", directory, "worktree", "add", "-b", "linked", linked, "feature");
+	git("-C", linked, "commit", "--allow-empty", "-m", "Linked change");
+	const staleDefault = await invoke({ branch: "main" });
+	check(
+		"stale default branch in the session directory is refused",
+		staleDefault.isError &&
+			staleDefault.content[0].text.includes("main is the remote default branch") &&
+			git("--git-dir", bare, "rev-parse", "main") === remoteMain,
+	);
+	const fromLinked = await invoke({ worktree: linked, branch: "linked" });
+	check(
+		"linked worktree proposal records its own checkout and branch",
+		requestOf(fromLinked.details.id).worktree === git("-C", linked, "rev-parse", "--show-toplevel") &&
+			requestOf(fromLinked.details.id).sha === git("-C", linked, "rev-parse", "HEAD") &&
+			requestOf(fromLinked.details.id).force === false &&
+			fromLinked.content[0].text.includes(`branch linked at ${git("-C", linked, "rev-parse", "HEAD")}`),
+	);
+	await tap(fromLinked.details.id);
+	check(
+		"linked worktree push leaves the remote default branch untouched",
+		requestOf(fromLinked.details.id).state === "done" &&
+			git("--git-dir", bare, "rev-parse", "linked") === requestOf(fromLinked.details.id).sha &&
+			git("--git-dir", bare, "rev-parse", "main") === remoteMain,
+	);
 	const ended = await invoke();
 	await requester.fire("session_shutdown");
 	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
@@ -13864,6 +13948,8 @@ process.exit(result.status ?? 1);
 								currentSha: "",
 								commits: [],
 								count: 1,
+								removed: [],
+								removedCount: 0,
 								force: false,
 								shared: false,
 								next: "Review",

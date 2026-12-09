@@ -22,7 +22,7 @@ import {
 } from "node:fs";
 import type { Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -1407,6 +1407,8 @@ interface PushRequest extends RequestBase {
 	currentSha: string;
 	commits: string[];
 	count: number;
+	removed: string[];
+	removedCount: number;
 	force: boolean;
 	shared: boolean;
 	next: string;
@@ -1475,7 +1477,13 @@ function parsePushRequest(raw: unknown): PushRequest | null {
 		if (typeof request[key] !== "string") return null;
 	if (!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState)) return null;
 	if (!Array.isArray(request.commits) || !request.commits.every((entry) => typeof entry === "string")) return null;
-	if (typeof request.count !== "number" || typeof request.force !== "boolean" || typeof request.shared !== "boolean")
+	if (!Array.isArray(request.removed) || !request.removed.every((entry) => typeof entry === "string")) return null;
+	if (
+		typeof request.count !== "number" ||
+		typeof request.removedCount !== "number" ||
+		typeof request.force !== "boolean" ||
+		typeof request.shared !== "boolean"
+	)
 		return null;
 	return request as unknown as PushRequest;
 }
@@ -12112,9 +12120,36 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		return result.stdout.trim();
 	}
 
-	async function pushRemoteSha(request: Pick<PushRequest, "worktree" | "remote" | "branch">): Promise<string> {
-		const output = await pushGit(request.worktree, ["ls-remote", "--", request.remote, `refs/heads/${request.branch}`]);
-		return output.split(/\s/u)[0] as string;
+	interface PushRemoteState {
+		defaultBranch: string;
+		defaultSha: string;
+		sha: string;
+	}
+
+	/** Reads the remote's default branch and the tip of `branch` in one `ls-remote`. */
+	async function pushRemoteState(
+		request: Pick<PushRequest, "worktree" | "remote" | "branch">,
+	): Promise<PushRemoteState> {
+		const ref = `refs/heads/${request.branch}`;
+		const output = await pushGit(request.worktree, ["ls-remote", "--symref", "--", request.remote, "HEAD", ref]);
+		const state: PushRemoteState = { defaultBranch: "", defaultSha: "", sha: "" };
+		for (const line of output.split("\n")) {
+			const [value = "", name] = line.split("\t");
+			if (name === ref) state.sha = value;
+			else if (name !== "HEAD") continue;
+			else if (value.startsWith("ref: refs/heads/")) state.defaultBranch = value.slice("ref: refs/heads/".length);
+			else state.defaultSha = value;
+		}
+		return state;
+	}
+
+	/** Names why `branch` must not be pushed to a remote in `state`, or returns null. */
+	function defaultBranchRefusal(state: PushRemoteState, branch: string): string | null {
+		if (!state.defaultBranch || !state.defaultSha)
+			return "The remote advertises no default branch. Set the remote default branch before proposing.";
+		if (state.defaultBranch === branch)
+			return `${branch} is the remote default branch, which notify_push never pushes. Push a feature branch instead.`;
+		return null;
 	}
 
 	function pushCardBody(request: PushRequest): string {
@@ -12133,8 +12168,18 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			`📤 **Push proposal**${request.force ? " · **FORCE PUSH**" : ""}${request.shared ? " · SHARED REPO" : ""}`,
 			`[${repo}](https://github.com/${repo})`,
 			`Push \`${request.branch}\` (${request.count} commits) @ \`${request.sha.slice(0, 7)}\`?`,
+			`Checkout \`${request.worktree}\``,
 			...request.commits.map((entry) => `- ${entry}`),
 			...(request.count > request.commits.length ? [`${request.count - request.commits.length} more commits.`] : []),
+			...(request.force
+				? [
+						`Removes ${request.removedCount} commits from the remote tip \`${request.remoteSha.slice(0, 7)}\``,
+						...request.removed.map((entry) => `- ${entry}`),
+						...(request.removedCount > request.removed.length
+							? [`${request.removedCount - request.removed.length} more removed commits.`]
+							: []),
+					]
+				: []),
 			`Next: ${request.next}`,
 			status,
 		].join("\n");
@@ -12154,7 +12199,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (remoteUrl !== request.remoteUrl) throw new Error("Remote URL changed. Propose the destination again.");
 			if ((await pushDestination(request.worktree, request.remote)) !== request.destination)
 				throw new Error("Push destination changed. Propose the destination again.");
-			const currentSha = await pushRemoteSha(request);
+			const remoteState = await pushRemoteState(request);
+			const currentSha = remoteState.sha;
 			if (recover) {
 				if (currentSha === request.sha) await settleActionRequest(cfg, request, "done", `Pushed ${request.sha}.`);
 				else
@@ -12173,6 +12219,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				);
 				return;
 			}
+			const refusal = defaultBranchRefusal(remoteState, request.branch);
+			if (refusal !== null) throw new Error(refusal);
 			await pushGit(request.worktree, ["cat-file", "-e", `${request.sha}^{commit}`]);
 			await pushGit(request.worktree, [
 				"push",
@@ -14032,13 +14080,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		name: "notify_push",
 		label: "Push Proposal",
 		description:
-			"Propose a GitHub push for the session's git worktree. `action` defaults to `propose`, or use `retract` with the returned `id`. `remote` defaults to `origin`, `branch` to the checked-out branch, and `next` is a required nonempty line describing what follows the push. The card records the commit, remote tip and commits to push, marks shared repositories and force pushes, and waits for Push or Not yet. Push sends the recorded commit, using a force lease only when the card warned of a force push. Refuses an unpaired Telegram account, a non-worktree, invalid remote or branch, non-GitHub destination, missing history or default branch, unreadable Git state, nothing to push, an oversized card, and another running proposal for this destination. Retraction requires a pending or failed proposal belonging to this session. Remote movement makes the card stale, and push failures allow retry.",
+			"Propose a GitHub push of `branch` from the checkout at `worktree`. `action` defaults to `propose`, or use `retract` with the returned `id`. A proposal requires `worktree`, the absolute path of the checkout holding the branch, `branch`, the branch to push, and `next`, one nonempty line describing what follows the push. `remote` defaults to `origin`. The card records the checkout, commit, remote tip, the commits the push adds and, for a force push, the commits it removes, marks shared repositories and force pushes, and waits for Push or Not yet. The result names the repository, branch, commit, counts and force flag. Retract the proposal when they differ from the push you meant. Push rechecks the remote and sends the recorded commit, using a force lease only when the card warned of a force push. Refuses an unpaired Telegram account, a relative or non-worktree path, invalid remote or branch, non-GitHub destination, the remote default branch, a remote without a default branch, missing history, unreadable Git state, a push adding no commits, an oversized card, and another running proposal for this destination. Retraction requires a pending or failed proposal belonging to this session. Remote movement makes the card stale, and push failures allow retry.",
 		approval: "read",
 		strict: true,
 		parameters: z.object({
 			action: z.enum(["propose", "retract"]).optional(),
 			id: z.string().optional(),
 			remote: z.string().optional(),
+			worktree: z.string().optional(),
 			branch: z.string().optional(),
 			next: z.string().optional(),
 		}),
@@ -14069,12 +14118,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (!next || /[\r\n]/u.test(next)) return fail("Supply next as one nonempty line.");
 			const remote = text("remote") || "origin";
 			if (!/^[\w.-]+$/u.test(remote) || remote.startsWith("-")) return fail("Supply a configured remote name.");
+			const branch = text("branch");
+			if (!branch) return fail("Supply branch, the branch to push.");
+			if (!isAbsolute(text("worktree"))) return fail("Supply worktree as the absolute path of the checkout to push.");
 			let request: PushRequest;
 			try {
-				if ((await pushGit(ctx.cwd, ["rev-parse", "--is-inside-work-tree"])) !== "true")
-					return fail("Run from a git worktree.");
-				const worktree = await pushGit(ctx.cwd, ["rev-parse", "--show-toplevel"]);
-				const branch = text("branch") || (await pushGit(worktree, ["symbolic-ref", "--short", "HEAD"]));
+				if ((await pushGit(text("worktree"), ["rev-parse", "--is-inside-work-tree"])) !== "true")
+					return fail("Pass a git worktree as worktree.");
+				const worktree = await pushGit(text("worktree"), ["rev-parse", "--show-toplevel"]);
 				await pushGit(worktree, ["check-ref-format", `refs/heads/${branch}`]);
 				const remoteUrl = await pushGit(worktree, ["config", "--get", `remote.${remote}.url`]);
 				const destination = await pushDestination(worktree, remote);
@@ -14085,23 +14136,32 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (repository === null) return fail("Use a GitHub remote URL.");
 				const [, owner, name] = repository as unknown as [string, string, string];
 				const sha = await pushGit(worktree, ["rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
-				const remoteSha = await pushRemoteSha({ worktree, remote, branch });
-				if (sha === remoteSha) return fail("There is nothing to push. Create a commit before proposing.");
-				let base = remoteSha;
-				if (!base) {
-					const advertised = await pushGit(worktree, ["ls-remote", "--symref", "--", remote, "HEAD"]);
-					base = /^([a-f0-9]+)\s+HEAD$/mu.exec(advertised)?.[1] ?? "";
-					if (!base) return fail("Set the remote default branch before proposing a new branch.");
-				}
+				const remoteState = await pushRemoteState({ worktree, remote, branch });
+				const refusal = defaultBranchRefusal(remoteState, branch);
+				if (refusal !== null) return fail(refusal);
+				const remoteSha = remoteState.sha;
+				const base = remoteSha || remoteState.defaultSha;
 				await pushGit(worktree, ["cat-file", "-e", `${base}^{commit}`]);
-				const ancestry = remoteSha
-					? await run("git", ["-C", worktree, "merge-base", "--is-ancestor", remoteSha, sha], ACTION_REQUEST_TIMEOUT_MS)
-					: null;
 				const count = Number(await pushGit(worktree, ["rev-list", "--count", `${base}..${sha}`]));
-				const commits = (await pushGit(worktree, ["log", "--format=%h %s", "-20", `${base}..${sha}`]))
-					.split("\n")
-					.filter(Boolean)
-					.map((entry) => clip(entry, 100));
+				if (count === 0)
+					return fail(
+						`There is nothing to push. ${branch} at ${sha.slice(0, 7)} adds no commits to the remote ${remoteSha ? "branch" : "default branch"}. Commit to it before proposing.`,
+					);
+				const force =
+					remoteSha !== "" &&
+					!(
+						await run("git", ["-C", worktree, "merge-base", "--is-ancestor", remoteSha, sha], ACTION_REQUEST_TIMEOUT_MS)
+					).ok;
+				const listing = async (range: string) =>
+					(await pushGit(worktree, ["log", "--format=%h %s", "-20", range]))
+						.split("\n")
+						.filter(Boolean)
+						.map((entry) => clip(entry, 100));
+				const commits = await listing(`${base}..${sha}`);
+				const removedCount = force
+					? Number(await pushGit(worktree, ["rev-list", "--count", `${sha}..${remoteSha}`]))
+					: 0;
+				const removed = force ? await listing(`${sha}..${remoteSha}`) : [];
 				const now = Date.now();
 				request = {
 					kind: "push",
@@ -14119,7 +14179,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					currentSha: "",
 					count,
 					commits,
-					force: ancestry !== null && !ancestry.ok,
+					removedCount,
+					removed,
+					force,
 					shared: !(await ownsGithubRepository(cfg, owner)),
 					next,
 					state: "pending",
@@ -14185,9 +14247,27 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			}
 			lastNotifiedAt = Date.now();
 			writeSessionRecord(ctx);
+			const pushed = `${request.owner}/${request.name} branch ${request.branch} at ${request.sha} from ${request.worktree}, adding ${request.count} commits${request.force ? ` and removing ${request.removedCount} (FORCE PUSH)` : ""}`;
 			return {
-				content: [{ type: "text", text: `Nothing pushed yet. Proposal ${request.id} awaits Push or Not yet.` }],
-				details: { id: request.id, state: "pending", card: sent.message_id },
+				content: [
+					{
+						type: "text",
+						text: `Nothing pushed yet. Proposal ${request.id} pushes ${pushed}. Retract it unless that is the push you meant. It awaits Push or Not yet.`,
+					},
+				],
+				details: {
+					id: request.id,
+					state: "pending",
+					card: sent.message_id,
+					repository: `${request.owner}/${request.name}`,
+					worktree: request.worktree,
+					branch: request.branch,
+					sha: request.sha,
+					remoteSha: request.remoteSha,
+					count: request.count,
+					removedCount: request.removedCount,
+					force: request.force,
+				},
 			};
 		},
 	});
