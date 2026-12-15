@@ -19,7 +19,7 @@ import fs, {
 import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import os, { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const EXTENSION = new URL("../index.ts", import.meta.url).pathname;
 const CHAT = 111000111;
@@ -17426,6 +17426,80 @@ heading("dependency graph across sessions");
 				.some((c) => String(c.body.text).includes("no omp session")),
 	);
 	rmSync(nodeFile(orphan));
+
+	const unnoded = "0c1a0009-0000-7000-8000-000000000019";
+	const unnodedTree = join(root, "work-app.worktrees", "pr-181");
+	mkdirSync(unnodedTree, { recursive: true });
+	const unnodedTranscript = join(
+		root,
+		"sessions",
+		"-work-app.worktrees-pr-181",
+		`2026-12-14T14-37-18-601Z_${unnoded}.jsonl`,
+	);
+	mkdirSync(dirname(unnodedTranscript), { recursive: true });
+	writeFileSync(
+		unnodedTranscript,
+		`${JSON.stringify({ type: "title", v: 1, title: "PR181 review fixes", pad: " ".repeat(200) })}\n${JSON.stringify({ type: "session", version: 3, id: unnoded, cwd: unnodedTree })}\n`,
+	);
+	writeFileSync(tmuxLog, "");
+	api.queued = [
+		{
+			update_id: 9110,
+			callback_query: {
+				id: "gru",
+				data: `r:${unnoded}`,
+				from: { id: CHAT },
+				message: { message_id: 7, chat: { id: CHAT } },
+			},
+		},
+	];
+	await waiter.pump(300);
+	const unnodedOpened = readFileSync(tmuxLog, "utf8");
+	check(
+		"Resume on a session outside the dependency graph opens it in the folder its transcript names",
+		unnodedOpened.includes("new-window") &&
+			unnodedOpened.includes(`-c ${unnodedTree}`) &&
+			unnodedOpened.includes(`--resume ${unnodedTranscript}`),
+	);
+	rmSync(join(graphDir, "pending", unnoded), { recursive: true, force: true });
+
+	const headless = [
+		{
+			name: "a transcript whose first line is torn and whose header names no folder",
+			text: `{"type":"title"\n{"type":"session","v":3}\n`,
+		},
+		{ name: "a transcript without a session header", text: `${JSON.stringify({ type: "title", title: "x" })}\n` },
+		{ name: "an unreadable transcript", text: "", mode: 0o000 },
+	];
+	for (const [index, { name, text: content, mode }] of headless.entries()) {
+		const id = `0c1a0009-0000-7000-8000-00000000002${index}`;
+		const transcript = join(dirname(unnodedTranscript), `2026-12-14T14-37-18-601Z_${id}.jsonl`);
+		writeFileSync(transcript, content);
+		if (mode !== undefined) chmodSync(transcript, mode);
+		writeFileSync(tmuxLog, "");
+		const sends = called("sendMessage").length;
+		api.queued = [
+			{
+				update_id: 9191 + index,
+				callback_query: {
+					id: `grh${index}`,
+					data: `r:${id}`,
+					from: { id: CHAT },
+					message: { message_id: 8, chat: { id: CHAT } },
+				},
+			},
+		];
+		await waiter.pump(250);
+		check(
+			`Resume of a session with ${name} opens nothing and says its transcript names no folder`,
+			!readFileSync(tmuxLog, "utf8").includes("new-window") &&
+				called("sendMessage")
+					.slice(sends)
+					.some((c) => String(c.body.text).includes("names no folder")),
+		);
+		rmSync(join(graphDir, "pending", id), { recursive: true, force: true });
+	}
+	rmSync(dirname(unnodedTranscript), { recursive: true, force: true });
 
 	// Wherever the window lands, the card names the tab it got: the end of the tmux session when another
 	// window holds the old number, and the old number in a tmux session a reboot took, unless the move fails.

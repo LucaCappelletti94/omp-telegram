@@ -114,6 +114,7 @@ import {
 	type RunResult,
 	readJsonFile,
 	removeStatePath as removePrivateStatePath,
+	transcriptCwd,
 	writePrivateJson,
 } from "./restore.ts";
 import {
@@ -1785,7 +1786,7 @@ function nodeTitle(node: GraphNode): string {
 	return node.emoji.length > 0 ? `${node.emoji} ${name}` : name;
 }
 
-function nodePlace(node: GraphNode): string {
+function nodePlace(node: Pick<GraphNode, "repo" | "cwd">): string {
 	return (
 		node.repo ??
 		node.cwd
@@ -9239,10 +9240,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	async function resumeSession(id: string): Promise<{ ok: true; tab: string } | { ok: false; error: string }> {
 		const node = readNode(id);
-		if (node === null) return { ok: false, error: "That session is not in the dependency graph." };
-		if (node.launch === undefined) return { ok: false, error: "That node has no omp session behind it to resume." };
-		const { argv, tmuxSession, tmuxWindow } = node.launch;
-		return openOmp(node.cwd, ["omp", ...argv, "--resume", id], [], tmuxSession, tmuxWindow, nodePlace(node));
+		if (node?.launch !== undefined) {
+			const { argv, tmuxSession, tmuxWindow } = node.launch;
+			return openOmp(node.cwd, ["omp", ...argv, "--resume", id], [], tmuxSession, tmuxWindow, nodePlace(node));
+		}
+		// A session that never wrote its node, such as one that only watched a pull request, still has its transcript.
+		const transcript = transcriptPath(id);
+		if (transcript === "") return { ok: false, error: "There is no omp session behind it to resume." };
+		const cwd = transcriptCwd(transcript);
+		if (cwd === "") return { ok: false, error: `Its transcript names no folder to resume it in (${transcript}).` };
+		const place = nodePlace(node ?? { cwd });
+		return openOmp(cwd, ["omp", "--resume", transcript], [], "", null, place);
 	}
 
 	/** Opens an omp window using the recorded or launching tmux session. */
