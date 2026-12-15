@@ -73,15 +73,13 @@ export function transcriptCwd(path: string): string {
 		return "";
 	}
 	for (const line of head.split("\n")) {
-		let entry: unknown;
+		let entry: { type?: unknown; cwd?: unknown } | null;
 		try {
 			entry = JSON.parse(line);
 		} catch {
 			continue;
 		}
-		if (entry === null || typeof entry !== "object") continue;
-		const { type, cwd } = entry as Record<string, unknown>;
-		if (type === "session") return typeof cwd === "string" ? cwd : "";
+		if (entry?.type === "session") return typeof entry.cwd === "string" ? entry.cwd : "";
 	}
 	return "";
 }

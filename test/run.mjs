@@ -17462,6 +17462,43 @@ heading("dependency graph across sessions");
 			unnodedOpened.includes(`--resume ${unnodedTranscript}`),
 	);
 	rmSync(join(graphDir, "pending", unnoded), { recursive: true, force: true });
+
+	const headless = [
+		{
+			name: "a transcript whose first line is torn and whose header names no folder",
+			text: `{"type":"title"\n{"type":"session","v":3}\n`,
+		},
+		{ name: "a transcript without a session header", text: `${JSON.stringify({ type: "title", title: "x" })}\n` },
+		{ name: "an unreadable transcript", text: "", mode: 0o000 },
+	];
+	for (const [index, { name, text: content, mode }] of headless.entries()) {
+		const id = `0c1a0009-0000-7000-8000-00000000002${index}`;
+		const transcript = join(dirname(unnodedTranscript), `2026-12-14T14-37-18-601Z_${id}.jsonl`);
+		writeFileSync(transcript, content);
+		if (mode !== undefined) chmodSync(transcript, mode);
+		writeFileSync(tmuxLog, "");
+		const sends = called("sendMessage").length;
+		api.queued = [
+			{
+				update_id: 9191 + index,
+				callback_query: {
+					id: `grh${index}`,
+					data: `r:${id}`,
+					from: { id: CHAT },
+					message: { message_id: 8, chat: { id: CHAT } },
+				},
+			},
+		];
+		await waiter.pump(250);
+		check(
+			`Resume of a session with ${name} opens nothing and says its transcript names no folder`,
+			!readFileSync(tmuxLog, "utf8").includes("new-window") &&
+				called("sendMessage")
+					.slice(sends)
+					.some((c) => String(c.body.text).includes("names no folder")),
+		);
+		rmSync(join(graphDir, "pending", id), { recursive: true, force: true });
+	}
 	rmSync(dirname(unnodedTranscript), { recursive: true, force: true });
 
 	// Wherever the window lands, the card names the tab it got: the end of the tmux session when another

@@ -9248,7 +9248,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const transcript = transcriptPath(id);
 		if (transcript === "") return { ok: false, error: "There is no omp session behind it to resume." };
 		const cwd = transcriptCwd(transcript);
-		if (cwd === "") return { ok: false, error: `Its transcript ${transcript} names no folder to resume it in.` };
+		if (cwd === "") return { ok: false, error: `Its transcript names no folder to resume it in (${transcript}).` };
 		const place = nodePlace(node ?? { cwd });
 		return openOmp(cwd, ["omp", "--resume", transcript], [], "", null, place);
 	}
