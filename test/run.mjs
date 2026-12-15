@@ -14988,6 +14988,8 @@ case "$args" in
   *fetch*) if [ "$GIT_FETCHFAIL" = "1" ]; then echo "fetch failed" 1>&2; exit 1; else exit 0; fi ;;
   *"worktree add"*) if [ "$GIT_WTFAIL" = "1" ]; then echo "wt failed" 1>&2; exit 1; else exit 0; fi ;;
   *"worktree remove"*) last=""; for a in $args; do last="$a"; done; rm -rf "$last" ;;
+  *"status --porcelain"*) if [ -n "$GIT_DIRTY" ]; then echo " M src/lib.rs"; fi ;;
+  *"rev-list"*) if [ -n "$GIT_UNPUSHED" ]; then printf '%s\\n' $GIT_UNPUSHED; fi ;;
   *) exit 0 ;;
 esac
 `,
@@ -15999,8 +16001,8 @@ esac
 		);
 		const reLaunched = await retract("r6", ownId);
 		check(
-			"a retract of a launched request is refused",
-			reLaunched.isError === true && reLaunched.content[0].text.includes("launched"),
+			"a retract of a launched request is refused while its session may still be starting",
+			reLaunched.isError === true && reLaunched.content[0].text.includes("may still be starting"),
 		);
 		const reExisting = await retract("r7", existingId);
 		check(
@@ -16711,6 +16713,117 @@ esac
 				.some((button) => button.callback_data.endsWith(":d")),
 		);
 		await retract("k4", downId);
+		await deliver();
+	}
+
+	// l. A launched request whose session never started is retracted once stale, clearing its launch and checkout.
+	{
+		mkdirSync(join(root, "github", "stale", ".git", "info"), { recursive: true });
+		process.env.GIT_REMOTES = "origin git@github.com:LucaCappelletti94/stale.git";
+		const launchStale = async (tag, slug) => {
+			const requested = await launchTool(tag, {
+				repo: "LucaCappelletti94/stale",
+				document: "req.md",
+				problem: `Stale ${slug}.`,
+				slug,
+			});
+			await tap(requested.details?.id, "l");
+			await settle(500);
+			const request = requestOf(requested.details?.id);
+			return { request, worktree: join(root, "github", "stale.upstreams", slug) };
+		};
+		const clean = await launchStale("l1", "never-started");
+		const dirty = await launchStale("l2", "dirty-tree");
+		const ahead = await launchStale("l3", "own-commits");
+		const occupied = await launchStale("l4", "occupied");
+		const claimed = await launchStale("l5", "claimed");
+		check(
+			"a launched request records the launch and the clone it cut",
+			launchFiles().includes(`${clean.request.launch}.json`) && clean.request.clone === join(root, "github", "stale"),
+			JSON.stringify(clean.request),
+		);
+		const listed = (await launchTool("l6", { action: "list", repo: "LucaCappelletti94/stale" })).content[0].text;
+		check(
+			"a list names the request behind a launch no session claimed",
+			listed.includes(`${clean.request.launch} — LucaCappelletti94/stale`) &&
+				listed.includes(`launched by request ${clean.request.id}`),
+			listed,
+		);
+		const early = await retract("l7", clean.request.id);
+		check(
+			"a launch younger than an hour is not retracted",
+			early.isError === true &&
+				early.content[0].text.includes("may still be starting") &&
+				requestOf(clean.request.id).state === "launched" &&
+				launchFiles().includes(`${clean.request.launch}.json`),
+			early.content[0].text,
+		);
+		rmSync(join(launchesDir, `${claimed.request.launch}.json`));
+		jump(3_600_000 + 1_000);
+		up.heartbeat();
+		const inside = spawn("01a070f0-0000-0000-0000-000000000004", occupied.worktree);
+		await inside.fire("session_start");
+		inside.heartbeat();
+		await settle(100);
+
+		process.env.GIT_BRANCH_EXISTS = "1";
+		freshLogs();
+		const cleared = await retract("l8", clean.request.id);
+		check(
+			"a stale unclaimed launch is retracted and leaves the graph",
+			!cleared.isError &&
+				requestOf(clean.request.id).state === "retracted" &&
+				!launchFiles().includes(`${clean.request.launch}.json`),
+			cleared.content[0].text,
+		);
+		check(
+			"retracting a stale launch removes its worktree and branch",
+			gitText().includes(`worktree remove --force ${clean.worktree}`) &&
+				gitText().includes("branch -D upstream/never-started") &&
+				!existsSync(clean.worktree) &&
+				cleared.content[0].text.includes(`Removed worktree \`${clean.worktree}\` and branch`),
+			gitText(),
+		);
+		check(
+			"retracting a stale launch deletes its card",
+			called("deleteMessage").some((c) => c.body.message_id === clean.request.messageId),
+		);
+		for (const [label, launched, env, needle] of [
+			["its worktree holds uncommitted changes", dirty, { GIT_DIRTY: "1" }, "the worktree holds uncommitted changes"],
+			[
+				"its branch holds commits no remote has",
+				ahead,
+				{ GIT_UNPUSHED: "a1 b2" },
+				"the branch holds 2 commits no remote-tracking",
+			],
+			["a live session works in its worktree", occupied, {}, "a live session works in that worktree"],
+		]) {
+			Object.assign(process.env, env);
+			freshLogs();
+			const kept = await retract("l9", launched.request.id);
+			for (const key of Object.keys(env)) delete process.env[key];
+			check(
+				`a stale launch is retracted with its checkout kept when ${label}`,
+				!kept.isError &&
+					!launchFiles().includes(`${launched.request.launch}.json`) &&
+					kept.content[0].text.includes(needle) &&
+					!gitText().includes("worktree remove") &&
+					!gitText().includes("branch -D") &&
+					existsSync(launched.worktree),
+				`${kept.content[0].text}\n${gitText()}`,
+			);
+		}
+		delete process.env.GIT_BRANCH_EXISTS;
+		const started = await retract("l10", claimed.request.id);
+		check(
+			"a launch its session claimed is not retracted",
+			started.isError === true &&
+				started.content[0].text.includes("already launched") &&
+				requestOf(claimed.request.id).state === "launched",
+			started.content[0].text,
+		);
+		const again = await retract("l11", clean.request.id);
+		check("a retracted launch refuses a second retract", again.isError === true);
 		await deliver();
 	}
 
