@@ -1347,6 +1347,10 @@ interface LaunchRequest extends RequestBase, ModelChoice {
 	branch: string;
 	/** The tmux tab the launch opened, as `session:window`, empty until one did. */
 	tab: string;
+	/** The id of the launch record the launch wrote, empty until one did. */
+	launch: string;
+	/** The clone the launch cut its worktree and branch in, empty until one did. */
+	clone: string;
 	/** The requester's tmux window at request time, so the card names the requester's tab. */
 	tmuxWindow: number | null;
 }
@@ -1548,7 +1552,9 @@ function parseLaunchRequest(raw: unknown): LaunchRequest | null {
 	}
 	if (!LAUNCH_REQUEST_STATES.includes(request.state as LaunchRequestState)) return null;
 	const tmuxWindow = request.tmuxWindow === null || typeof request.tmuxWindow === "number" ? request.tmuxWindow : null;
-	return { ...request, tmuxWindow, ...parseModelChoice(request) } as unknown as LaunchRequest;
+	const launch = typeof request.launch === "string" ? request.launch : "";
+	const clone = typeof request.clone === "string" ? request.clone : "";
+	return { ...request, tmuxWindow, launch, clone, ...parseModelChoice(request) } as unknown as LaunchRequest;
 }
 
 function readLaunchRequest(id: string): LaunchRequest | null {
@@ -2875,6 +2881,8 @@ type LaunchOutcome =
 			branch: string;
 			/** Where the tab opened, as `session:window`. */
 			tab: string;
+			/** The id of the launch record the child claims. */
+			launch: string;
 	  }
 	| { ok: false; error: string };
 
@@ -3165,7 +3173,9 @@ async function openWorktree(
 	parent: string,
 	tmuxSession: string,
 	launchModel: string,
-): Promise<{ ok: true; worktreePath: string; branch: string; tab: string } | { ok: false; error: string }> {
+): Promise<
+	{ ok: true; worktreePath: string; branch: string; tab: string; launch: string } | { ok: false; error: string }
+> {
 	const { clonePath, base } = clone;
 	const branch = `upstream/${a.slug}`;
 	const worktreeParent = join(homedir(), "github", `${a.name}.upstreams`);
@@ -3218,7 +3228,7 @@ async function openWorktree(
 		await rollback();
 		return { ok: false, error: `tmux new-window failed: ${window.stderr}` };
 	}
-	return { ok: true, worktreePath, branch, tab: window.stdout };
+	return { ok: true, worktreePath, branch, tab: window.stdout, launch: launch.id };
 }
 
 /**
@@ -3252,6 +3262,7 @@ async function performUpstreamLaunch(
 		worktreePath: opened.worktreePath,
 		branch: opened.branch,
 		tab: opened.tab,
+		launch: opened.launch,
 	};
 }
 
@@ -12065,6 +12076,47 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		detach(() => joinRequesterTasks(launch.parent), "launch joins");
 	}
 
+	/**
+	 * Removes the worktree and branch of a launch no session claimed, unless a live session works in the worktree,
+	 * the worktree holds a change, or the branch holds a commit no remote-tracking branch has. Answers what it
+	 * removed or the check that kept both.
+	 */
+	async function removeLaunchCheckout(clone: string, worktree: string, branch: string): Promise<string> {
+		const held = `worktree \`${worktree}\` and branch \`${branch}\``;
+		if (otherLiveRecords().some((record) => record.cwd === worktree || record.cwd.startsWith(`${worktree}/`)))
+			return `Kept ${held}, since a live session works in that worktree.`;
+		const present = existsSync(worktree);
+		if (present) {
+			const status = await run("git", ["-C", worktree, "status", "--porcelain"], 10_000);
+			if (!status.ok) return `Kept ${held}, since git status failed there: ${clip(status.stderr, 200)}`;
+			if (status.stdout.length > 0) return `Kept ${held}, since the worktree holds uncommitted changes.`;
+		}
+		const ref = `refs/heads/${branch}`;
+		const branchHeld = (await run("git", ["-C", clone, "show-ref", "--verify", "--quiet", ref], 10_000)).ok;
+		if (branchHeld) {
+			const own = await run("git", ["-C", clone, "rev-list", ref, "--not", "--remotes"], 10_000);
+			if (!own.ok) return `Kept ${held}, since git rev-list failed: ${clip(own.stderr, 200)}`;
+			const count = own.stdout.length === 0 ? 0 : own.stdout.split("\n").length;
+			if (count > 0)
+				return `Kept ${held}, since the branch holds ${count === 1 ? "a commit" : `${count} commits`} no remote-tracking branch has.`;
+		}
+		const removed = await run(
+			"git",
+			present ? ["-C", clone, "worktree", "remove", "--force", worktree] : ["-C", clone, "worktree", "prune"],
+			10_000,
+		);
+		if (!removed.ok)
+			return `Kept ${held}, since git worktree ${present ? "remove" : "prune"} failed: ${clip(removed.stderr, 200)}`;
+		if (!branchHeld)
+			return present
+				? `Removed worktree \`${worktree}\`. Branch \`${branch}\` was already gone.`
+				: `Worktree \`${worktree}\` and branch \`${branch}\` were already gone.`;
+		const deleted = await run("git", ["-C", clone, "branch", "-D", branch], 10_000);
+		if (!deleted.ok)
+			return `Removed worktree \`${worktree}\` and kept branch \`${branch}\`, since git branch -D failed: ${clip(deleted.stderr, 200)}`;
+		return `Removed ${held}.`;
+	}
+
 	/** A member's `upstream_launch` child joins every task its requester belongs to, keeping a closing conductor open. */
 	async function joinRequesterTasks(parent: string): Promise<void> {
 		const self = sessionId;
@@ -12577,7 +12629,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			case "already-started":
 				return `Upstreaming has already started. Nothing was launched for ${repo}.`;
 			case "retracted":
-				return `Retracted. Nothing was launched for ${repo}.`;
+				return request.launch.length > 0
+					? `Retracted. The session launched for ${repo} on branch \`${request.branch}\` never started.`
+					: `Retracted. Nothing was launched for ${repo}.`;
 			case "expired":
 				return `This request expired after seven days. Nothing was launched for ${repo}.`;
 		}
@@ -12706,6 +12760,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				stateAt: Date.now(),
 				branch: outcome.branch,
 				tab: outcome.tab,
+				launch: outcome.launch,
+				clone: outcome.clonePath,
 			};
 			writePrivateJson(REQUESTS_DIR, `${id}.json`, done);
 			detach(() => redrawRequestCard(cfg, done), "launch card");
@@ -13021,7 +13077,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 			if (action === "link" || action === "unlink") {
 				const type = arg("type") as EdgeType;
-				if (type === "upstream") return refuse("Upstream edges come only from upstream_launch.");
+				if (type === "upstream")
+					return refuse(
+						"Upstream edges come only from upstream_launch, and upstream_launch retract clears a launch whose session never started.",
+					);
 				if (!(["waits-on", "follows-up", "related"] as string[]).includes(type)) {
 					return refuse("`type` must be waits-on, follows-up or related.");
 				}
@@ -14779,7 +14838,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "upstream_launch",
 		label: "Upstream Launch",
-		description: `Request, list and retract upstream fixes through a Telegram card that the poller answers, so this call never blocks. \`action\` \`request\` (the default) validates the request, records it and sends the card offering Launch, Cancel and Upstreaming has already started. It returns the request's id at once with nothing launched yet. The decision and the launch's result join your running turn, or wait for your next turn once you have ended it, so end or continue the turn. Call \`list\` for the repository before requesting, and when another session has already started or requested the same upstream fix, retract your own request with \`retract\`. \`action\` \`list\` reports every request and every started upstream session for \`repo\`, or for all repositories when it is omitted. \`action\` \`retract\` withdraws this session's own request by \`id\`, which deletes its card. A failed launch keeps Launch and Cancel on its card, so a retry is one tap, and a pending or failed request expires after seven days. Launch uses the target repository when the user can push there, otherwise finds or creates the user's fork by its parent. It preserves existing remotes in \`~/github/<name>\`, creates a worktree on \`upstream/<slug>\` from the target's default branch, carries the request document and opens an \`omp\` session in a \`tmux\` tab of the requesting session's tmux session with the push remote. It operates under \`~/github\` and leaves this repository untouched. \`repo\` names the upstream repository as \`owner/name\`, \`document\` is the request path relative to this session's working directory, \`problem\` is the one-sentence defect shown on the card, and optional \`slug\` names the branch and worktree, defaulting from \`problem\`. ${MODEL_PROPOSAL}`,
+		description: `Request, list and retract upstream fixes through a Telegram card that the poller answers, so this call never blocks. \`action\` \`request\` (the default) validates the request, records it and sends the card offering Launch, Cancel and Upstreaming has already started. It returns the request's id at once with nothing launched yet. The decision and the launch's result join your running turn, or wait for your next turn once you have ended it, so end or continue the turn. Call \`list\` for the repository before requesting, and when another session has already started or requested the same upstream fix, retract your own request with \`retract\`. \`action\` \`list\` reports every request and every started upstream session for \`repo\`, or for all repositories when it is omitted. \`action\` \`retract\` withdraws this session's own request by \`id\`, which deletes its card. A launched request whose session has not started an hour after the launch is retracted the same way, which drops it from the graph and removes its worktree and branch unless a live session works there, the worktree holds changes or the branch holds commits no remote-tracking branch has. A failed launch keeps Launch and Cancel on its card, so a retry is one tap, and a pending or failed request expires after seven days. Launch uses the target repository when the user can push there, otherwise finds or creates the user's fork by its parent. It preserves existing remotes in \`~/github/<name>\`, creates a worktree on \`upstream/<slug>\` from the target's default branch, carries the request document and opens an \`omp\` session in a \`tmux\` tab of the requesting session's tmux session with the push remote. It operates under \`~/github\` and leaves this repository untouched. \`repo\` names the upstream repository as \`owner/name\`, \`document\` is the request path relative to this session's working directory, \`problem\` is the one-sentence defect shown on the card, and optional \`slug\` names the branch and worktree, defaulting from \`problem\`. ${MODEL_PROPOSAL}`,
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -14837,6 +14896,32 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						details: { retracted: true, id: request.id },
 					};
 				}
+				if (request.state === "launched") {
+					const launch = isStateToken(request.launch)
+						? parseLaunch(readJsonFile(join(LAUNCHES_DIR, `${request.launch}.json`)))
+						: null;
+					if (launch === null) return fail("it is already launched, and no unclaimed launch of it is on record");
+					if (Date.now() - launch.at <= LAUNCH_STALE_MS) {
+						return fail(
+							"its session may still be starting. Retract it once the graph shows it not started, an hour after the launch.",
+						);
+					}
+					const retracted = await changeRequest(request, { state: "retracted", stateAt: Date.now() });
+					if (retracted === null) return fail("the request changed while retracting, so list it before retrying");
+					rmSync(join(LAUNCHES_DIR, `${launch.id}.json`), { force: true });
+					const checkout = await removeLaunchCheckout(request.clone, launch.worktree, request.branch);
+					await deleteRequestCard(cfg, retracted);
+					const tab = request.tab.length > 0 ? ` Its tmux tab \`${request.tab}\` is left as it is.` : "";
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Retracted request ${request.id} for ${request.owner}/${request.name}. Its launch ${launch.id} never started, so it no longer waits in the graph, and its card is deleted. ${checkout}${tab}`,
+							},
+						],
+						details: { retracted: true, id: request.id, launch: launch.id },
+					};
+				}
 				return fail(`it is already ${request.state === "retracted" ? "retracted" : request.state}`);
 			}
 			if (action === "list") {
@@ -14860,10 +14945,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 									(node) =>
 										`- ${node.session} — ${node.repo ?? ""} — branch \`${node.branch}\` — ${displayedStatus(node)}`,
 								),
-								...notStarted.map(
-									(launch) =>
-										`- ${launch.id} — ${launch.repo} — branch \`${launch.branch}\` — not started, claimed by no session yet`,
-								),
+								...notStarted.map((launch) => {
+									const request = requests.find((entry) => entry.launch === launch.id);
+									const launchedBy = request === undefined ? "" : `, launched by request ${request.id}`;
+									return `- ${launch.id} — ${launch.repo} — branch \`${launch.branch}\` — not started, claimed by no session yet${launchedBy}`;
+								}),
 							];
 				return {
 					content: [
@@ -14908,6 +14994,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				error: "",
 				branch: "",
 				tab: "",
+				launch: "",
+				clone: "",
 				launchPid: 0,
 				model: proposal.model,
 				launchModel: "",
