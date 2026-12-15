@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { writeFileAtomic } from "./lock.ts";
 import { clip } from "./render.ts";
@@ -52,6 +52,36 @@ export function transcriptPath(sessions: string, id: string): string {
 		for (const entry of entries) {
 			if (entry.length > id.length + 7 && entry.endsWith(`_${id}.jsonl`)) return join(base, entry);
 		}
+	}
+	return "";
+}
+
+const TRANSCRIPT_HEAD_BYTES = 64 * 1024;
+
+/** The folder a transcript's session runs in, from its session header, or nothing when the head names none. */
+export function transcriptCwd(path: string): string {
+	let head: string;
+	try {
+		const handle = openSync(path, "r");
+		try {
+			const buffer = Buffer.alloc(TRANSCRIPT_HEAD_BYTES);
+			head = buffer.toString("utf8", 0, readSync(handle, buffer, 0, buffer.length, 0));
+		} finally {
+			closeSync(handle);
+		}
+	} catch {
+		return "";
+	}
+	for (const line of head.split("\n")) {
+		let entry: unknown;
+		try {
+			entry = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (entry === null || typeof entry !== "object") continue;
+		const { type, cwd } = entry as Record<string, unknown>;
+		if (type === "session") return typeof cwd === "string" ? cwd : "";
 	}
 	return "";
 }
