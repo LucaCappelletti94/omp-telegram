@@ -2,61 +2,154 @@
 	"data": {
 		"w0": {
 			"pullRequest": {
-				"number": 2829,
+				"number": 411,
 				"state": "OPEN",
 				"isDraft": false,
-				"headRefOid": "ecc3f18328c07db72dab137bbfe8137381fdb430",
+				"headRefOid": "d2b59b117d7f1fb26661d3885409ee2ae813d38f",
 				"baseRefName": "main",
-				"baseRefOid": "2ff068b30954e1d67889550fae8539640422c61a",
+				"baseRefOid": "3932e8dc88b96448ed0e5443ceedc75164e7cafa",
 				"mergeable": "MERGEABLE",
 				"reviews": {
 					"nodes": [
 						{
-							"id": "PRR_kwDOBy9GHc8AAAABWSRzQA",
+							"id": "PRR_kwDOTG7O6M8AAAABe4SMbg",
 							"author": {
-								"login": "LucaCappelletti94"
+								"login": "github-actions"
 							},
-							"state": "CHANGES_REQUESTED",
-							"body": "`SQLiteDialect::prec_value` matches every variant, so it needs the new one too. \n\n```diff\n-            Precedence::MulDivModOp => 40,\n+            Precedence::MulDivModOp | Precedence::UnaryPlusMinus => 40,\n```\n\nI have looked into whether this precedence bug applies also to the other dialects, and it does in some, so it will need to be addressed. DuckDB, MySQL and MariaDB all bind `^` tighter than `*` (`2 * 3 ^ 2` is 18 in DuckDB 1.4.4, and `2 * 3 ^ 1` is 4 in MySQL 8.4 and MariaDB 11.8), while the DuckDB and MySQL dialects parse `(2 * 3) ^ n`. The DuckDB dialect also parses `^` as `BitwiseXor`, although it is exponentiation there. Those fixes are outside this PR and can follow separately once the new level lands, since their tables need `UnaryPlusMinus` above `Caret`. If you happen to have time, such PRs would be welcomed.",
-							"submittedAt": "2026-11-05T19:17:50Z"
+							"state": "COMMENTED",
+							"body": "These duplicates are not on lines GitHub shows in this pull request diff, the inline comment cannot attach there. The links point at the copies on the head commit.\n\n- group context  [`src/test_harnesses/decoder_roundtrip.rs:1185-1193`](https://github.com/connetto-rs/subql/blob/7d5706c6b7d8e9ae70043203cdaf003c2d3b6244/src/test_harnesses/decoder_roundtrip.rs#L1185-L1193)  `subql::test_harnesses::decoder_roundtrip::decoder_roundtrip`\n\n[echoes](https://github.com/LucaCappelletti94/cargo-echoes) · [👎 Report a wrong review](https://github.com/LucaCappelletti94/cargo-echoes/issues/new?template=wrong-review.yml&title=Wrong%20review%20on%20connetto-rs%2Fsubql%23411%2C%20review&version=0.12.0&review=https%3A%2F%2Fgithub.com%2Fconnetto-rs%2Fsubql%2Fpull%2F411&group=tests%2Fit%2Fdifferential%2Foracle.rs%3A261%20%20it%3A%3Adifferential%3A%3Aoracle%3A%3AMySqlOracle%3A%3Aanswer%0Atests%2Fit%2Fdifferential%2Foracle.rs%3A300%20%20it%3A%3Adifferential%3A%3Aoracle%3A%3ASqliteOracle%3A%3Aanswer%0Asrc%2Fpatchset%2Fcatalog_apply.rs%3A197%20%20subql%3A%3Apatchset%3A%3Acatalog_apply%3A%3Areconstruct_patchset%0Asrc%2Fpatchset%2Fcatalog_apply.rs%3A251%20%20subql%3A%3Apatchset%3A%3Acatalog_apply%3A%3Areconstruct_changeset%0Atests%2Fit%2Fsemantics_bpchar.rs%3A86%20%20it%3A%3Asemantics_bpchar%3A%3Achar_ordering_ignores_trailing_spaces%0Atests%2Fit%2Fsemantics_bpchar.rs%3A387%20%20it%3A%3Asemantics_bpchar%3A%3Abetween_applies_the_padding_rule_to_both_bounds%0Abenches%2Fdispatch.rs%3A164%20%20dispatch%3A%3Adispatch_scaling_benchmark%0Abenches%2Fdispatch.rs%3A203%20%20dispatch%3A%3Adispatch_kind_scaling_benchmark%0Abenches%2Fdispatch.rs%3A228%20%20dispatch%3A%3Adispatch_kind_scaling_benchmark%0Abenches%2Fdispatch.rs%3A273%20%20dispatch%3A%3Aindex_efficiency_benchmark%0Abenches%2Fdispatch.rs%3A304%20%20dispatch%3A%3Aindex_efficiency_benchmark%0Abenches%2Fdispatch.rs%3A338%20%20dispatch%3A%3Aindex_efficiency_benchmark%0Aand%2049%20more) · [❤️ Support echoes](https://github.com/sponsors/LucaCappelletti94)\n\n<!-- echoes:v1 scope=. review -->",
+							"submittedAt": "2026-12-16T08:24:37Z"
 						},
 						{
-							"id": "PRR_kwDOBy9GHc8AAAABWdLEtA",
+							"id": "PRR_kwDOTG7O6M8AAAABe4SmLA",
 							"author": {
-								"login": "LucaCappelletti94"
+								"login": "github-actions"
 							},
-							"state": "CHANGES_REQUESTED",
-							"body": "In a little while I will open a PR adding a fuzzer exactly aimed at finding these issues, do use it before the next review round as I think it could be useful. It unfortunately finds still several expression priority issues.",
-							"submittedAt": "2026-11-06T14:57:21Z"
+							"state": "DISMISSED",
+							"body": "<!-- refquiem -->",
+							"submittedAt": "2026-12-16T08:25:11Z"
 						},
 						{
-							"id": "PRR_kwDOBy9GHc8AAAABWrklMQ",
+							"id": "PRR_kwDOTG7O6M8AAAABe5M-jQ",
 							"author": {
-								"login": "LucaCappelletti94"
+								"login": "github-actions"
 							},
-							"state": "CHANGES_REQUESTED",
-							"body": "",
-							"submittedAt": "2026-11-08T07:31:16Z"
+							"state": "COMMENTED",
+							"body": "These duplicates are not on lines GitHub shows in this pull request diff, the inline comment cannot attach there. The links point at the copies on the head commit.\n\n- group context  [`src/test_harnesses/decoder_roundtrip.rs:1185-1193`](https://github.com/connetto-rs/subql/blob/d2b59b117d7f1fb26661d3885409ee2ae813d38f/src/test_harnesses/decoder_roundtrip.rs#L1185-L1193)  `subql::test_harnesses::decoder_roundtrip::decoder_roundtrip`\n\n[echoes](https://github.com/LucaCappelletti94/cargo-echoes) · [👎 Report a wrong review](https://github.com/LucaCappelletti94/cargo-echoes/issues/new?template=wrong-review.yml&title=Wrong%20review%20on%20connetto-rs%2Fsubql%23411%2C%20review&version=0.12.0&review=https%3A%2F%2Fgithub.com%2Fconnetto-rs%2Fsubql%2Fpull%2F411&group=tests%2Fit%2Fdifferential%2Foracle.rs%3A261%20%20it%3A%3Adifferential%3A%3Aoracle%3A%3AMySqlOracle%3A%3Aanswer%0Atests%2Fit%2Fdifferential%2Foracle.rs%3A300%20%20it%3A%3Adifferential%3A%3Aoracle%3A%3ASqliteOracle%3A%3Aanswer%0Asrc%2Fpatchset%2Fcatalog_apply.rs%3A197%20%20subql%3A%3Apatchset%3A%3Acatalog_apply%3A%3Areconstruct_patchset%0Asrc%2Fpatchset%2Fcatalog_apply.rs%3A251%20%20subql%3A%3Apatchset%3A%3Acatalog_apply%3A%3Areconstruct_changeset%0Atests%2Fit%2Fsemantics_bpchar.rs%3A86%20%20it%3A%3Asemantics_bpchar%3A%3Achar_ordering_ignores_trailing_spaces%0Atests%2Fit%2Fsemantics_bpchar.rs%3A387%20%20it%3A%3Asemantics_bpchar%3A%3Abetween_applies_the_padding_rule_to_both_bounds%0Abenches%2Fdispatch.rs%3A164%20%20dispatch%3A%3Adispatch_scaling_benchmark%0Abenches%2Fdispatch.rs%3A203%20%20dispatch%3A%3Adispatch_kind_scaling_benchmark%0Abenches%2Fdispatch.rs%3A228%20%20dispatch%3A%3Adispatch_kind_scaling_benchmark%0Abenches%2Fdispatch.rs%3A273%20%20dispatch%3A%3Aindex_efficiency_benchmark%0Abenches%2Fdispatch.rs%3A304%20%20dispatch%3A%3Aindex_efficiency_benchmark%0Abenches%2Fdispatch.rs%3A338%20%20dispatch%3A%3Aindex_efficiency_benchmark%0Aand%2049%20more) · [❤️ Support echoes](https://github.com/sponsors/LucaCappelletti94)\n\n<!-- echoes:v1 scope=. review -->",
+							"submittedAt": "2026-12-16T09:30:27Z"
+						}
+					]
+				},
+				"comments": {
+					"nodes": [
+						{
+							"id": "IC_kwDOTG7O6M8AAAABztTo_w",
+							"author": {
+								"login": "codecov"
+							},
+							"authorAssociation": "NONE",
+							"body": "## [Codecov](https://app.codecov.io/gh/connetto-rs/subql/pull/411?dropdown=coverage&src=pr&el=h1&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=connetto-rs) Report\n:x: Patch coverage is `96.03659%` with `13 lines` in your changes missing coverage. Please review.\n| [Files with missing lines](https://app.codecov.io/gh/connetto-rs/subql/pull/411?dropdown=coverage&src=pr&el=tree&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=connetto-rs) | Patch % | Lines |\n|---|---|---|\n| [src/test\\_harnesses/harness\\_functions.rs](https://app.codecov.io/gh/connetto-rs/subql/pull/411?src=pr&el=tree&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=connetto-rs#diff-c3JjL3Rlc3RfaGFybmVzc2VzL2hhcm5lc3NfZnVuY3Rpb25zLnJz) | 46.15% | [0 Missing and 7 partials :warning: ](https://app.codecov.io/gh/connetto-rs/subql/pull/411?src=pr&el=tree&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=connetto-rs) |\n| [src/visibility/row\\_image.rs](https://app.codecov.io/gh/connetto-rs/subql/pull/411?src=pr&el=tree&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=connetto-rs#diff-c3JjL3Zpc2liaWxpdHkvcm93X2ltYWdlLnJz) | 85.71% | [3 Missing and 2 partials :warning: ](https://app.codecov.io/gh/connetto-rs/subql/pull/411?src=pr&el=tree&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=connetto-rs) |\n| [src/test\\_harnesses/decoder\\_roundtrip.rs](https://app.codecov.io/gh/connetto-rs/subql/pull/411?src=pr&el=tree&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=connetto-rs#diff-c3JjL3Rlc3RfaGFybmVzc2VzL2RlY29kZXJfcm91bmR0cmlwLnJz) | 88.88% | [0 Missing and 1 partial :warning: ](https://app.codecov.io/gh/connetto-rs/subql/pull/411?src=pr&el=tree&utm_medium=referral&utm_source=github&utm_content=comment&utm_campaign=pr+comments&utm_term=connetto-rs) |\n\n:loudspeaker: Thoughts on this report? [Let us know!](https://github.com/codecov/feedback/issues/255)",
+							"url": "https://github.com/connetto-rs/subql/pull/411#issuecomment-7765027071",
+							"createdAt": "2026-12-16T09:06:30Z",
+							"viewerDidAuthor": false
 						}
 					]
 				},
 				"statusCheckRollup": {
 					"commit": {
-						"oid": "ecc3f18328c07db72dab137bbfe8137381fdb430"
+						"oid": "d2b59b117d7f1fb26661d3885409ee2ae813d38f"
 					},
 					"contexts": {
 						"nodes": [
 							{
 								"__typename": "CheckRun",
-								"name": "Label dialects",
+								"name": "security audit",
 								"status": "COMPLETED",
 								"conclusion": "SUCCESS"
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "fmt + clippy",
+								"status": "COMPLETED",
+								"conclusion": "SUCCESS"
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "Echoes root",
+								"status": "COMPLETED",
+								"conclusion": "SUCCESS"
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "refquiem",
+								"status": "COMPLETED",
+								"conclusion": "SUCCESS"
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "Echoes fuzz",
+								"status": "COMPLETED",
+								"conclusion": "SUCCESS"
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "check (${{ matrix.profile.name }})",
+								"status": "COMPLETED",
+								"conclusion": "SKIPPED"
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "check (${{ matrix.target }}, no_std)",
+								"status": "COMPLETED",
+								"conclusion": "SKIPPED"
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "test build (all features)",
+								"status": "IN_PROGRESS",
+								"conclusion": null
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "tests (default)",
+								"status": "IN_PROGRESS",
+								"conclusion": null
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "docs + doctests",
+								"status": "COMPLETED",
+								"conclusion": "SKIPPED"
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "msrv (1.95)",
+								"status": "COMPLETED",
+								"conclusion": "SKIPPED"
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "bench compile check",
+								"status": "COMPLETED",
+								"conclusion": "SKIPPED"
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "fuzz target compile check",
+								"status": "COMPLETED",
+								"conclusion": "SKIPPED"
+							},
+							{
+								"__typename": "CheckRun",
+								"name": "Cargo Deny",
+								"status": "COMPLETED",
+								"conclusion": "SKIPPED"
 							}
 						]
 					}
 				},
 				"baseRepository": {
-					"nameWithOwner": "apache/datafusion-sqlparser-rs",
+					"nameWithOwner": "connetto-rs/subql",
 					"defaultBranchRef": {
 						"name": "main"
 					}
@@ -73,8 +166,8 @@
 			"path": ["w1", "pullRequest"],
 			"locations": [
 				{
-					"line": 12,
-					"column": 68
+					"line": 13,
+					"column": 55
 				}
 			],
 			"message": "Could not resolve to a PullRequest with the number of 999999."

@@ -417,6 +417,7 @@ const watch = (extra = {}) => ({
 	greenSent: false,
 	conflictSent: false,
 	reviews: [],
+	comments: [],
 	base: null,
 	baseOid: null,
 	baseSince: NOW,
@@ -437,6 +438,7 @@ const prData = (state, extra = {}) => ({
 	headRefOid: "h1",
 	commitOid: "h1",
 	reviews: [],
+	comments: [],
 	contexts: [],
 	base: "main",
 	baseOid: "m1",
@@ -445,9 +447,29 @@ const prData = (state, extra = {}) => ({
 	mergeable: "MERGEABLE",
 	...extra,
 });
+const comment = (
+	id,
+	author = "spxg",
+	association = "OWNER",
+	body = "a remark",
+	at = "2026-11-07T10:00:00Z",
+	mine = false,
+) => ({
+	id,
+	author,
+	association,
+	body,
+	url: `https://github.com/o/r/pull/7#issuecomment-${id}`,
+	createdAt: at,
+	mine,
+});
 const first = diffWatch(
 	watch({ seeded: false, head: null }),
-	prData("OPEN", { reviews: [review("r1")], contexts: [checkRun("ci", "FAILURE")] }),
+	prData("OPEN", {
+		reviews: [review("r1")],
+		comments: [comment("c1")],
+		contexts: [checkRun("ci", "FAILURE")],
+	}),
 );
 check("a first poll seeds the watch instead of firing what is already true", first.events.length === 0);
 check(
@@ -455,6 +477,7 @@ check(
 	first.next.seeded === true &&
 		first.next.head === "h1" &&
 		JSON.stringify(first.next.reviews) === '["r1"]' &&
+		JSON.stringify(first.next.comments) === '["c1"]' &&
 		first.next.redSent === true &&
 		first.next.greenSent === false,
 );
@@ -499,6 +522,81 @@ check(
 check(
 	"a review whose author is gone is named honestly",
 	diffWatch(seeded, prData("OPEN", { reviews: [review("r9", null)] })).events[0].reviewer === "an unknown author",
+);
+
+const commented = diffWatch(
+	seeded,
+	prData("OPEN", { reviews: [review("r1")], comments: [comment("c1", "spxg", "OWNER", "please change it")] }),
+);
+check(
+	"a new conversation comment by the owner is a maintainer comment with its author, body and link",
+	commented.events.length === 1 &&
+		commented.events[0].event === "comment" &&
+		commented.events[0].author === "spxg" &&
+		commented.events[0].association === "OWNER" &&
+		commented.events[0].maintainer === true &&
+		commented.events[0].body === "please change it" &&
+		commented.events[0].url === "https://github.com/o/r/pull/7#issuecomment-c1" &&
+		JSON.stringify(commented.next.comments) === '["c1"]',
+);
+check(
+	"a seen comment fires nothing twice",
+	diffWatch(commented.next, prData("OPEN", { reviews: [review("r1")], comments: [comment("c1")] })).events.length === 0,
+);
+check(
+	"members and collaborators comment as maintainers, and anyone else does not",
+	JSON.stringify(
+		diffWatch(
+			seeded,
+			prData("OPEN", {
+				reviews: [review("r1")],
+				comments: [
+					comment("m", "a", "MEMBER"),
+					comment("k", "b", "COLLABORATOR"),
+					comment("n", "c", "NONE"),
+					comment("t", "d", "CONTRIBUTOR"),
+				],
+			}),
+		).events.map((e) => e.maintainer),
+	) === JSON.stringify([true, true, false, false]),
+);
+const own = diffWatch(
+	seeded,
+	prData("OPEN", {
+		reviews: [review("r1")],
+		comments: [comment("c2", "luca", "CONTRIBUTOR", "mine", "2026-11-07T12:00:00Z", true)],
+	}),
+);
+check(
+	"a comment by the account gh acts as is recorded without an update",
+	own.events.length === 0 && JSON.stringify(own.next.comments) === '["c2"]',
+);
+check(
+	"a comment whose author is gone is named honestly",
+	diffWatch(seeded, prData("OPEN", { reviews: [review("r1")], comments: [comment("c3", null, "NONE")] })).events[0]
+		.author === "an unknown author",
+);
+const unrecorded = diffWatch(watch({ comments: null }), prData("OPEN", { comments: [comment("old")] }));
+check(
+	"a watch stored before comments were tracked records the comments already there without reporting them",
+	unrecorded.events.length === 0 && JSON.stringify(unrecorded.next.comments) === '["old"]',
+);
+check(
+	"that watch reports the next comment",
+	diffWatch(unrecorded.next, prData("OPEN", { comments: [comment("old"), comment("new")] })).events[0].event ===
+		"comment",
+);
+check(
+	"fresh reviews and comments arrive in the order they were written",
+	JSON.stringify(
+		diffWatch(
+			seeded,
+			prData("OPEN", {
+				reviews: [review("r1"), review("rl", "bob", "COMMENTED", "late", "2026-11-07T12:00:00Z")],
+				comments: [comment("ce", "spxg", "OWNER", "early", "2026-11-07T11:00:00Z")],
+			}),
+		).events.map((e) => e.event),
+	) === JSON.stringify(["comment", "review"]),
 );
 
 const red = diffWatch(seeded, prData("OPEN", { contexts: [checkRun("ci", "FAILURE")] }));
@@ -551,7 +649,8 @@ check(
 	"an ended watch reports nothing again, whatever the pull request now says",
 	diffWatch(watch({ ended: true }), prData("MERGED")).events.length === 0 &&
 		diffWatch(watch({ ended: true }), null).events.length === 0 &&
-		diffWatch(watch({ ended: true }), prData("OPEN", { reviews: [review("r7")] })).events.length === 0,
+		diffWatch(watch({ ended: true }), prData("OPEN", { reviews: [review("r7")] })).events.length === 0 &&
+		diffWatch(watch({ ended: true }), prData("OPEN", { comments: [comment("c7")] })).events.length === 0,
 );
 check("a closed pull request ends the watch", diffWatch(watch(), prData("CLOSED")).events[0].event === "closed");
 
@@ -672,6 +771,7 @@ const verifiedFields = [
 	"baseRefOid",
 	"mergeable",
 	"reviews(last: 50) { nodes { id author { login } state body submittedAt } }",
+	"comments(last: 50) { nodes { id author { login } authorAssociation body url createdAt viewerDidAuthor } }",
 	"statusCheckRollup { commit { oid } contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
 	"baseRepository { nameWithOwner defaultBranchRef { name } }",
 ].join("\n");
@@ -688,6 +788,8 @@ check(
 		liveParsed.get("w0").gone === false &&
 		liveParsed.get("w0").data.state === "OPEN" &&
 		liveParsed.get("w0").data.reviews.length > 0 &&
+		liveParsed.get("w0").data.comments.length > 0 &&
+		liveParsed.get("w0").data.comments.every((c) => c.association.length > 0 && c.url.startsWith("https://")) &&
 		liveParsed.get("w0").data.contexts.length > 0 &&
 		liveParsed.get("w0").data.commitOid === liveParsed.get("w0").data.headRefOid &&
 		liveParsed.get("w0").data.base === "main" &&
@@ -723,6 +825,28 @@ const response = () => ({
 						reviewNode("r3", "luca", "PENDING", "draft", null),
 					],
 				},
+				comments: {
+					nodes: [
+						{
+							id: "c1",
+							author: { login: "spxg" },
+							authorAssociation: "OWNER",
+							body: "please change it",
+							url: "https://github.com/base/project/pull/7#issuecomment-1",
+							createdAt: "2026-11-07T10:00:00Z",
+							viewerDidAuthor: false,
+						},
+						{
+							id: "c2",
+							author: null,
+							authorAssociation: "NONE",
+							body: "",
+							url: "https://github.com/base/project/pull/7#issuecomment-2",
+							createdAt: "2026-11-07T11:00:00Z",
+							viewerDidAuthor: true,
+						},
+					],
+				},
 				statusCheckRollup: { commit: { oid: "h1" }, contexts: { nodes: [checkRun("ci", "SUCCESS")] } },
 			},
 		},
@@ -736,6 +860,7 @@ const response = () => ({
 				baseRefOid: "m1",
 				baseRepository: null,
 				reviews: { nodes: [] },
+				comments: { nodes: [] },
 				statusCheckRollup: null,
 			},
 		},
@@ -753,6 +878,30 @@ check(
 			.join(",") === "r1,r2",
 );
 check("a review whose account was deleted keeps a null author", parsed.get("w0").data.reviews[1].author === null);
+check(
+	"conversation comments parse with author, association, body, link, time and whether gh's account wrote them",
+	JSON.stringify(parsed.get("w0").data.comments) ===
+		JSON.stringify([
+			{
+				id: "c1",
+				author: "spxg",
+				association: "OWNER",
+				body: "please change it",
+				url: "https://github.com/base/project/pull/7#issuecomment-1",
+				createdAt: "2026-11-07T10:00:00Z",
+				mine: false,
+			},
+			{
+				id: "c2",
+				author: null,
+				association: "NONE",
+				body: "",
+				url: "https://github.com/base/project/pull/7#issuecomment-2",
+				createdAt: "2026-11-07T11:00:00Z",
+				mine: true,
+			},
+		]),
+);
 check(
 	"a pull request without checks parses with no verdict commit and no checks",
 	parsed.get("w1").data.reviews.length === 0 &&
@@ -778,6 +927,8 @@ const withNull = (mutate) => {
 for (const [part, mutate] of [
 	["a review", (pr) => pr.reviews.nodes.push(null)],
 	["the reviews", (pr) => (pr.reviews = null)],
+	["a comment", (pr) => pr.comments.nodes.push(null)],
+	["the comments", (pr) => (pr.comments = null)],
 	["a check", (pr) => pr.statusCheckRollup.contexts.nodes.push(null)],
 	["the checks", (pr) => (pr.statusCheckRollup.contexts = null)],
 	["a parent merge", (pr) => (pr.baseRepository.pullRequests = { nodes: [null] })],
