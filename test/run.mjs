@@ -22612,6 +22612,28 @@ echo done >> ${wghLog}
 		"a watch file without comments is kept and records the comments already there without an update",
 		w1.customs.length === afterReview + 1 && watchOf(w1Id, "someorg", "widget", 9).comments.join(",") === "c1,c2,c3,c4",
 	);
+	setGhTable({
+		"someorg/widget/9": pr(9, "OPEN", {
+			reviews: reviewed,
+			comments: [
+				comment("c1", "spxg", "OWNER", "Thanks for the PR."),
+				comment("c2", "spxg", "OWNER", "I don't think this detects it."),
+				comment("c3", "luca", "CONTRIBUTOR", "Will rework it.", true),
+				comment("c4", "eve", "NONE", "Same here."),
+				comment("c5", "frank", "CONTRIBUTOR", "", false, "2026-11-07T13:00:00Z"),
+			],
+			contexts: [checkRun("ci/build", "SUCCESS")],
+		}),
+	});
+	await tick(w1, [w1], [w1]);
+	const plainComment = w1.customs.at(-1).message.content;
+	check(
+		"a comment by someone who does not maintain the repository is sent unmarked, and an empty one without a body line",
+		w1.customs.length === afterReview + 2 &&
+			plainComment.includes("got a comment from frank (CONTRIBUTOR)") &&
+			plainComment.includes("#issuecomment-c5") &&
+			!plainComment.includes("Comment body:"),
+	);
 	const afterComment = w1.customs.length;
 
 	setGhTable({
@@ -23275,6 +23297,21 @@ echo done >> ${wghLog}
 		join(pdir, "p-malformed-4.json"),
 		JSON.stringify({ kind: "pr", at: Date.now(), owner: "o", name: "r", number: 1, event: "peeled" }),
 	);
+	writeFileSync(
+		join(pdir, "p-malformed-5.json"),
+		JSON.stringify({
+			kind: "pr",
+			at: Date.now(),
+			owner: "o",
+			name: "r",
+			number: 1,
+			event: "comment",
+			author: "x",
+			association: "OWNER",
+			maintainer: true,
+			body: "z",
+		}),
+	);
 	const malformedBefore = w3.customs.length;
 	w3.heartbeat();
 	await w3.pump(200);
@@ -23282,7 +23319,8 @@ echo done >> ${wghLog}
 		"a malformed pr pending item is discarded by the drain",
 		w3.customs.length === malformedBefore &&
 			!existsSync(join(pdir, "p-malformed-1.json")) &&
-			!existsSync(join(pdir, "p-malformed-4.json")),
+			!existsSync(join(pdir, "p-malformed-4.json")) &&
+			!existsSync(join(pdir, "p-malformed-5.json")),
 	);
 
 	// A validation error is a whole-query failure, so every stored state is kept.
@@ -23660,6 +23698,20 @@ echo done >> ${wghLog}
 			redSent: false,
 			greenSent: false,
 			reviews: [1],
+		}),
+		JSON.stringify({
+			owner: "o",
+			name: "r",
+			number: 9,
+			url: "u",
+			by: w1Id,
+			at: 1,
+			seeded: false,
+			head: null,
+			redSent: false,
+			greenSent: false,
+			reviews: [],
+			comments: [1],
 		}),
 		JSON.stringify({
 			owner: "o",
