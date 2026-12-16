@@ -22405,6 +22405,7 @@ echo done >> ${wghLog}
 		baseRefOid: "m1",
 		baseRepository: { defaultBranchRef: { name: "main" } },
 		reviews: { nodes: extra.reviews ?? [] },
+		comments: { nodes: extra.comments ?? [] },
 		statusCheckRollup: {
 			commit: { oid: extra.commitOid ?? extra.head ?? "h1" },
 			contexts: { nodes: extra.contexts ?? [] },
@@ -22417,6 +22418,15 @@ echo done >> ${wghLog}
 		state,
 		body,
 		submittedAt,
+	});
+	const comment = (id, login, association, body, viewerDidAuthor = false, createdAt = "2026-11-07T10:00:00Z") => ({
+		id,
+		author: { login },
+		authorAssociation: association,
+		body,
+		url: `https://github.com/someorg/widget/pull/9#issuecomment-${id}`,
+		createdAt,
+		viewerDidAuthor,
 	});
 	const checkRun = (name, conclusion, status = "COMPLETED") => ({ __typename: "CheckRun", name, conclusion, status });
 	const statusCtx = (context, state) => ({ __typename: "StatusContext", context, state });
@@ -22481,6 +22491,7 @@ echo done >> ${wghLog}
 	setGhTable({
 		"someorg/widget/9": pr(9, "OPEN", {
 			reviews: [review("r1", "alice", "COMMENTED", "Looks mostly right.")],
+			comments: [comment("c1", "spxg", "OWNER", "Thanks for the PR.")],
 			contexts: [checkRun("ci/build", "FAILURE"), statusCtx("codecov/patch", "SUCCESS")],
 		}),
 	});
@@ -22490,7 +22501,7 @@ echo done >> ${wghLog}
 		!added.isError &&
 			prText(added).includes("Watching someorg/widget#9") &&
 			prText(added).includes("CI red on ci/build") &&
-			prText(added).includes("1 review already seen"),
+			prText(added).includes("1 review and 1 comment already seen"),
 	);
 	const addedWatch = watchOf(w1Id, "someorg", "widget", 9);
 	check(
@@ -22501,7 +22512,8 @@ echo done >> ${wghLog}
 			addedWatch.head === "h1" &&
 			addedWatch.redSent === true &&
 			addedWatch.greenSent === false &&
-			addedWatch.reviews.join(",") === "r1",
+			addedWatch.reviews.join(",") === "r1" &&
+			addedWatch.comments.join(",") === "c1",
 	);
 	check(
 		"a second add of the same pull request says it is already watched",
@@ -22548,6 +22560,60 @@ echo done >> ${wghLog}
 	await tick(w1, [w1], [w1]);
 	check("repeating the same state sends nothing twice", w1.customs.length === afterReview);
 
+	// A maintainer's conversation comment wakes the watcher, and the user's own comment is recorded silently.
+	const reviewed = [
+		review("r1", "alice", "COMMENTED", "Looks mostly right."),
+		review("r2", "CodeRabbit", "APPROVED", "LGTM."),
+	];
+	setGhTable({
+		"someorg/widget/9": pr(9, "OPEN", {
+			reviews: reviewed,
+			comments: [
+				comment("c1", "spxg", "OWNER", "Thanks for the PR."),
+				comment("c2", "spxg", "OWNER", "I don't think this detects it.", false, "2026-11-07T11:00:00Z"),
+				comment("c3", "luca", "CONTRIBUTOR", "Will rework it.", true, "2026-11-07T12:00:00Z"),
+			],
+			contexts: [checkRun("ci/build", "SUCCESS")],
+		}),
+	});
+	await tick(w1, [w1], [w1]);
+	const commentNews = w1.customs.slice(afterReview);
+	check(
+		"a maintainer's comment wakes the idle watcher marked as such, with its link and body",
+		commentNews.length === 1 &&
+			commentNews[0].message.content.includes("maintainer comment from spxg (OWNER)") &&
+			commentNews[0].message.content.includes("https://github.com/someorg/widget/pull/9#issuecomment-c2") &&
+			commentNews[0].message.content.includes("I don't think this detects it.") &&
+			commentNews[0].options.deliverAs === "aside" &&
+			commentNews[0].options.triggerTurn === true,
+	);
+	check(
+		"the watch records the user's own comment without reporting it",
+		watchOf(w1Id, "someorg", "widget", 9).comments.join(",") === "c1,c2,c3",
+	);
+	// A watch file written before comments were tracked records the ones already there without reporting them.
+	const legacyPath = join(watchesDir, w1Id, "someorg+widget+9.json");
+	const { comments: _dropped, ...legacy } = JSON.parse(readFileSync(legacyPath, "utf8"));
+	writeFileSync(legacyPath, JSON.stringify(legacy));
+	setGhTable({
+		"someorg/widget/9": pr(9, "OPEN", {
+			reviews: reviewed,
+			comments: [
+				comment("c1", "spxg", "OWNER", "Thanks for the PR."),
+				comment("c2", "spxg", "OWNER", "I don't think this detects it."),
+				comment("c3", "luca", "CONTRIBUTOR", "Will rework it.", true),
+				comment("c4", "eve", "NONE", "Same here."),
+			],
+			contexts: [checkRun("ci/build", "SUCCESS")],
+		}),
+	});
+	await tick(w1, [w1], [w1]);
+	check(
+		"a watch file without comments is kept and records the comments already there without an update",
+		w1.customs.length === afterReview + 1 && watchOf(w1Id, "someorg", "widget", 9).comments.join(",") === "c1,c2,c3,c4",
+	);
+	const afterComment = w1.customs.length;
+
 	setGhTable({
 		"someorg/widget/9": pr(9, "OPEN", {
 			reviews: [
@@ -22559,7 +22625,7 @@ echo done >> ${wghLog}
 		}),
 	});
 	await tick(w1, [w1], [w1]);
-	const conflictNews = w1.customs.slice(afterReview);
+	const conflictNews = w1.customs.slice(afterComment);
 	check(
 		"a pull request turning unmergeable wakes the idle watcher once",
 		conflictNews.length === 1 &&
@@ -22570,7 +22636,7 @@ echo done >> ${wghLog}
 			watchOf(w1Id, "someorg", "widget", 9).conflictSent === true,
 	);
 	await tick(w1, [w1], [w1]);
-	check("a standing conflict is not sent twice", w1.customs.length === afterReview + 1);
+	check("a standing conflict is not sent twice", w1.customs.length === afterComment + 1);
 	setGhTable({
 		"someorg/widget/9": pr(9, "OPEN", {
 			reviews: [
@@ -22686,7 +22752,7 @@ echo done >> ${wghLog}
 	const c1 = await prOf(w1, { action: "add", url: URL11 });
 	check(
 		"add of a draft-free red pull request reports both reviews",
-		prText(c1).includes("open, CI red on ci/lint") && prText(c1).includes("2 reviews already seen"),
+		prText(c1).includes("open, CI red on ci/lint") && prText(c1).includes("2 reviews and 0 comments already seen"),
 	);
 	// w3's own single pull request, queried with its own alias.
 	setGhTable({
@@ -28468,6 +28534,7 @@ esac
 			pullRequests: { nodes: parentMerge ? [parentMerge] : [] },
 		},
 		reviews: { nodes: [] },
+		comments: { nodes: [] },
 		statusCheckRollup: null,
 	});
 	const serveBase = (base, baseOid, parentMerge) =>

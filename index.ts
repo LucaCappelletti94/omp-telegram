@@ -1603,7 +1603,7 @@ type PendingItem =
 			owner: string;
 			name: string;
 			number: number;
-			event: Exclude<PrEvent, "review" | "ci-red">;
+			event: Exclude<PrEvent, "review" | "comment" | "ci-red">;
 	  }
 	| { kind: "pr"; at: number; owner: string; name: string; number: number; event: "ci-red"; checks: string[] }
 	| {
@@ -1616,6 +1616,19 @@ type PendingItem =
 			reviewer: string;
 			verdict: string;
 			body: string;
+	  }
+	| {
+			kind: "pr";
+			at: number;
+			owner: string;
+			name: string;
+			number: number;
+			event: "comment";
+			author: string;
+			association: string;
+			maintainer: boolean;
+			body: string;
+			url: string;
 	  };
 
 function isEdge(value: unknown): value is GraphNode["edges"][number] {
@@ -1854,6 +1867,15 @@ function pendingItemOf(raw: unknown): PendingItem | null {
 				? (item as unknown as PendingItem)
 				: null;
 		}
+		if (item.event === "comment") {
+			return typeof item.author === "string" &&
+				typeof item.association === "string" &&
+				typeof item.maintainer === "boolean" &&
+				typeof item.body === "string" &&
+				typeof item.url === "string"
+				? (item as unknown as PendingItem)
+				: null;
+		}
 		if (item.event === "ci-red") {
 			const checks = item.checks;
 			return Array.isArray(checks) && checks.length > 0 && checks.every((check) => typeof check === "string")
@@ -1901,7 +1923,7 @@ function launchText(item: Extract<PendingItem, { kind: "launch" }>): string {
 	return `Automatic upstream-launch update, written by no one: ${item.text} This is a status update, not a message, so there is no one to reply to.`;
 }
 
-const PR_EVENT_PHRASE: Record<Exclude<PrEvent, "review">, string> = {
+const PR_EVENT_PHRASE: Record<Exclude<PrEvent, "review" | "comment">, string> = {
 	merged: "was merged",
 	closed: "was closed without merging",
 	"ci-red": "has CI red on its head commit",
@@ -1917,9 +1939,11 @@ function prLink(owner: string, name: string, number: number): string {
 /** The short line a PR-watch event gets on its watcher's resume card. */
 function prSummary(item: Extract<PendingItem, { kind: "pr" }>): string {
 	const link = prLink(item.owner, item.name, item.number);
-	return item.event === "review"
-		? `pull request ${link} got a review from ${item.reviewer}`
-		: `pull request ${link} ${PR_EVENT_PHRASE[item.event]}`;
+	if (item.event === "review") return `pull request ${link} got a review from ${item.reviewer}`;
+	if (item.event === "comment") {
+		return `pull request ${link} got a ${item.maintainer ? "maintainer comment" : "comment"} from ${item.author} (${item.association})`;
+	}
+	return `pull request ${link} ${PR_EVENT_PHRASE[item.event]}`;
 }
 
 /** What the watcher's model reads when a watched pull request reaches an event. */
@@ -1928,6 +1952,10 @@ function prText(item: Extract<PendingItem, { kind: "pr" }>): string {
 	if (item.event === "review") {
 		lines.push(`Verdict: ${item.verdict}.`);
 		if (item.body.length > 0) lines.push(`Review body: ${item.body}`);
+	}
+	if (item.event === "comment") {
+		lines.push(`Comment: ${item.url}`);
+		if (item.body.length > 0) lines.push(`Comment body: ${item.body}`);
 	}
 	if (item.event === "ci-red") lines.push(`Failing checks: ${item.checks.join(", ")}.`);
 	lines.push("This is a status update, not a message, so there is no one to reply to.");
@@ -11259,6 +11287,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		if (w.head !== null && typeof w.head !== "string") return null;
 		if (typeof w.redSent !== "boolean" || typeof w.greenSent !== "boolean") return null;
 		if (!Array.isArray(w.reviews) || !w.reviews.every((id) => typeof id === "string")) return null;
+		const comments = w.comments ?? null;
+		if (comments !== null && (!Array.isArray(comments) || !comments.every((id) => typeof id === "string"))) {
+			return null;
+		}
 		return {
 			url: w.url as string,
 			owner: w.owner,
@@ -11274,6 +11306,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// A watch file without the field has reported no conflict.
 			conflictSent: w.conflictSent === true,
 			reviews: w.reviews as string[],
+			comments: comments as string[] | null,
 			base: typeof w.base === "string" ? w.base : null,
 			baseOid: typeof w.baseOid === "string" ? w.baseOid : null,
 			baseSince: typeof w.baseSince === "number" ? w.baseSince : w.at,
@@ -11305,6 +11338,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			greenSent: false,
 			conflictSent: false,
 			reviews: [],
+			comments: [],
 			base: null,
 			baseOid: null,
 			baseSince: Date.now(),
@@ -11492,24 +11526,38 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 									verdict: event.verdict,
 									body: clip(event.body, 500),
 								}
-							: event.event === "ci-red"
+							: event.event === "comment"
 								? {
 										kind: "pr",
 										at: Date.now() + order,
 										owner: watch.owner,
 										name: watch.name,
 										number: watch.number,
-										event: "ci-red",
-										checks: event.checks,
+										event: "comment",
+										author: event.author,
+										association: event.association,
+										maintainer: event.maintainer,
+										body: clip(event.body, 500),
+										url: event.url,
 									}
-								: {
-										kind: "pr",
-										at: Date.now() + order,
-										owner: watch.owner,
-										name: watch.name,
-										number: watch.number,
-										event: event.event,
-									};
+								: event.event === "ci-red"
+									? {
+											kind: "pr",
+											at: Date.now() + order,
+											owner: watch.owner,
+											name: watch.name,
+											number: watch.number,
+											event: "ci-red",
+											checks: event.checks,
+										}
+									: {
+											kind: "pr",
+											at: Date.now() + order,
+											owner: watch.owner,
+											name: watch.name,
+											number: watch.number,
+											event: event.event,
+										};
 					order += 1;
 					// The item is written before the watch state, so a crash in between repeats an event rather than losing one.
 					writePrivateJson(
@@ -13133,7 +13181,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "pr_watch",
 		label: "PR Watch",
-		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, when the head commit's CI turns red or fully green, and when it starts to conflict with its base branch so GitHub cannot merge it. Each update joins your running turn, or wakes you when idle. The pull requests a \`gh pr create\` in bash opens for you, those opened within a week for a branch you pushed from bash, and the one you name in \`session_graph\` are watched without asking, so other pull requests need \`add\`.`,
+		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, when anyone but you comments in its conversation, with maintainers' comments marked, when the head commit's CI turns red or fully green, and when it starts to conflict with its base branch so GitHub cannot merge it. Each update joins your running turn, or wakes you when idle. The pull requests a \`gh pr create\` in bash opens for you, those opened within a week for a branch you pushed from bash, and the one you name in \`session_graph\` are watched without asking, so other pull requests need \`add\`.`,
 		approval: "read",
 		parameters: z.object({
 			action: z.string().optional(),
@@ -13225,7 +13273,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			}
 			// The watch is seeded with what add saw, so the first poll reports only what is new.
 			const verdict = verdictOf(data);
-			const watchCount = data.reviews.length;
+			const reviewCount = data.reviews.length;
+			const commentCount = data.comments.length;
 			writePrivateJson(dir, `${name}.json`, {
 				url,
 				owner: key.owner,
@@ -13240,6 +13289,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				greenSent: verdict === "green",
 				conflictSent: data.mergeable === "CONFLICTING",
 				reviews: data.reviews.map((review) => review.id),
+				comments: data.comments.map((comment) => comment.id),
 			});
 			const state = data.isDraft ? "open (draft)" : "open";
 			const ci =
@@ -13248,10 +13298,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					: verdict === "green"
 						? "CI green"
 						: "CI still running";
-			const seen = watchCount === 1 ? "1 review" : `${watchCount} reviews`;
+			const seen = `${reviewCount === 1 ? "1 review" : `${reviewCount} reviews`} and ${commentCount === 1 ? "1 comment" : `${commentCount} comments`}`;
 			const conflict = data.mergeable === "CONFLICTING" ? ", in conflict with its base branch" : "";
 			return reply(
-				`Watching ${key.owner}/${key.name}#${key.number} (${url}).\nCurrent state: ${state}, ${ci}${conflict}, ${seen} already seen.\nA merge or close wakes you with an update written by no one. A new review, the CI turning red or green on a new head, or a new conflict with its base branch joins your running turn or waits for your next one.`,
+				`Watching ${key.owner}/${key.name}#${key.number} (${url}).\nCurrent state: ${state}, ${ci}${conflict}, ${seen} already seen.\nA merge or close wakes you with an update written by no one. A new review or comment, the CI turning red or green on a new head, or a new conflict with its base branch joins your running turn or waits for your next one.`,
 				{ url, state },
 			);
 		},

@@ -133,6 +133,19 @@ export interface WatchReview {
 	body: string;
 	submittedAt: string;
 }
+/** A conversation comment on the pull request, as opposed to a review or a comment inside one. */
+export interface WatchComment {
+	id: string;
+	/** Null when the commenter's account was deleted. */
+	author: string | null;
+	/** GitHub's `authorAssociation` of the commenter with the repository, such as `OWNER` or `NONE`. */
+	association: string;
+	body: string;
+	url: string;
+	createdAt: string;
+	/** The comment was written by the GitHub account `gh` acts as. */
+	mine: boolean;
+}
 export interface ParentMerge {
 	number: number;
 	mergedAt: string;
@@ -147,6 +160,7 @@ export interface WatchPrData {
 	/** The commit the checks belong to, null when the pull request has no checks. */
 	commitOid: string | null;
 	reviews: WatchReview[];
+	comments: WatchComment[];
 	contexts: WatchContext[];
 	/** The branch the pull request merges into, and the commit that branch points at. */
 	base: string;
@@ -158,7 +172,7 @@ export interface WatchPrData {
 	mergeable: string;
 }
 
-export const PR_EVENTS = ["merged", "closed", "review", "ci-red", "ci-green", "conflict", "gone"] as const;
+export const PR_EVENTS = ["merged", "closed", "review", "comment", "ci-red", "ci-green", "conflict", "gone"] as const;
 export type PrEvent = (typeof PR_EVENTS)[number];
 
 /** The stored state of one watch, one file per watching session per pull request. */
@@ -181,6 +195,8 @@ export interface PrWatch {
 	/** The pull request's conflict with its base was reported and GitHub has not called it mergeable since. */
 	conflictSent: boolean;
 	reviews: string[];
+	/** The conversation comments seen, null until a poll records those already there without reporting them. */
+	comments: string[] | null;
 	/** The base branch and its commit at the last poll, null before a poll recorded them. */
 	base: string | null;
 	baseOid: string | null;
@@ -205,7 +221,10 @@ export type WatchEvent =
 	| { event: "ci-green" }
 	| { event: "conflict" }
 	| { event: "ci-red"; checks: string[] }
-	| { event: "review"; reviewer: string; verdict: string; body: string };
+	| { event: "review"; reviewer: string; verdict: string; body: string }
+	| { event: "comment"; author: string; association: string; maintainer: boolean; body: string; url: string };
+
+const MAINTAINER_ASSOCIATIONS: Record<string, true> = { OWNER: true, MEMBER: true, COLLABORATOR: true };
 
 const OK_CONCLUSIONS: Record<string, true> = { SUCCESS: true, NEUTRAL: true, SKIPPED: true };
 
@@ -267,6 +286,7 @@ export function buildWatchQuery(entries: readonly WatchQueryEntry[]): string {
 		"baseRefOid",
 		"mergeable",
 		"reviews(last: 50) { nodes { id author { login } state body submittedAt } }",
+		"comments(last: 50) { nodes { id author { login } authorAssociation body url createdAt viewerDidAuthor } }",
 		"statusCheckRollup { commit { oid } contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
 	].join("\n");
 	const aliases = entries.map((entry) => {
@@ -311,6 +331,17 @@ interface GqlPullRequest {
 			state: string;
 			body: string;
 			submittedAt: string | null;
+		} | null)[];
+	} | null;
+	comments: {
+		nodes: ({
+			id: string;
+			author: { login: string } | null;
+			authorAssociation: string;
+			body: string;
+			url: string;
+			createdAt: string;
+			viewerDidAuthor: boolean;
 		} | null)[];
 	} | null;
 	statusCheckRollup: { commit: { oid: string }; contexts: { nodes: (WatchContext | null)[] } | null } | null;
@@ -359,15 +390,16 @@ function complete<T>(items: readonly (T | null)[] | null | undefined): T[] | nul
 }
 
 /**
- * Submitted reviews and the latest parent merge from the pull request's base repository, or null when GitHub
- * returned a list or a list item as null, since a poll over a missing review or check would misreport it.
+ * Submitted reviews, conversation comments and the latest parent merge from the pull request's base repository, or
+ * null when GitHub returned a list or a list item as null, since a poll over a missing review or check would misreport it.
  */
 function watchPrOf(pr: GqlPullRequest): WatchPrData | null {
 	const reviewNodes = complete(pr.reviews?.nodes);
+	const commentNodes = complete(pr.comments?.nodes);
 	const contexts = pr.statusCheckRollup === null ? [] : complete(pr.statusCheckRollup.contexts?.nodes);
 	const merges = pr.baseRepository?.pullRequests;
 	const mergeNodes = merges === undefined ? [] : complete(merges?.nodes);
-	if (reviewNodes === null || contexts === null || mergeNodes === null) return null;
+	if (reviewNodes === null || commentNodes === null || contexts === null || mergeNodes === null) return null;
 	const reviews: WatchReview[] = [];
 	for (const review of reviewNodes) {
 		if (review.submittedAt === null) continue;
@@ -396,6 +428,15 @@ function watchPrOf(pr: GqlPullRequest): WatchPrData | null {
 		headRefOid: pr.headRefOid,
 		commitOid: pr.statusCheckRollup?.commit.oid ?? null,
 		reviews,
+		comments: commentNodes.map((comment) => ({
+			id: comment.id,
+			author: comment.author?.login ?? null,
+			association: comment.authorAssociation,
+			body: comment.body,
+			url: comment.url,
+			createdAt: comment.createdAt,
+			mine: comment.viewerDidAuthor,
+		})),
 		contexts,
 		base: pr.baseRefName,
 		baseOid: pr.baseRefOid,
@@ -420,9 +461,11 @@ export function diffWatch(
 	if (data.state === "MERGED") return { events: [{ event: "merged" }], next: { ...watch, ended: true } };
 	if (data.state === "CLOSED") return { events: [{ event: "closed" }], next: { ...watch, ended: true } };
 	const events: WatchEvent[] = [];
+	const seenComments = watch.comments === null ? data.comments.map((comment) => comment.id) : [...watch.comments];
 	const next: PrWatch = {
 		...watch,
 		reviews: [...watch.reviews],
+		comments: seenComments,
 		base: data.base,
 		baseOid: data.baseOid,
 		baseSince: data.base === watch.base ? watch.baseSince : now,
@@ -433,6 +476,7 @@ export function diffWatch(
 		next.seeded = true;
 		next.head = data.headRefOid;
 		next.reviews = data.reviews.map((review) => review.id);
+		next.comments = data.comments.map((comment) => comment.id);
 		const verdict = verdictOf(data);
 		next.redSent = verdict === "red";
 		next.greenSent = verdict === "green";
@@ -444,18 +488,39 @@ export function diffWatch(
 		next.redSent = false;
 		next.greenSent = false;
 	}
-	const fresh = data.reviews
-		.filter((review) => !next.reviews.includes(review.id))
-		.sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
-	for (const review of fresh) {
-		events.push({
-			event: "review",
-			reviewer: review.author ?? "an unknown author",
-			verdict: review.state,
-			body: review.body,
-		});
+	const fresh: { at: string; event: WatchEvent }[] = [];
+	for (const review of data.reviews) {
+		if (next.reviews.includes(review.id)) continue;
 		next.reviews.push(review.id);
+		fresh.push({
+			at: review.submittedAt,
+			event: {
+				event: "review",
+				reviewer: review.author ?? "an unknown author",
+				verdict: review.state,
+				body: review.body,
+			},
+		});
 	}
+	for (const comment of data.comments) {
+		if (seenComments.includes(comment.id)) continue;
+		seenComments.push(comment.id);
+		// The user wrote it, so it is no news to the session acting for them.
+		if (comment.mine) continue;
+		fresh.push({
+			at: comment.createdAt,
+			event: {
+				event: "comment",
+				author: comment.author ?? "an unknown author",
+				association: comment.association,
+				maintainer: MAINTAINER_ASSOCIATIONS[comment.association] === true,
+				body: comment.body,
+				url: comment.url,
+			},
+		});
+	}
+	fresh.sort((a, b) => a.at.localeCompare(b.at));
+	for (const { event } of fresh) events.push(event);
 	const verdict = verdictOf(data);
 	if (verdict === "red" && !next.redSent) {
 		events.push({ event: "ci-red", checks: failingCheckNames(data.contexts) });
