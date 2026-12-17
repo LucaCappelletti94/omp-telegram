@@ -7,6 +7,7 @@
 //   { __gone: "repo" }                    -> alias null, NOT_FOUND on [alias]
 //   { __error: "message" }                -> alias null, a non-NOT_FOUND error on [alias]
 //   { __fail: true }                      -> the whole query fails, as an HTTP 502 does
+// Repository queries read "pulls:<owner>/<name>" or "releases:<owner>/<name>" as a node list, or the markers above.
 import { readFileSync } from "node:fs";
 
 const table = JSON.parse(readFileSync(process.argv[2], "utf8"));
@@ -23,6 +24,35 @@ if (arg.includes("search(")) {
 	process.stdout.write(
 		`${JSON.stringify({ data: { search: { pageInfo: { hasNextPage, endCursor: hasNextPage ? "c1" : null }, nodes } } })}\n`,
 	);
+	process.exit(0);
+}
+const repositoryRe =
+	/(\w+):\s*repository\(owner:\s*"([^"]+)",\s*name:\s*"([^"]+)"\)\s*\{\s*(pullRequests|releases)\(first:/gu;
+const repositoryMatches = [...arg.matchAll(repositoryRe)];
+if (repositoryMatches.length > 0) {
+	const data = {};
+	const errors = [];
+	for (const [, alias, owner, name, connection] of repositoryMatches) {
+		const entry = table[`${connection === "releases" ? "releases" : "pulls"}:${owner}/${name}`];
+		if (entry?.__fail === true) {
+			process.stderr.write("HTTP 502: Bad Gateway\n");
+			process.exit(1);
+		}
+		if (entry === undefined || entry.__gone === "repo") {
+			data[alias] = null;
+			errors.push({
+				type: "NOT_FOUND",
+				path: [alias],
+				locations: [{ line: 1, column: 1 }],
+				message: `Could not resolve to a Repository with the name '${owner}/${name}'.`,
+			});
+		} else {
+			data[alias] = { [connection]: { nodes: entry } };
+		}
+	}
+	const out = { data };
+	if (errors.length > 0) out.errors = errors;
+	process.stdout.write(`${JSON.stringify(out)}\n`);
 	process.exit(0);
 }
 const aliasRe =

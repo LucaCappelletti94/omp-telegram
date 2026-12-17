@@ -118,6 +118,35 @@ import {
 	writePrivateJson,
 } from "./restore.ts";
 import {
+	buildOpeningQuery,
+	buildReleaseQuery,
+	type CrateDependency,
+	crateDependenciesOf,
+	crateVersionsOf,
+	describeFilter,
+	describeRequires,
+	filterMatches,
+	meetsRequires,
+	newestPublication,
+	newestRelevant,
+	nextOpening,
+	nextRelease,
+	type OpenedPr,
+	type OpeningFilter,
+	type OpeningWatch,
+	parseOpeningQuery,
+	parseReleaseQuery,
+	RELEASE_REGISTRIES,
+	type ReleaseRegistry,
+	type ReleaseVersion,
+	type ReleaseWatch,
+	type RepositoryFetch,
+	type RepositoryQueryAnswer,
+	type RepositoryQueryEntry,
+	type Requires,
+	subscriptionId,
+} from "./subscriptions.ts";
+import {
 	changeTask,
 	conductorRole,
 	DEFAULT_SILENCE_HOURS,
@@ -1121,6 +1150,19 @@ const PENDING_DIR = join(GRAPH_DIR, "pending");
 const TASK_PENDING_DIR = join(GRAPH_DIR, "task-pending");
 const WATCH_DIR = join(GRAPH_DIR, "watches");
 const PUSHED_DIR = join(GRAPH_DIR, "pushed");
+/** One folder per session, each holding its subscriptions to the next version of a package. */
+const RELEASE_WATCH_DIR = join(GRAPH_DIR, "release-watches");
+/** One folder per session, each holding its subscriptions to the next matching pull request opened on a repository. */
+const OPENING_WATCH_DIR = join(GRAPH_DIR, "opening-watches");
+const RELEASE_POLL_MS = 5 * 60_000;
+const CRATES_API = "https://crates.io/api/v1";
+/** crates.io asks every client to name itself and a contact in its `User-Agent`. */
+const CRATES_USER_AGENT = "omp-telegram release_watch (https://github.com/LucaCappelletti94/omp-telegram)";
+/** crates.io asks for at most one request per second. */
+const CRATES_GAP_MS = 1_000;
+const CRATE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
+/** The longest filter text or requirement a subscription stores. */
+const SUBSCRIPTION_TEXT_MAX = 200;
 const REQUESTS_DIR = join(GRAPH_DIR, "requests");
 const REPLIES_DIR = join(STATE_DIR, "drafts", "replies");
 const RENDER_DIR = join(GRAPH_DIR, "render");
@@ -1629,7 +1671,39 @@ type PendingItem =
 			maintainer: boolean;
 			body: string;
 			url: string;
-	  };
+	  }
+	/** A subscribed package's next version, written by no one, after which the subscription has ended. */
+	| {
+			kind: "release";
+			at: number;
+			registry: ReleaseRegistry;
+			package: string;
+			event: "published";
+			version: string;
+			publishedAt: string;
+			url: string;
+			prerelease: boolean;
+			/** The `requires` predicate the version met, in words, empty when the subscription had none. */
+			requires: string;
+	  }
+	| { kind: "release"; at: number; registry: ReleaseRegistry; package: string; event: "gone" }
+	/** The next pull request opened on a subscribed repository that met its filter, after which the subscription has ended. */
+	| {
+			kind: "opened";
+			at: number;
+			owner: string;
+			name: string;
+			filter: string;
+			event: "opened";
+			number: number;
+			url: string;
+			title: string;
+			author: string;
+			head: string;
+			state: string;
+			isDraft: boolean;
+	  }
+	| { kind: "opened"; at: number; owner: string; name: string; filter: string; event: "gone" };
 
 function isEdge(value: unknown): value is GraphNode["edges"][number] {
 	if (value === null || typeof value !== "object") return false;
@@ -1884,6 +1958,36 @@ function pendingItemOf(raw: unknown): PendingItem | null {
 		}
 		return (PR_EVENTS as readonly unknown[]).includes(item.event) ? (item as unknown as PendingItem) : null;
 	}
+	if (item.kind === "release") {
+		if (!(RELEASE_REGISTRIES as readonly unknown[]).includes(item.registry) || typeof item.package !== "string") {
+			return null;
+		}
+		if (item.event === "gone") return item as unknown as PendingItem;
+		const valid =
+			item.event === "published" &&
+			typeof item.version === "string" &&
+			typeof item.publishedAt === "string" &&
+			typeof item.url === "string" &&
+			typeof item.prerelease === "boolean" &&
+			typeof item.requires === "string";
+		return valid ? (item as unknown as PendingItem) : null;
+	}
+	if (item.kind === "opened") {
+		const owner = item.owner as string;
+		const name = item.name as string;
+		if (!OWNER_PART.test(owner) || !NAME_PART.test(name) || typeof item.filter !== "string") return null;
+		if (item.event === "gone") return item as unknown as PendingItem;
+		const valid =
+			item.event === "opened" &&
+			Number.isSafeInteger(item.number) &&
+			typeof item.url === "string" &&
+			typeof item.title === "string" &&
+			typeof item.author === "string" &&
+			typeof item.head === "string" &&
+			typeof item.state === "string" &&
+			typeof item.isDraft === "boolean";
+		return valid ? (item as unknown as PendingItem) : null;
+	}
 	if (item.kind !== "outcome") return null;
 	if (!isStateToken(item.source) || typeof item.outcome !== "string" || typeof item.title !== "string") return null;
 	if (typeof item.place !== "string" || !(EDGE_TYPES as readonly unknown[]).includes(item.edge)) return null;
@@ -1959,6 +2063,48 @@ function prText(item: Extract<PendingItem, { kind: "pr" }>): string {
 	}
 	if (item.event === "ci-red") lines.push(`Failing checks: ${item.checks.join(", ")}.`);
 	lines.push("This is a status update, not a message, so there is no one to reply to.");
+	return lines.join("\n");
+}
+
+const REGISTRY_NAMES: Record<ReleaseRegistry, string> = { "crates.io": "crates.io", github: "GitHub releases" };
+
+/** The short line a subscription's report gets on its subscriber's resume card. */
+function subscriptionSummary(item: Extract<PendingItem, { kind: "release" | "opened" }>): string {
+	if (item.kind === "release") {
+		return item.event === "gone"
+			? `${item.package} is gone from ${REGISTRY_NAMES[item.registry]}`
+			: `${item.package} ${item.version} was published on ${REGISTRY_NAMES[item.registry]}`;
+	}
+	return item.event === "gone"
+		? `repository ${item.owner}/${item.name} is gone, so no pull request will be opened on it`
+		: `pull request ${item.url} was opened on ${item.owner}/${item.name}`;
+}
+
+/** What the subscriber's model reads when its subscription reports. */
+function subscriptionText(item: Extract<PendingItem, { kind: "release" | "opened" }>): string {
+	const tool = item.kind === "release" ? "release_watch" : "pr_watch";
+	const lines = [
+		`Automatic ${item.kind === "release" ? "release-watch" : "PR-watch"} update, written by no one: ${subscriptionSummary(item)}.`,
+	];
+	if (item.kind === "release" && item.event === "published") {
+		lines.push(`Published at ${item.publishedAt}${item.prerelease ? " as a pre-release" : ""}: ${item.url}`);
+		if (item.requires.length > 0) lines.push(`It declares ${item.requires}, which the subscription asked for.`);
+	}
+	if (item.kind === "opened" && item.event === "opened") {
+		lines.push(`Title: ${item.title}`);
+		lines.push(
+			`Author ${item.author}, head branch \`${item.head}\`, ${item.isDraft ? "a draft, " : ""}matching ${item.filter}.`,
+		);
+		lines.push(
+			item.state === "OPEN"
+				? "It is now watched like a pull request you add, so its reviews, comments, CI and merge reach you too."
+				: `It is already ${item.state === "MERGED" ? "merged" : "closed"}, so it is not watched.`,
+		);
+	}
+	if (item.kind === "opened" && item.event === "gone") lines.push(`The subscription asked for ${item.filter}.`);
+	lines.push(
+		`The subscription has ended. Call ${tool} add again to wait for another. This is a status update, not a message, so there is no one to reply to.`,
+	);
 	return lines.join("\n");
 }
 
@@ -8822,6 +8968,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	let lastWatchPoll = 0;
 	let lastWatchPrune = 0;
 	let watchPollInFlight = false;
+	let openingPollInFlight = false;
+	let lastReleasePoll = 0;
+	let releasePollInFlight = false;
 	/** The release check or release card step running now, so the next one waits for it. */
 	let updateWork: Promise<void> | null = null;
 	let lastPriorityTick = 0;
@@ -8940,6 +9089,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		for (const entry of listJson(watches)) {
 			const watch = prWatchOf(readJsonFile(join(watches, entry)));
 			if (watch !== null && !watch.ended) waits.push(`${watch.owner}/${watch.name}#${watch.number}`);
+		}
+		const openings = join(OPENING_WATCH_DIR, sessionId);
+		for (const entry of listJson(openings)) {
+			const watch = openingWatchOf(readJsonFile(join(openings, entry)));
+			if (watch !== null) waits.push(`a new pull request on ${watch.owner}/${watch.name}`);
+		}
+		const releases = join(RELEASE_WATCH_DIR, sessionId);
+		for (const entry of listJson(releases)) {
+			const watch = releaseWatchOf(readJsonFile(join(releases, entry)));
+			if (watch !== null) waits.push(`the next ${watch.package} release`);
 		}
 		for (const request of allRequests()) {
 			const waiting =
@@ -9125,6 +9284,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				);
 				continue;
 			}
+			// A subscription is the session's own wait, so its one report starts a turn.
+			if (item.kind === "release" || item.kind === "opened") {
+				pi.sendMessage(
+					{ customType: DEPENDENCY_MESSAGE_TYPE, content: subscriptionText(item), display: true, details: item },
+					wake,
+				);
+				continue;
+			}
 			// An upstream parent waits for its child's fix to end, so the push and the opened pull request on the way
 			// are news to it. A waits-on dependent acts on every outcome.
 			const progress = item.edge === "upstream" && (item.outcome === "pushed" || item.outcome === "pr-opened");
@@ -9214,9 +9381,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							? `- ${item.summary}`
 							: item.kind === "pr"
 								? `- ${prSummary(item)}`
-								: item.kind === "lead"
-									? `- ${item.task}: ${clip(item.text, 80)}`
-									: `- a message from ${item.message.from.emoji.length > 0 ? item.message.from.emoji : item.message.from.tag}: ${clip(item.message.text, 80)}`,
+								: item.kind === "release" || item.kind === "opened"
+									? `- ${subscriptionSummary(item)}`
+									: item.kind === "lead"
+										? `- ${item.task}: ${clip(item.text, 80)}`
+										: `- a message from ${item.message.from.emoji.length > 0 ? item.message.from.emoji : item.message.from.tag}: ${clip(item.message.text, 80)}`,
 			);
 		const text = `\u23F8\uFE0F **${titleOf(id)}**${inTab(tabOf(readNode(id)?.launch))} has ended with ${updates(items.length)} waiting:\n${lines.join("\n")}\n\nResume it to deliver them?`;
 		const body = {
@@ -11265,10 +11434,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
-	/** The session directories under `watches/`, each holding one session's watch files. */
-	function listWatchDirs(): string[] {
-		if (!existsSync(WATCH_DIR)) return [];
-		return readdirSync(WATCH_DIR, { withFileTypes: true })
+	/** The session directories under `root`, each holding one session's watch or subscription files. */
+	function listSessionDirs(root: string): string[] {
+		if (!existsSync(root)) return [];
+		return readdirSync(root, { withFileTypes: true })
 			.filter((entry) => entry.isDirectory())
 			.map((entry) => entry.name);
 	}
@@ -11412,21 +11581,372 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
-	/** Removes the watch directories whose session has gone stale, at most once a day. */
+	/** Removes the watch and subscription directories whose session has gone stale, at most once a day. */
 	function sweepWatches(): void {
 		const now = Date.now();
 		if (now - lastWatchPrune < GRAPH_PRUNE_MS) return;
 		lastWatchPrune = now;
-		for (const session of listWatchDirs()) {
-			if (isLiveSession(session)) continue;
-			const dir = join(WATCH_DIR, session);
-			const newest = Math.max(
-				readNode(session)?.updatedAt ?? 0,
-				readPr(session)?.changedAt ?? 0,
-				// The poll that runs the sweep has just discarded every malformed watch file.
-				...listJson(dir).map((entry) => (readJsonFile(join(dir, entry)) as PrWatch).at),
+		for (const root of [WATCH_DIR, OPENING_WATCH_DIR, RELEASE_WATCH_DIR]) {
+			for (const session of listSessionDirs(root)) {
+				if (isLiveSession(session)) continue;
+				const dir = join(root, session);
+				const newest = Math.max(
+					readNode(session)?.updatedAt ?? 0,
+					readPr(session)?.changedAt ?? 0,
+					...listJson(dir).map((entry) => {
+						const at = (readJsonFile(join(dir, entry)) as { at?: unknown } | null)?.at;
+						return typeof at === "number" ? at : 0;
+					}),
+				);
+				if (now - newest > GRAPH_RETENTION_MS) removeStatePath(root, session);
+			}
+		}
+	}
+
+	/** The stored state of an opening subscription file, or null when it does not hold one. */
+	function openingWatchOf(raw: unknown): OpeningWatch | null {
+		if (raw === null || typeof raw !== "object") return null;
+		const w = raw as Record<string, unknown>;
+		if (typeof w.id !== "string" || typeof w.owner !== "string" || typeof w.name !== "string") return null;
+		if (!OWNER_PART.test(w.owner) || !NAME_PART.test(w.name)) return null;
+		if (!isStateToken(w.by) || typeof w.at !== "number" || !Number.isSafeInteger(w.after)) return null;
+		const filter = [w.author, w.head, w.label, w.title];
+		if (!filter.every((value) => value === null || typeof value === "string")) return null;
+		return {
+			id: w.id,
+			owner: w.owner,
+			name: w.name,
+			author: w.author as string | null,
+			head: w.head as string | null,
+			label: w.label as string | null,
+			title: w.title as string | null,
+			by: w.by,
+			at: w.at,
+			after: w.after as number,
+		};
+	}
+
+	/** The stored state of a release subscription file, or null when it does not hold one. */
+	function releaseWatchOf(raw: unknown): ReleaseWatch | null {
+		if (raw === null || typeof raw !== "object") return null;
+		const w = raw as Record<string, unknown>;
+		if (typeof w.id !== "string" || !(RELEASE_REGISTRIES as readonly unknown[]).includes(w.registry)) return null;
+		if (typeof w.package !== "string" || typeof w.prereleases !== "boolean" || typeof w.checked !== "string") {
+			return null;
+		}
+		if (!isStateToken(w.by) || typeof w.at !== "number") return null;
+		const registry = w.registry as ReleaseRegistry;
+		if (registry === "crates.io" && !CRATE_NAME.test(w.package)) return null;
+		if (registry === "github" && githubRepoOf(w.package) === null) return null;
+		const requires = w.requires as Partial<Requires> | null | undefined;
+		if (
+			requires !== null &&
+			(typeof requires?.crate !== "string" || (requires.req !== null && typeof requires.req !== "string"))
+		) {
+			return null;
+		}
+		return {
+			id: w.id,
+			registry,
+			package: w.package,
+			prereleases: w.prereleases,
+			requires: requires === null ? null : { crate: requires.crate as string, req: requires.req as string | null },
+			by: w.by,
+			at: w.at,
+			checked: w.checked,
+		};
+	}
+
+	/** Every valid subscription file under `root`, a malformed one discarded with a warning. */
+	function readSubscriptions<T>(
+		root: string,
+		parse: (raw: unknown) => T | null,
+	): { session: string; entry: string; watch: T }[] {
+		const out: { session: string; entry: string; watch: T }[] = [];
+		for (const session of listSessionDirs(root)) {
+			for (const entry of listJson(join(root, session))) {
+				const watch = parse(readJsonFile(join(root, session, entry)));
+				if (watch === null) {
+					removeStatePath(join(root, session), entry);
+					pi.logger.warn("notify-telegram: discarded a malformed subscription", { file: join(root, session, entry) });
+					continue;
+				}
+				out.push({ session, entry, watch });
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * Runs one batched repository query per `WATCH_QUERY_BATCH` repositories, keyed by `owner/name` in lower case. A
+	 * failed batch leaves its repositories out.
+	 */
+	async function queryRepositories<T>(
+		repositories: readonly { owner: string; name: string }[],
+		build: (entries: readonly RepositoryQueryEntry[]) => string,
+		parse: (answer: RepositoryQueryAnswer, aliases: readonly string[]) => Map<string, RepositoryFetch<T>> | null,
+		what: string,
+	): Promise<Map<string, RepositoryFetch<T>>> {
+		const unique = new Map<string, { owner: string; name: string }>();
+		for (const repository of repositories) {
+			const key = `${repository.owner}/${repository.name}`.toLowerCase();
+			if (!unique.has(key)) unique.set(key, repository);
+		}
+		const entries = [...unique.entries()]
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([key, repository], index) => ({ key, alias: `r${index}`, ...repository }));
+		const fetched = new Map<string, RepositoryFetch<T>>();
+		for (let start = 0; start < entries.length; start += WATCH_QUERY_BATCH) {
+			const batch = entries.slice(start, start + WATCH_QUERY_BATCH);
+			const queried = await run("gh", ["api", "graphql", "-f", `query=${build(batch)}`], 120_000);
+			let answer: RepositoryQueryAnswer = {};
+			try {
+				answer = JSON.parse(queried.stdout);
+			} catch {}
+			const answered = parse(
+				answer,
+				batch.map((entry) => entry.alias),
 			);
-			if (now - newest > GRAPH_RETENTION_MS) removeStatePath(WATCH_DIR, session);
+			if (answered === null) {
+				pi.logger.warn(`notify-telegram: a ${what} query failed, so its subscriptions wait for the next poll`, {
+					repositories: batch.length,
+					stderr: clip(queried.stderr, 200),
+				});
+				continue;
+			}
+			for (const entry of batch) {
+				const result = answered.get(entry.alias);
+				if (result !== undefined) fetched.set(entry.key, result);
+			}
+		}
+		return fetched;
+	}
+
+	/** The parts of an `owner/name` repository, or null when it is not one. */
+	function githubRepoOf(text: string): { owner: string; name: string } | null {
+		const [owner, name, ...rest] = text.split("/");
+		if (owner === undefined || name === undefined || rest.length > 0) return null;
+		return OWNER_PART.test(owner) && NAME_PART.test(name) ? { owner, name } : null;
+	}
+
+	let lastCratesRequest = Number.NEGATIVE_INFINITY;
+
+	/** One crates.io API call, spaced from the previous one, with status 0 when no answer came. */
+	async function cratesGet(path: string): Promise<{ status: number; body: unknown }> {
+		const wait = lastCratesRequest + CRATES_GAP_MS - monotonicMs();
+		if (wait > 0) await sleepMs(wait);
+		lastCratesRequest = monotonicMs();
+		try {
+			const response = await fetch(`${CRATES_API}${path}`, {
+				headers: { "User-Agent": CRATES_USER_AGENT, Accept: "application/json" },
+				signal: AbortSignal.timeout(30_000),
+			});
+			let body: unknown = null;
+			try {
+				body = await response.json();
+			} catch {}
+			return { status: response.status, body };
+		} catch {
+			return { status: 0, body: null };
+		}
+	}
+
+	/** The newest versions of a crate, null when crates.io gave no usable answer, gone when it has no such crate. */
+	async function crateVersions(crate: string): Promise<{ versions: ReleaseVersion[] | null; status: number }> {
+		const answer = await cratesGet(`/crates/${encodeURIComponent(crate)}/versions?per_page=20&sort=date`);
+		return { versions: answer.status === 200 ? crateVersionsOf(answer.body, crate) : null, status: answer.status };
+	}
+
+	/** The dependencies of one crate version, null when crates.io gave no usable answer. */
+	async function crateDependencies(
+		crate: string,
+		version: string,
+	): Promise<{ dependencies: CrateDependency[] | null; status: number }> {
+		const answer = await cratesGet(`/crates/${encodeURIComponent(crate)}/${encodeURIComponent(version)}/dependencies`);
+		return { dependencies: answer.status === 200 ? crateDependenciesOf(answer.body) : null, status: answer.status };
+	}
+
+	/** Writes a subscription's report for its session and raises the resume card of an ended one. */
+	function deliverSubscription(session: string, item: PendingItem): void {
+		writePrivateJson(
+			join(PENDING_DIR, session),
+			`p-${Date.now()}-${randomUUID().replaceAll("-", "").slice(0, 12)}.json`,
+			item,
+		);
+		if (!isLiveSession(session)) detach(() => raiseResumeCard(session), "resume card");
+	}
+
+	/**
+	 * Reports, once, the first pull request opened on a subscribed repository after the subscription that meets its
+	 * filter, and ends the subscription. An open one is then watched for the session.
+	 */
+	async function pollOpenings(): Promise<void> {
+		if (openingPollInFlight) return;
+		openingPollInFlight = true;
+		try {
+			const subscriptions = readSubscriptions(OPENING_WATCH_DIR, openingWatchOf);
+			if (subscriptions.length === 0) return;
+			const fetched = await queryRepositories(
+				subscriptions.map(({ watch }) => watch),
+				buildOpeningQuery,
+				parseOpeningQuery,
+				"pull request opening",
+			);
+			// The query can outlast a lock handover or a change to a subscription, so only the holder writes, and only
+			// over the state it read before the query.
+			if (!ownsLock()) return;
+			let order = 0;
+			for (const { session, entry, watch } of subscriptions) {
+				const current = openingWatchOf(readJsonFile(join(OPENING_WATCH_DIR, session, entry)));
+				if (current === null || JSON.stringify(current) !== JSON.stringify(watch)) continue;
+				const got = fetched.get(`${watch.owner}/${watch.name}`.toLowerCase());
+				if (got === undefined || (got.items === null && !got.gone)) continue;
+				const filter = describeFilter(watch);
+				const base = { kind: "opened", at: Date.now() + order, owner: watch.owner, name: watch.name, filter } as const;
+				let item: PendingItem;
+				if (got.items === null) {
+					item = { ...base, event: "gone" };
+				} else {
+					const match = nextOpening(watch, got.items);
+					if (match === null) continue;
+					item = {
+						...base,
+						event: "opened",
+						number: match.number,
+						url: match.url,
+						title: clip(match.title, 300),
+						author: match.author ?? "an unknown author",
+						head: match.head,
+						state: match.state,
+						isDraft: match.isDraft,
+					};
+					// The session has seen nothing of it, so the watch reports what already happened on it.
+					if (match.state === "OPEN") ensureWatch(session, match.url, true);
+				}
+				order += 1;
+				// The report is written before the subscription goes, so a crash in between repeats it rather than losing it.
+				deliverSubscription(session, item);
+				removeStatePath(join(OPENING_WATCH_DIR, session), entry);
+			}
+		} finally {
+			openingPollInFlight = false;
+		}
+	}
+
+	/**
+	 * Reports, once, the first version of a subscribed package published after the subscription that is not yanked,
+	 * is a pre-release only when asked for, and meets its `requires`, and ends the subscription.
+	 */
+	async function pollReleases(): Promise<void> {
+		if (releasePollInFlight) return;
+		releasePollInFlight = true;
+		try {
+			const subscriptions = readSubscriptions(RELEASE_WATCH_DIR, releaseWatchOf);
+			if (subscriptions.length === 0) return;
+			const github = await queryRepositories(
+				subscriptions.flatMap(({ watch }) =>
+					watch.registry === "github" ? [githubRepoOf(watch.package) as { owner: string; name: string }] : [],
+				),
+				buildReleaseQuery,
+				parseReleaseQuery,
+				"GitHub release",
+			);
+			const crates = new Map<string, RepositoryFetch<ReleaseVersion>>();
+			const dependencies = new Map<string, CrateDependency[]>();
+			// crates.io answers 429 when asked too often, and then nothing more is asked of it this poll.
+			let throttled = false;
+			const crateNames = [
+				...new Set(
+					subscriptions.flatMap(({ watch }) => (watch.registry === "crates.io" ? [watch.package.toLowerCase()] : [])),
+				),
+			].sort();
+			for (const crate of crateNames) {
+				const { versions, status } = await crateVersions(crate);
+				if (status === 404) crates.set(crate, { items: null, gone: true, error: "" });
+				else if (versions !== null) crates.set(crate, { items: versions, gone: false, error: "" });
+				else {
+					pi.logger.warn("notify-telegram: crates.io gave no versions, so its subscriptions wait for the next poll", {
+						crate,
+						status,
+					});
+					if (status === 429) {
+						throttled = true;
+						break;
+					}
+				}
+			}
+			const decisions: {
+				session: string;
+				entry: string;
+				watch: ReleaseWatch;
+				item: PendingItem | null;
+				checked: string;
+			}[] = [];
+			let order = 0;
+			for (const { session, entry, watch } of subscriptions) {
+				const key = watch.package.toLowerCase();
+				const got = watch.registry === "github" ? github.get(key) : crates.get(key);
+				if (got === undefined || (got.items === null && !got.gone)) continue;
+				const base = {
+					kind: "release",
+					at: Date.now() + order,
+					registry: watch.registry,
+					package: watch.package,
+				} as const;
+				if (got.items === null) {
+					order += 1;
+					decisions.push({ session, entry, watch, item: { ...base, event: "gone" }, checked: watch.checked });
+					continue;
+				}
+				const crate = watch.package.toLowerCase();
+				let next = nextRelease(watch, got.items, (version) => dependencies.get(`${crate}@${version}`));
+				while (next.missing !== null && !throttled) {
+					const missing = next.missing;
+					const fetchedDependencies = await crateDependencies(crate, missing);
+					if (fetchedDependencies.dependencies === null) {
+						pi.logger.warn("notify-telegram: crates.io gave no dependencies, so the version is judged next poll", {
+							crate,
+							version: missing,
+							status: fetchedDependencies.status,
+						});
+						throttled = fetchedDependencies.status === 429;
+						break;
+					}
+					dependencies.set(`${crate}@${missing}`, fetchedDependencies.dependencies);
+					next = nextRelease(watch, got.items, (version) => dependencies.get(`${crate}@${version}`));
+				}
+				const report = next.report;
+				const item: PendingItem | null =
+					report === null
+						? null
+						: {
+								...base,
+								event: "published",
+								version: report.version,
+								publishedAt: report.publishedAt,
+								url: report.url,
+								prerelease: report.prerelease,
+								requires: watch.requires === null ? "" : describeRequires(watch.requires),
+							};
+				if (item !== null) order += 1;
+				decisions.push({ session, entry, watch, item, checked: next.checked });
+			}
+			// The fetches can outlast a lock handover or a change to a subscription, so only the holder writes, and only
+			// over the state it read before them.
+			if (!ownsLock()) return;
+			for (const { session, entry, watch, item, checked } of decisions) {
+				const current = releaseWatchOf(readJsonFile(join(RELEASE_WATCH_DIR, session, entry)));
+				if (current === null || JSON.stringify(current) !== JSON.stringify(watch)) continue;
+				if (item === null) {
+					if (checked !== watch.checked)
+						writePrivateJson(join(RELEASE_WATCH_DIR, session), entry, { ...watch, checked });
+					continue;
+				}
+				deliverSubscription(session, item);
+				removeStatePath(join(RELEASE_WATCH_DIR, session), entry);
+			}
+		} finally {
+			releasePollInFlight = false;
 		}
 	}
 
@@ -11439,7 +11959,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				`${pr.owner}\u0000${pr.name}\u0000${String(pr.number).padStart(20, "0")}\u0000${pr.base ?? ""}`;
 			const unique = new Map<string, Omit<WatchQueryEntry, "alias">>();
 			const watches: { session: string; entry: string; watch: PrWatch }[] = [];
-			for (const session of listWatchDirs()) {
+			for (const session of listSessionDirs(WATCH_DIR)) {
 				for (const entry of listJson(join(WATCH_DIR, session))) {
 					const watch = prWatchOf(readJsonFile(join(WATCH_DIR, session, entry)));
 					if (watch === null) {
@@ -11596,6 +12116,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		if (now - lastWatchPoll >= WATCH_POLL_MS) {
 			lastWatchPoll = now;
 			detach(() => pollWatches(), "PR watch poll");
+			detach(() => pollOpenings(), "PR opening poll");
+		}
+		if (now - lastReleasePoll >= RELEASE_POLL_MS) {
+			lastReleasePoll = now;
+			detach(() => pollReleases(), "release poll");
 		}
 	}
 
@@ -13181,11 +13706,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "pr_watch",
 		label: "PR Watch",
-		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, when anyone but you comments in its conversation, with maintainers' comments marked, when the head commit's CI turns red or fully green, and when it starts to conflict with its base branch so GitHub cannot merge it. Each update joins your running turn, or wakes you when idle. The pull requests a \`gh pr create\` in bash opens for you, those opened within a week for a branch you pushed from bash, and the one you name in \`session_graph\` are watched without asking, so other pull requests need \`add\`.`,
+		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, when anyone but you comments in its conversation, with maintainers' comments marked, when the head commit's CI turns red or fully green, and when it starts to conflict with its base branch so GitHub cannot merge it. Each update joins your running turn, or wakes you when idle. The pull requests a \`gh pr create\` in bash opens for you, those opened within a week for a branch you pushed from bash, and the one you name in \`session_graph\` are watched without asking, so other pull requests need \`add\`. To wait for a pull request nobody has opened yet, \`add\` takes \`repo\` as \`owner/name\` instead of \`url\`, narrowed by any of \`author\` and \`label\`, matched whole, and \`head\` and \`title\`, matched as contained text, all ignoring case. It answers with the matching pull requests already open, which it never reports. The first later pull request that matches, checked every minute among the repository's fifty newest, wakes you with its link, title, author and head branch, is then watched like one you add when it is open, and ends the wait. \`list\` names each such wait with an \`id\`, which \`remove\` takes in place of \`url\`.`,
 		approval: "read",
 		parameters: z.object({
 			action: z.string().optional(),
 			url: z.string().optional(),
+			repo: z.string().optional(),
+			author: z.string().optional(),
+			head: z.string().optional(),
+			label: z.string().optional(),
+			title: z.string().optional(),
+			id: z.string().optional(),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
 			const p = params as Record<string, unknown>;
@@ -13202,6 +13733,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			}
 			const self = sessionId;
 			const dir = join(WATCH_DIR, self);
+			const openingDir = join(OPENING_WATCH_DIR, self);
 			const action = arg("action").length > 0 ? arg("action") : "list";
 			if (action === "list") {
 				const rows: string[] = [];
@@ -13210,14 +13742,91 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					if (watch === null || watch.ended) continue;
 					rows.push(`- ${watch.url} \u2014 watched for ${requestAge(watch.at)}`);
 				}
+				for (const entry of listJson(openingDir)) {
+					const watch = openingWatchOf(readJsonFile(join(openingDir, entry)));
+					if (watch === null) continue;
+					rows.push(
+						`- the next pull request opened on ${watch.owner}/${watch.name} with ${describeFilter(watch)} \u2014 id \`${watch.id}\`, waited on for ${requestAge(watch.at)}`,
+					);
+				}
 				return reply(
 					rows.length === 0
 						? "This session watches no pull requests. The pull requests you open with `gh pr create`, those opened for a branch you pushed and the one you name in `session_graph` are watched without asking, so other pull requests need `add`."
 						: rows.join("\n"),
 				);
 			}
+			if (action === "remove" && arg("id").length > 0) {
+				const id = arg("id");
+				if (!listJson(openingDir).includes(`${id}.json`)) {
+					return refuse(`This session has no pull request subscription \`${id}\`. \`list\` shows the ids it has.`);
+				}
+				removeStatePath(openingDir, `${id}.json`);
+				return reply(`Stopped waiting for the pull request subscription \`${id}\`.`, { id });
+			}
+			if (action === "add" && arg("repo").length > 0) {
+				if (arg("url").length > 0) {
+					return refuse("Pass `url` to watch a pull request that exists, or `repo` to wait for one, not both.");
+				}
+				const repository = githubRepoOf(arg("repo"));
+				if (repository === null) return refuse("`repo` must be a GitHub repository as `owner/name`.");
+				const filter: OpeningFilter = { author: null, head: null, label: null, title: null };
+				for (const key of ["author", "head", "label", "title"] as const) {
+					const value = arg(key);
+					if (value.length > SUBSCRIPTION_TEXT_MAX) {
+						return refuse(`\`${key}\` holds at most ${SUBSCRIPTION_TEXT_MAX} characters.`);
+					}
+					filter[key] = value.length > 0 ? value : null;
+				}
+				const repo = `${repository.owner}/${repository.name}`;
+				const id = subscriptionId(
+					[repository.owner.toLowerCase(), repository.name.toLowerCase()],
+					Object.values(filter).map((value) => value?.toLowerCase() ?? null),
+				);
+				if (openingWatchOf(readJsonFile(join(openingDir, `${id}.json`))) !== null) {
+					return reply(`Already waiting for a pull request on ${repo} with ${describeFilter(filter)} (id \`${id}\`).`, {
+						id,
+					});
+				}
+				const fetched = await queryRepositories(
+					[repository],
+					buildOpeningQuery,
+					parseOpeningQuery,
+					"pull request opening",
+				);
+				const got = fetched.get(repo.toLowerCase());
+				if (got === undefined || got.items === null) {
+					return refuse(
+						got?.gone === true
+							? `GitHub does not find the repository ${repo}, so no pull request can be opened on it.`
+							: `Could not read the pull requests of ${repo} from GitHub (${clip(got?.error ?? "", 200) || "the query failed"}). Check that gh is authenticated and can read it.`,
+					);
+				}
+				const items: OpenedPr[] = got.items;
+				writePrivateJson(openingDir, `${id}.json`, {
+					id,
+					owner: repository.owner,
+					name: repository.name,
+					...filter,
+					by: self,
+					at: Date.now(),
+					after: Math.max(0, ...items.map((pr) => pr.number)),
+				} satisfies OpeningWatch);
+				const already = items.filter((pr) => pr.state === "OPEN" && filterMatches(filter, pr));
+				const present =
+					already.length === 0
+						? `No open pull request among the ${items.length} newest on ${repo} matches yet.`
+						: `Already open and matching, so never reported by this subscription: ${already.map((pr) => pr.url).join(", ")}. \`add\` one with \`url\` to watch it.`;
+				return reply(
+					`Waiting for the next pull request opened on ${repo} with ${describeFilter(filter)} (id \`${id}\`).\n${present}\nThe first match wakes you with an update written by no one, an open one is then watched like a pull request you add, and the subscription ends.`,
+					{ id, already: already.map((pr) => pr.url) },
+				);
+			}
 			const url = arg("url");
-			if (url.length === 0) return refuse("Pass the GitHub pull request URL in `url`.");
+			if (url.length === 0) {
+				return refuse(
+					"Pass the GitHub pull request URL in `url`, or `repo` with `add` to wait for one to be opened, or `id` with `remove` to end that wait.",
+				);
+			}
 			const key = prWatchKeyOf(url);
 			if (key === null) {
 				return refuse("`url` must be a GitHub pull request URL, such as https://github.com/owner/repo/pull/12.");
@@ -13303,6 +13912,149 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return reply(
 				`Watching ${key.owner}/${key.name}#${key.number} (${url}).\nCurrent state: ${state}, ${ci}${conflict}, ${seen} already seen.\nA merge or close wakes you with an update written by no one. A new review or comment, the CI turning red or green on a new head, or a new conflict with its base branch joins your running turn or waits for your next one.`,
 				{ url, state },
+			);
+		},
+	});
+
+	registerTool({
+		name: "release_watch",
+		label: "Release Watch",
+		description: `Wait for the next version of a package without polling its registry. \`action\` \`add\` takes \`registry\`, \`crates.io\` or \`github\`, and \`package\`, a crate name or a GitHub repository as \`owner/name\` whose releases count. It answers with the newest version already published, which it never reports. The first version published after it that is not yanked wakes you with an update written by no one naming the package, version, publication time and link, and the subscription then ends. Pre-releases count only with \`prereleases\` set to true, and GitHub draft releases never. On crates.io, \`requires\` narrows it to versions declaring a dependency, an object with \`crate\` and optionally \`req\`, the exact requirement such as \`=422.0.0\` compared without spaces, and \`add\` says whether the newest version already declares it. Registries are checked every five minutes. A version published after this session ended is held for its resume card. \`list\` names each subscription with an \`id\`, which \`remove\` takes.`,
+		approval: "read",
+		parameters: z.object({
+			action: z.string().optional(),
+			registry: z.string().optional(),
+			package: z.string().optional(),
+			prereleases: z.boolean().optional(),
+			requires: z.object({ crate: z.string(), req: z.string().optional() }).optional(),
+			id: z.string().optional(),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+			const p = params as Record<string, unknown>;
+			const arg = (key: string): string => (typeof p[key] === "string" ? (p[key] as string).trim() : "");
+			const reply = (text: string, details: Record<string, unknown> = {}) => ({
+				content: [{ type: "text" as const, text }],
+				details,
+			});
+			const refuse = (text: string) => ({ ...reply(text), isError: true });
+			if (config === null) {
+				return refuse(
+					"Release watches ride the omp-telegram session registry, which starts only once the bot is paired with `node setup.mjs`.",
+				);
+			}
+			const self = sessionId;
+			const dir = join(RELEASE_WATCH_DIR, self);
+			const action = arg("action").length > 0 ? arg("action") : "list";
+			if (action === "list") {
+				const rows: string[] = [];
+				for (const entry of listJson(dir)) {
+					const watch = releaseWatchOf(readJsonFile(join(dir, entry)));
+					if (watch === null) continue;
+					const narrowed = [
+						watch.prereleases ? "pre-releases included" : "",
+						watch.requires === null ? "" : `declaring ${describeRequires(watch.requires)}`,
+					].filter((part) => part.length > 0);
+					rows.push(
+						`- the next ${watch.package} version on ${REGISTRY_NAMES[watch.registry]}${narrowed.length > 0 ? ` (${narrowed.join(", ")})` : ""} \u2014 id \`${watch.id}\`, waited on for ${requestAge(watch.at)}`,
+					);
+				}
+				return reply(rows.length === 0 ? "This session waits for no release." : rows.join("\n"));
+			}
+			if (action === "remove") {
+				const id = arg("id");
+				if (id.length === 0 || !listJson(dir).includes(`${id}.json`)) {
+					return refuse(`This session has no release subscription \`${id}\`. \`list\` shows the ids it has.`);
+				}
+				removeStatePath(dir, `${id}.json`);
+				return reply(`Stopped waiting for the release subscription \`${id}\`.`, { id });
+			}
+			if (action !== "add") return refuse("`action` must be add, remove or list.");
+			const registry = arg("registry");
+			if (!(RELEASE_REGISTRIES as readonly string[]).includes(registry)) {
+				return refuse("`registry` must be `crates.io` or `github`.");
+			}
+			const packageName = arg("package");
+			const repository = registry === "github" ? githubRepoOf(packageName) : null;
+			if (registry === "crates.io" && !CRATE_NAME.test(packageName)) {
+				return refuse("`package` must be a crate name as crates.io accepts it.");
+			}
+			if (registry === "github" && repository === null) {
+				return refuse("`package` must be a GitHub repository as `owner/name` for the `github` registry.");
+			}
+			if (p.prereleases !== undefined && typeof p.prereleases !== "boolean") {
+				return refuse("`prereleases` must be true or false.");
+			}
+			const prereleases = p.prereleases === true;
+			let requires: Requires | null = null;
+			if (p.requires !== undefined) {
+				if (registry !== "crates.io")
+					return refuse("`requires` reads crates.io dependency lists, so it needs `crates.io`.");
+				const given = p.requires as { crate?: unknown; req?: unknown } | null;
+				const crate = typeof given?.crate === "string" ? given.crate.trim() : "";
+				const req = typeof given?.req === "string" ? given.req.trim() : "";
+				if (!CRATE_NAME.test(crate)) return refuse("`requires.crate` must be a crate name as crates.io accepts it.");
+				if ((given?.req !== undefined && typeof given?.req !== "string") || req.length > SUBSCRIPTION_TEXT_MAX) {
+					return refuse(`\`requires.req\` must be a requirement of at most ${SUBSCRIPTION_TEXT_MAX} characters.`);
+				}
+				requires = { crate, req: req.length > 0 ? req : null };
+			}
+			const id = subscriptionId([registry, ...packageName.toLowerCase().split("/")], {
+				prereleases,
+				requires: requires === null ? null : { crate: requires.crate.toLowerCase(), req: requires.req },
+			});
+			if (releaseWatchOf(readJsonFile(join(dir, `${id}.json`))) !== null) {
+				return reply(`Already waiting for the next ${packageName} version (id \`${id}\`).`, { id });
+			}
+			let versions: ReleaseVersion[];
+			if (repository !== null) {
+				const fetched = await queryRepositories([repository], buildReleaseQuery, parseReleaseQuery, "GitHub release");
+				const got = fetched.get(packageName.toLowerCase());
+				if (got === undefined || got.items === null) {
+					return refuse(
+						got?.gone === true
+							? `GitHub does not find the repository ${packageName}, so nothing can be released there.`
+							: `Could not read the releases of ${packageName} from GitHub (${clip(got?.error ?? "", 200) || "the query failed"}). Check that gh is authenticated and can read it.`,
+					);
+				}
+				versions = got.items;
+			} else {
+				const fetched = await crateVersions(packageName);
+				if (fetched.versions === null) {
+					return refuse(
+						fetched.status === 404
+							? `crates.io has no crate ${packageName}, so nothing can be published under it.`
+							: `Could not read the versions of ${packageName} from crates.io (${fetched.status === 0 ? "no answer" : `HTTP ${fetched.status}`}). Try again shortly.`,
+					);
+				}
+				versions = fetched.versions;
+			}
+			const newest = newestRelevant(versions, prereleases);
+			let present =
+				newest === null
+					? `${packageName} has no ${prereleases ? "" : "stable "}version published yet.`
+					: `The newest ${prereleases ? "" : "stable "}version is ${newest.version}, published at ${newest.publishedAt}.`;
+			if (requires !== null && newest !== null) {
+				const { dependencies } = await crateDependencies(packageName, newest.version);
+				present +=
+					dependencies === null
+						? ` Its dependencies could not be read from crates.io, so whether it declares ${describeRequires(requires)} is unknown.`
+						: meetsRequires(requires, dependencies)
+							? ` It already declares ${describeRequires(requires)}, so this subscription waits for a later one that does too.`
+							: ` It does not declare ${describeRequires(requires)}.`;
+			}
+			writePrivateJson(dir, `${id}.json`, {
+				id,
+				registry: registry as ReleaseRegistry,
+				package: packageName,
+				prereleases,
+				requires,
+				by: self,
+				at: Date.now(),
+				checked: newestPublication(versions),
+			} satisfies ReleaseWatch);
+			return reply(
+				`Waiting for the next ${packageName} version on ${REGISTRY_NAMES[registry as ReleaseRegistry]}${requires === null ? "" : ` declaring ${describeRequires(requires)}`} (id \`${id}\`).\n${present}\nThe first version published after it wakes you with an update written by no one, and the subscription ends.`,
+				{ id, newest: newest?.version ?? null },
 			);
 		},
 	});
