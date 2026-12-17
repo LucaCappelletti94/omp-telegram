@@ -23987,13 +23987,16 @@ echo done >> ${sghLog}
 	);
 	process.env.PATH = `${sBin}:${savedPath}`;
 	const setGhTable = (table) => writeFileSync(ghTable, JSON.stringify(table));
-	const crates = { versions: {}, dependencies: {}, calls: [] };
+	const crates = { versions: {}, dependencies: {}, calls: [], status: {} };
 	const fetchBefore = globalThis.fetch;
 	globalThis.fetch = async (url, init) => {
 		const text = String(url);
 		if (!text.startsWith("https://crates.io/api/v1/")) return fetchBefore(url, init);
 		crates.calls.push({ url: text, agent: init?.headers?.["User-Agent"] ?? "" });
 		const path = new URL(text).pathname.slice("/api/v1/crates/".length).split("/");
+		const forced = crates.status[path[1] === "versions" ? path[0] : `${path[0]}@${path[1]}`];
+		if (forced === "throw") throw new TypeError("fetch failed");
+		if (forced !== undefined) return { status: forced, json: async () => ({ errors: [{ detail: "forced" }] }) };
 		const body =
 			path[1] === "versions"
 				? crates.versions[path[0]] === undefined
@@ -24303,6 +24306,239 @@ echo done >> ${sghLog}
 			filesIn(openingDir(s1Id)).length === 0 &&
 			(await call(s1, "pr_watch", { action: "remove", id: removableId })).isError === true,
 	);
+
+	// Every malformed argument is refused before anything is fetched or written.
+	const refusals = [
+		{ action: "bogus" },
+		{ action: "add", registry: "npm", package: "left-pad" },
+		{ action: "add", registry: "crates.io", package: "bad name" },
+		{ action: "add", registry: "github", package: "not-a-repo" },
+		{ action: "add", registry: "crates.io", package: "alpha", prereleases: "yes" },
+		{ action: "add", registry: "crates.io", package: "alpha", requires: { crate: "bad name" } },
+		{ action: "add", registry: "crates.io", package: "alpha", requires: { crate: "cc", req: 5 } },
+		{ action: "add", registry: "crates.io", package: "alpha", requires: { crate: "cc", req: "x".repeat(201) } },
+		{ action: "remove", id: "nothing-here" },
+	];
+	const refused = [];
+	for (const args of refusals) refused.push((await call(s1, "release_watch", args)).isError === true);
+	check(
+		"release_watch refuses every malformed argument and writes nothing",
+		refused.every(Boolean) && filesIn(releaseDir(s1Id)).length === 0,
+	);
+	crates.status.alpha = 500;
+	const serverError = text(await call(s1, "release_watch", { action: "add", registry: "crates.io", package: "alpha" }));
+	crates.status.alpha = "throw";
+	const noAnswer = text(await call(s1, "release_watch", { action: "add", registry: "crates.io", package: "alpha" }));
+	delete crates.status.alpha;
+	check(
+		"add names a crates.io failure and an unanswered request",
+		serverError.includes("HTTP 500") && noAnswer.includes("no answer") && filesIn(releaseDir(s1Id)).length === 0,
+	);
+	setGhTable(watched23);
+	const goneRepo = text(
+		await call(s1, "release_watch", { action: "add", registry: "github", package: "someorg/none" }),
+	);
+	process.env.SGH_FAIL = "1";
+	const failedRepo = text(
+		await call(s1, "release_watch", { action: "add", registry: "github", package: "someorg/widget" }),
+	);
+	const failedPulls = text(await call(s1, "pr_watch", { action: "add", repo: "someorg/widget" }));
+	delete process.env.SGH_FAIL;
+	const gonePulls = text(await call(s1, "pr_watch", { action: "add", repo: "someorg/none" }));
+	check(
+		"add names a repository GitHub does not find and a failed query, for releases and pull requests",
+		goneRepo.includes("GitHub does not find the repository someorg/none") &&
+			failedRepo.includes("Could not read the releases") &&
+			failedPulls.includes("Could not read the pull requests") &&
+			gonePulls.includes("GitHub does not find the repository someorg/none"),
+	);
+	check(
+		"pr_watch refuses an overlong filter",
+		(await call(s1, "pr_watch", { action: "add", repo: "someorg/widget", title: "x".repeat(201) })).isError === true,
+	);
+
+	// Several crates in one poll: a 429 stops the rest, a failed dependency read keeps the version for the next poll.
+	crates.versions.alpha = [version("1.0.0", "2026-12-01T00:00:00Z")];
+	crates.versions.beta = [version("1.0.0", "2026-12-01T00:00:00Z")];
+	crates.dependencies["alpha@1.0.0"] = [];
+	crates.status["alpha@1.0.0"] = 500;
+	const unknownDeps = text(
+		await call(s1, "release_watch", {
+			action: "add",
+			registry: "crates.io",
+			package: "alpha",
+			requires: { crate: "cc" },
+		}),
+	);
+	delete crates.status["alpha@1.0.0"];
+	check("add says when the newest version's dependencies cannot be read", unknownDeps.includes("is unknown"));
+	await call(s1, "release_watch", { action: "add", registry: "crates.io", package: "beta" });
+	const betaFile = () =>
+		JSON.parse(
+			readFileSync(
+				join(
+					releaseDir(s1Id),
+					filesIn(releaseDir(s1Id)).find((f) => f.includes("beta")),
+				),
+				"utf8",
+			),
+		);
+	const alphaFile = () =>
+		JSON.parse(
+			readFileSync(
+				join(
+					releaseDir(s1Id),
+					filesIn(releaseDir(s1Id)).find((f) => f.includes("alpha")),
+				),
+				"utf8",
+			),
+		);
+	crates.status.alpha = 429;
+	crates.versions.beta = [version("1.1.0-rc.1", "2026-12-20T00:00:00Z"), ...crates.versions.beta];
+	const throttledFrom = crates.calls.length;
+	await tick(s1, 301_000);
+	await waitFor(() => crates.calls.length > throttledFrom);
+	await settle(1_500);
+	check(
+		"a 429 from crates.io asks nothing more of it in that poll",
+		crates.calls.slice(throttledFrom).every((c) => c.url.includes("/alpha/")) &&
+			betaFile().checked === "2026-12-01T00:00:00Z",
+	);
+	crates.status.alpha = 500;
+	await tick(s1, 301_000);
+	check(
+		"a passed-over pre-release moves its subscription's mark while a failing crate keeps its own",
+		(await waitFor(() => betaFile().checked === "2026-12-20T00:00:00Z")) &&
+			alphaFile().checked === "2026-12-01T00:00:00Z",
+	);
+	delete crates.status.alpha;
+	crates.versions.alpha = [version("1.1.0", "2026-12-21T00:00:00Z"), ...crates.versions.alpha];
+	crates.status["alpha@1.1.0"] = 500;
+	const depsFrom = crates.calls.length;
+	await tick(s1, 301_000);
+	await waitFor(() => crates.calls.slice(depsFrom).some((c) => c.url.endsWith("/alpha/1.1.0/dependencies")));
+	await settle(300);
+	check(
+		"a version whose dependencies cannot be read is neither reported nor passed over",
+		alphaFile().checked === "2026-12-01T00:00:00Z" && filesIn(releaseDir(s1Id)).length === 2,
+	);
+	delete crates.status["alpha@1.1.0"];
+
+	// A turn end names every subscription the session still waits on.
+	setGhTable({ "pulls:someorg/widget": [pull(24, "spxg", "x")], ...watched23 });
+	await call(s1, "pr_watch", { action: "add", repo: "someorg/widget", label: "ready" });
+	check(
+		"adding the same pull request filter again keeps the one subscription",
+		text(await call(s1, "pr_watch", { action: "add", repo: "SomeOrg/Widget", label: "Ready" })).includes(
+			"Already waiting for a pull request on",
+		) && filesIn(openingDir(s1Id)).length === 1,
+	);
+	const statusFrom = called("sendMessage").length;
+	await s1.fire("agent_start");
+	await s1.tools
+		.get("notify_status")
+		.execute(
+			"w",
+			{ summary: "Waiting.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			s1.ctx,
+		);
+	await s1.fire("session_stop");
+	await settle(300);
+	const waitsText = called("sendMessage")
+		.slice(statusFrom)
+		.map((c) => c.body.text ?? "")
+		.join("\n");
+	check(
+		"a turn end names the releases and the new pull requests the session waits for",
+		waitsText.includes("Still waiting on") &&
+			waitsText.includes("the next alpha release") &&
+			waitsText.includes("the next beta release") &&
+			waitsText.includes("a new pull request on someorg/widget"),
+	);
+
+	// Malformed subscription files and held items are discarded, valid ones beside them kept.
+	const badRelease = [
+		{ id: "x" },
+		{ id: "x", registry: "crates.io", package: "p", prereleases: false },
+		{ id: "x", registry: "npm", package: "p", prereleases: false, checked: "", by: s1Id, at: 1, requires: null },
+		{
+			id: "x",
+			registry: "crates.io",
+			package: "bad name",
+			prereleases: false,
+			checked: "",
+			by: s1Id,
+			at: 1,
+			requires: null,
+		},
+		{ id: "x", registry: "github", package: "nope", prereleases: false, checked: "", by: s1Id, at: 1, requires: null },
+		{
+			id: "x",
+			registry: "crates.io",
+			package: "p",
+			prereleases: false,
+			checked: "",
+			by: s1Id,
+			at: 1,
+			requires: { req: 1 },
+		},
+		{
+			id: "x",
+			registry: "crates.io",
+			package: "p",
+			prereleases: false,
+			checked: "",
+			by: "no token",
+			at: 1,
+			requires: null,
+		},
+	];
+	for (const [index, raw] of badRelease.entries()) {
+		writeFileSync(join(releaseDir(s1Id), `bad-${index}.json`), JSON.stringify(raw));
+	}
+	writeFileSync(join(openingDir(s1Id), "bad-0.json"), JSON.stringify({ id: "x", owner: "someorg", name: "widget" }));
+	const pendingDir = join(root, "notify-telegram/graph/pending", s1Id);
+	mkdirSync(pendingDir, { recursive: true });
+	writeFileSync(
+		join(pendingDir, "p-bad-release.json"),
+		JSON.stringify({ kind: "release", at: 1, registry: "npm", package: "p", event: "gone" }),
+	);
+	writeFileSync(
+		join(pendingDir, "p-bad-published.json"),
+		JSON.stringify({ kind: "release", at: 1, registry: "github", package: "p", event: "published" }),
+	);
+	writeFileSync(
+		join(pendingDir, "p-bad-opened.json"),
+		JSON.stringify({ kind: "opened", at: 1, owner: ".x", name: "w", filter: "", event: "gone" }),
+	);
+	writeFileSync(
+		join(pendingDir, "p-bad-opening.json"),
+		JSON.stringify({ kind: "opened", at: 1, owner: "x", name: "w", filter: "", event: "opened" }),
+	);
+	await tick(s1, 301_000);
+	await waitFor(() => !filesIn(releaseDir(s1Id)).some((f) => f.startsWith("bad-")));
+	await s1.pump(200);
+	check(
+		"malformed subscription files and held items are discarded while valid ones stay",
+		!filesIn(releaseDir(s1Id)).some((f) => f.startsWith("bad-")) &&
+			!filesIn(openingDir(s1Id)).some((f) => f.startsWith("bad-")) &&
+			filesIn(releaseDir(s1Id)).length === 2 &&
+			filesIn(openingDir(s1Id)).length === 1 &&
+			!pendingOf(s1Id).some((f) => f.startsWith("p-bad")),
+	);
+	const releaseIds = filesIn(releaseDir(s1Id)).map((f) => f.slice(0, -".json".length));
+	for (const id of releaseIds) await call(s1, "release_watch", { action: "remove", id });
+	check("remove ends a release subscription by its id", filesIn(releaseDir(s1Id)).length === 0);
+
+	// A session without the pairing is told release watches need it.
+	unlinkSync(join(root, "notify-telegram.json"));
+	const noCfg = spawn("0d1c0003-0000-7000-8000-000000000003", "/home/dev/work/s3");
+	await noCfg.fire("session_start");
+	check("release_watch needs the pairing", (await call(noCfg, "release_watch", {})).isError === true);
+	writeConfig();
+	await noCfg.fire("session_shutdown");
 
 	await s1.fire("session_shutdown");
 	globalThis.fetch = fetchBefore;

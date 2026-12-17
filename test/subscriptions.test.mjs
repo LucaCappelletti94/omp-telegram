@@ -2,6 +2,7 @@
 
 import {
 	buildOpeningQuery,
+	crateDependenciesOf,
 	crateVersionsOf,
 	filterMatches,
 	meetsRequires,
@@ -38,9 +39,18 @@ heading("crates.io versions");
 	);
 	check("a version links to its crates.io page", versions?.[0].url === "https://crates.io/crates/demo/1.0.0+build-7");
 	check(
-		"an answer missing a field is no list of versions",
+		"an answer missing a field, a null entry or an unreadable time is no list of versions",
 		crateVersionsOf({ versions: [{ num: "1.0.0", yanked: false }] }, "demo") === null &&
+			crateVersionsOf({ versions: [null] }, "demo") === null &&
+			crateVersionsOf({ versions: [{ num: "1.0.0", created_at: "yesterday", yanked: false }] }, "demo") === null &&
 			crateVersionsOf({ errors: [{ detail: "Not Found" }] }, "demo") === null,
+	);
+	check(
+		"a dependency list with a malformed entry is no dependency list",
+		crateDependenciesOf({ dependencies: [{ crate_id: "cc", req: "^1" }] })?.[0].crate === "cc" &&
+			crateDependenciesOf({ dependencies: [null] }) === null &&
+			crateDependenciesOf({ dependencies: [{ crate_id: "cc" }] }) === null &&
+			crateDependenciesOf({ errors: [] }) === null,
 	);
 }
 
@@ -157,6 +167,11 @@ heading("GitHub releases and pull requests");
 		parseReleaseQuery({ errors: [{ message: "rate" }] }, ["r0"]) === null,
 	);
 	check(
+		"a release missing a field makes its list unread",
+		parseReleaseQuery({ data: { r0: { releases: { nodes: [{ tagName: "v1", isDraft: false }] } } } }, ["r0"]).get("r0")
+			.items === null,
+	);
+	check(
 		"names reach the query as JSON strings",
 		buildOpeningQuery([{ alias: "r0", owner: "a", name: ".github" }]).includes(
 			'repository(owner: "a", name: ".github")',
@@ -178,13 +193,21 @@ heading("GitHub releases and pull requests");
 		{ data: { r0: { pullRequests: { nodes: [prNode(12), prNode(11, { author: null }), prNode(10)] } } } },
 		["r0"],
 	).get("r0").items;
+	const unread = (node) =>
+		parseOpeningQuery({ data: { r0: { pullRequests: { nodes: [node] } } } }, ["r0"]).get("r0").items === null;
+	check(
+		"a pull request missing a field or holding a nameless label makes its list unread",
+		unread({ ...prNode(1), labels: null }) && unread({ ...prNode(1), labels: { nodes: [{ name: null }] } }),
+	);
 	const none = { author: null, head: null, label: null, title: null };
 	check("a pull request whose author was deleted has no author", prs[1].author === null);
 	check(
 		"author and label match whole and ignoring case, head and title as contained text",
 		filterMatches({ author: "lucacappelletti94", label: "dependencies", head: "SQLCIPHER", title: "422.0" }, prs[0]) &&
 			!filterMatches({ ...none, author: "Luca" }, prs[0]) &&
-			!filterMatches({ ...none, label: "Depend" }, prs[0]),
+			!filterMatches({ ...none, label: "Depend" }, prs[0]) &&
+			!filterMatches({ ...none, head: "main" }, prs[0]) &&
+			!filterMatches({ ...none, title: "bump" }, prs[0]),
 	);
 	check("a filter on the author never matches a deleted author", !filterMatches({ ...none, author: "ghost" }, prs[1]));
 	const bot = { ...prs[0], author: "dependabot" };
