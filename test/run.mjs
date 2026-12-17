@@ -23959,6 +23959,591 @@ echo done >> ${wghLog}
 	delete process.env.WGH_PR_LIST;
 	delete process.env.WGH_FAIL;
 }
+heading("release and pull request opening subscriptions");
+{
+	const savedPath = process.env.PATH;
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const sBin = join(root, "subscribe-bin");
+	mkdirSync(sBin, { recursive: true });
+	const sghLog = join(root, "subscribe-gh.log");
+	const ghTable = join(root, "subscribe-gh-table.json");
+	const ghServe = new URL("./watch-gh-serve.mjs", import.meta.url).pathname;
+	writeFileSync(sghLog, "");
+	writeFileSync(ghTable, "{}");
+	writeFileSync(
+		join(sBin, "gh"),
+		`#!/bin/sh
+echo "$*" >> ${sghLog}
+case "$1 $2" in
+  "api graphql")
+    if [ "$SGH_FAIL" = "1" ]; then echo "HTTP 500" 1>&2; exit 1; fi
+    node ${ghServe} ${ghTable} "$4" ;;
+  "pr list") printf '[]' ;;
+  *) exit 1 ;;
+esac
+echo done >> ${sghLog}
+`,
+		{ mode: 0o755 },
+	);
+	process.env.PATH = `${sBin}:${savedPath}`;
+	const setGhTable = (table) => writeFileSync(ghTable, JSON.stringify(table));
+	const crates = { versions: {}, dependencies: {}, calls: [], status: {} };
+	const fetchBefore = globalThis.fetch;
+	globalThis.fetch = async (url, init) => {
+		const text = String(url);
+		if (!text.startsWith("https://crates.io/api/v1/")) return fetchBefore(url, init);
+		crates.calls.push({ url: text, agent: init?.headers?.["User-Agent"] ?? "" });
+		const path = new URL(text).pathname.slice("/api/v1/crates/".length).split("/");
+		const forced = crates.status[path[1] === "versions" ? path[0] : `${path[0]}@${path[1]}`];
+		if (forced === "throw") throw new TypeError("fetch failed");
+		if (forced !== undefined) return { status: forced, json: async () => ({ errors: [{ detail: "forced" }] }) };
+		const body =
+			path[1] === "versions"
+				? crates.versions[path[0]] === undefined
+					? undefined
+					: { versions: crates.versions[path[0]] }
+				: crates.dependencies[`${path[0]}@${path[1]}`] === undefined
+					? undefined
+					: { dependencies: crates.dependencies[`${path[0]}@${path[1]}`] };
+		return body === undefined
+			? { status: 404, json: async () => ({ errors: [{ detail: "Not Found" }] }) }
+			: { status: 200, json: async () => body };
+	};
+	const version = (num, createdAt, yanked = false) => ({ num, created_at: createdAt, yanked });
+	const dependency = (crateId, req) => ({ crate_id: crateId, req, kind: "build", optional: true, target: null });
+	const pull = (number, login, title, extra = {}) => ({
+		number,
+		url: `https://github.com/someorg/widget/pull/${number}`,
+		title,
+		state: "OPEN",
+		isDraft: false,
+		headRefName: extra.head ?? `feature/${number}`,
+		author: login === null ? null : { login },
+		labels: { nodes: [] },
+		...extra,
+	});
+	const release = (tagName, publishedAt, extra = {}) => ({
+		tagName,
+		isPrerelease: false,
+		isDraft: false,
+		publishedAt,
+		url: `https://github.com/someorg/widget/releases/tag/${tagName}`,
+		...extra,
+	});
+	// A poll runs detached, so the test waits on what it writes, never past a bound on the monotonic clock.
+	const waitFor = async (predicate, boundMs = 10_000) => {
+		const deadline = performance.now() + boundMs;
+		while (!predicate() && performance.now() < deadline) await settle(50);
+		return predicate();
+	};
+	const ghQuiet = async () => {
+		await settle(300);
+		let last = -1;
+		let stable = 0;
+		while (stable < 2) {
+			const length = readFileSync(sghLog, "utf8").length;
+			stable = length === last ? stable + 1 : 0;
+			last = length;
+			await settle(100);
+		}
+	};
+	const releaseDir = (id) => join(root, "notify-telegram/graph/release-watches", id);
+	const openingDir = (id) => join(root, "notify-telegram/graph/opening-watches", id);
+	const filesIn = (dir) => (existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".json")) : []);
+	const pendingOf = (id) =>
+		filesIn(join(root, "notify-telegram/graph/pending", id)).filter((f) => f !== "card.json" && f !== "resuming.json");
+	const text = (result) => result.content[0].text;
+	const call = (s, tool, args) => s.tools.get(tool).execute("t", args, undefined, undefined, s.ctx);
+	const tick = async (holder, ms) => {
+		await ghQuiet();
+		jump(ms);
+		holder.heartbeat();
+		await ghQuiet();
+	};
+
+	const s1Id = "0d1c0001-0000-7000-8000-000000000001";
+	const s2Id = "0d1c0002-0000-7000-8000-000000000002";
+	const s1 = spawn(s1Id, "/home/dev/work/s1");
+	await s1.fire("session_start");
+	s1.heartbeat();
+	await settle(150);
+	check("release_watch is registered", s1.tools.has("release_watch"));
+
+	crates.versions["sqlite-wasm-rs"] = [version("0.7.0", "2026-12-02T09:55:50.611409Z")];
+	crates.dependencies["sqlite-wasm-rs@0.7.0"] = [dependency("sqlcipher-src", "=421.0.0")];
+	const requires = { crate: "sqlcipher-src", req: "=422.0.0" };
+	const added = await call(s1, "release_watch", {
+		action: "add",
+		registry: "crates.io",
+		package: "sqlite-wasm-rs",
+		requires,
+	});
+	check(
+		"add names the newest version and whether it already declares the dependency",
+		!added.isError &&
+			text(added).includes("The newest stable version is 0.7.0") &&
+			text(added).includes("It does not declare sqlcipher-src =422.0.0"),
+	);
+	check(
+		"every crates.io request names omp-telegram in its User-Agent",
+		crates.calls.length === 2 && crates.calls.every((c) => c.agent.includes("omp-telegram")),
+	);
+	check(
+		"a second add of the same subscription keeps one",
+		text(
+			await call(s1, "release_watch", { action: "add", registry: "crates.io", package: "sqlite-wasm-rs", requires }),
+		).includes("Already waiting") && filesIn(releaseDir(s1Id)).length === 1,
+	);
+	check(
+		"add refuses a crate crates.io does not have",
+		text(await call(s1, "release_watch", { action: "add", registry: "crates.io", package: "no-such-crate" })).includes(
+			"crates.io has no crate no-such-crate",
+		),
+	);
+	check(
+		"add refuses a dependency predicate on GitHub releases",
+		(await call(s1, "release_watch", { action: "add", registry: "github", package: "someorg/widget", requires }))
+			.isError === true,
+	);
+	const releaseId = filesIn(releaseDir(s1Id))[0].slice(0, -".json".length);
+	check(
+		"list names the subscription by its id",
+		text(await call(s1, "release_watch", { action: "list" })).includes(releaseId),
+	);
+
+	// A pre-release without the flag and a yanked version are passed over, and the next version declaring it reports.
+	crates.versions["sqlite-wasm-rs"] = [
+		version("0.7.2", "2026-12-17T08:00:00Z"),
+		version("0.7.1", "2026-12-17T06:07:49.999532Z"),
+		version("0.7.1-rc.1", "2026-12-16T00:00:00Z"),
+		version("0.7.0-patch", "2026-12-15T00:00:00Z", true),
+		version("0.7.0", "2026-12-02T09:55:50.611409Z"),
+	];
+	crates.dependencies["sqlite-wasm-rs@0.7.1"] = [dependency("sqlcipher-src", "=422.0.0")];
+	crates.dependencies["sqlite-wasm-rs@0.7.2"] = [dependency("sqlcipher-src", "=422.0.0")];
+	const callsBefore = crates.calls.length;
+	const customsBefore = s1.customs.length;
+	await tick(s1, 301_000);
+	check("the subscription ends at its first report", await waitFor(() => filesIn(releaseDir(s1Id)).length === 0));
+	await s1.pump(200);
+	const released = s1.customs.slice(customsBefore).map((c) => c.message.content);
+	check(
+		"the first version declaring the dependency wakes the subscriber with its version, time and link",
+		released.length === 1 &&
+			released[0].includes("sqlite-wasm-rs 0.7.1 was published on crates.io") &&
+			released[0].includes("2026-12-17T06:07:49.999532Z") &&
+			released[0].includes("https://crates.io/crates/sqlite-wasm-rs/0.7.1") &&
+			released[0].includes("It declares sqlcipher-src =422.0.0") &&
+			s1.customs.at(-1).options.triggerTurn === true,
+	);
+	check(
+		"only the version that could be reported has its dependencies read",
+		crates.calls
+			.slice(callsBefore)
+			.map((c) => c.url)
+			.filter((url) => url.endsWith("/dependencies"))
+			.join(",") === "https://crates.io/api/v1/crates/sqlite-wasm-rs/0.7.1/dependencies",
+	);
+
+	await call(s1, "release_watch", { action: "add", registry: "crates.io", package: "sqlite-wasm-rs" });
+	delete crates.versions["sqlite-wasm-rs"];
+	const beforeCrateGone = s1.customs.length;
+	await tick(s1, 301_000);
+	await waitFor(() => filesIn(releaseDir(s1Id)).length === 0);
+	await s1.pump(200);
+	check(
+		"a crate crates.io no longer has ends its subscription with one update",
+		s1.customs.length === beforeCrateGone + 1 &&
+			s1.customs.at(-1).message.content.includes("sqlite-wasm-rs is gone from crates.io"),
+	);
+
+	// A GitHub release published after an ended subscriber's add is held for its resume card, drafts never count.
+	setGhTable({ "releases:someorg/widget": [release("v1.0.0", "2026-12-01T00:00:00Z")] });
+	const s2 = spawn(s2Id, "/home/dev/work/s2");
+	await s2.fire("session_start");
+	check(
+		"add on GitHub releases names the newest release",
+		text(await call(s2, "release_watch", { action: "add", registry: "github", package: "someorg/widget" })).includes(
+			"The newest stable version is v1.0.0",
+		),
+	);
+	await s2.fire("session_shutdown");
+	setGhTable({
+		"releases:someorg/widget": [
+			release("v2.0.0", null, { isDraft: true }),
+			release("v1.1.0", "2026-12-18T00:00:00Z"),
+			release("v1.0.0", "2026-12-01T00:00:00Z"),
+		],
+	});
+	const sendsBefore = called("sendMessage").length;
+	await tick(s1, 301_000);
+	const heldCard = () =>
+		called("sendMessage")
+			.slice(sendsBefore)
+			.some((c) => c.body.text.includes("someorg/widget v1.1.0 was published on GitHub releases"));
+	check(
+		"the release reaching an ended subscriber is held and raises its resume card",
+		(await waitFor(() => pendingOf(s2Id).length === 1)) && (await waitFor(heldCard)),
+	);
+
+	// The first matching pull request opened after the add is reported once and watched from then on.
+	setGhTable({
+		"pulls:someorg/widget": [pull(21, "spxg", "Unrelated"), pull(20, "spxg", "Bump sqlcipher to 421")],
+	});
+	const opened = await call(s1, "pr_watch", {
+		action: "add",
+		repo: "someorg/widget",
+		author: "Spxg",
+		title: "SQLCipher",
+	});
+	check(
+		"add names the matching pull requests already open, which it never reports",
+		!opened.isError &&
+			text(opened).includes("https://github.com/someorg/widget/pull/20") &&
+			!text(opened).includes("/pull/21"),
+	);
+	check(
+		"add refuses a repository and a pull request URL together",
+		(
+			await call(s1, "pr_watch", {
+				action: "add",
+				repo: "someorg/widget",
+				url: "https://github.com/someorg/widget/pull/20",
+			})
+		).isError === true,
+	);
+	const openingId = filesIn(openingDir(s1Id))[0].slice(0, -".json".length);
+	check(
+		"pr_watch list names the wait by its id",
+		text(await call(s1, "pr_watch", { action: "list" })).includes(openingId),
+	);
+	process.env.SGH_FAIL = "1";
+	await tick(s1, 61_000);
+	delete process.env.SGH_FAIL;
+	check("a failed query keeps the subscription", filesIn(openingDir(s1Id)).length === 1);
+	// The watch the match starts polls this pull request from the next tick on.
+	const watched23 = {
+		"someorg/widget/23": {
+			number: 23,
+			state: "OPEN",
+			isDraft: true,
+			headRefOid: "h1",
+			baseRefName: "main",
+			baseRefOid: "m1",
+			baseRepository: { nameWithOwner: "someorg/widget", defaultBranchRef: { name: "main" } },
+			reviews: { nodes: [] },
+			comments: { nodes: [] },
+			statusCheckRollup: null,
+			mergeable: "MERGEABLE",
+		},
+	};
+	setGhTable({
+		"pulls:someorg/widget": [
+			pull(24, "spxg", "Bump sqlcipher again"),
+			pull(23, "spxg", "Bump SQLCipher to 422", { head: "w/sqlcipher", isDraft: true }),
+			pull(22, null, "Bump sqlcipher by a deleted account"),
+			pull(21, "spxg", "Unrelated"),
+			pull(20, "spxg", "Bump sqlcipher to 421"),
+		],
+		...watched23,
+	});
+	const beforeOpening = s1.customs.length;
+	await tick(s1, 61_000);
+	check("the opening subscription ends at its match", await waitFor(() => filesIn(openingDir(s1Id)).length === 0));
+	await s1.pump(200);
+	const openingNews = s1.customs.slice(beforeOpening).map((c) => c.message.content);
+	check(
+		"the oldest matching pull request opened after the add is reported with its title, author, branch and filter",
+		openingNews.length === 1 &&
+			openingNews[0].includes("pull request https://github.com/someorg/widget/pull/23 was opened on someorg/widget") &&
+			openingNews[0].includes("Bump SQLCipher to 422") &&
+			openingNews[0].includes("Author spxg, head branch `w/sqlcipher`, a draft") &&
+			openingNews[0].includes('author Spxg, title containing "SQLCipher"'),
+	);
+	check(
+		"the matched open pull request is watched for the subscriber",
+		existsSync(join(root, "notify-telegram/graph/watches", s1Id, "someorg+widget+23.json")),
+	);
+
+	// A repository that disappears ends its subscription with one update.
+	setGhTable({ "pulls:someorg/vanishing": [], ...watched23 });
+	await call(s1, "pr_watch", { action: "add", repo: "someorg/vanishing" });
+	setGhTable(watched23);
+	const beforeGone = s1.customs.length;
+	await tick(s1, 61_000);
+	await waitFor(() => filesIn(openingDir(s1Id)).length === 0);
+	await s1.pump(200);
+	check(
+		"a repository GitHub no longer finds ends the subscription with one update",
+		s1.customs.length === beforeGone + 1 &&
+			s1.customs.at(-1).message.content.includes("repository someorg/vanishing is gone") &&
+			filesIn(openingDir(s1Id)).length === 0,
+	);
+
+	setGhTable({ "pulls:someorg/widget": [pull(24, "spxg", "x")], ...watched23 });
+	await call(s1, "pr_watch", { action: "add", repo: "someorg/widget", author: "dependabot[bot]" });
+	setGhTable({
+		"pulls:someorg/widget": [pull(25, "dependabot", "Bump cc", { state: "MERGED" }), pull(24, "spxg", "x")],
+		...watched23,
+	});
+	const beforeMerged = s1.customs.length;
+	await tick(s1, 61_000);
+	await waitFor(() => filesIn(openingDir(s1Id)).length === 0);
+	await s1.pump(200);
+	check(
+		"a match already merged is reported as such and not watched",
+		s1.customs.length === beforeMerged + 1 &&
+			s1.customs.at(-1).message.content.includes("It is already merged, so it is not watched.") &&
+			!existsSync(join(root, "notify-telegram/graph/watches", s1Id, "someorg+widget+25.json")),
+	);
+
+	setGhTable({ "pulls:someorg/widget": [pull(24, "spxg", "x")], ...watched23 });
+	await call(s1, "pr_watch", { action: "add", repo: "someorg/widget", label: "bug" });
+	const removableId = filesIn(openingDir(s1Id))[0].slice(0, -".json".length);
+	check(
+		"remove ends a wait by its id and refuses an unknown one",
+		!(await call(s1, "pr_watch", { action: "remove", id: removableId })).isError &&
+			filesIn(openingDir(s1Id)).length === 0 &&
+			(await call(s1, "pr_watch", { action: "remove", id: removableId })).isError === true,
+	);
+
+	// Every malformed argument is refused before anything is fetched or written.
+	const refusals = [
+		{ action: "bogus" },
+		{ action: "add", registry: "npm", package: "left-pad" },
+		{ action: "add", registry: "crates.io", package: "bad name" },
+		{ action: "add", registry: "github", package: "not-a-repo" },
+		{ action: "add", registry: "crates.io", package: "alpha", prereleases: "yes" },
+		{ action: "add", registry: "crates.io", package: "alpha", requires: { crate: "bad name" } },
+		{ action: "add", registry: "crates.io", package: "alpha", requires: { crate: "cc", req: 5 } },
+		{ action: "add", registry: "crates.io", package: "alpha", requires: { crate: "cc", req: "x".repeat(201) } },
+		{ action: "remove", id: "nothing-here" },
+	];
+	const refused = [];
+	for (const args of refusals) refused.push((await call(s1, "release_watch", args)).isError === true);
+	check(
+		"release_watch refuses every malformed argument and writes nothing",
+		refused.every(Boolean) && filesIn(releaseDir(s1Id)).length === 0,
+	);
+	crates.status.alpha = 500;
+	const serverError = text(await call(s1, "release_watch", { action: "add", registry: "crates.io", package: "alpha" }));
+	crates.status.alpha = "throw";
+	const noAnswer = text(await call(s1, "release_watch", { action: "add", registry: "crates.io", package: "alpha" }));
+	delete crates.status.alpha;
+	check(
+		"add names a crates.io failure and an unanswered request",
+		serverError.includes("HTTP 500") && noAnswer.includes("no answer") && filesIn(releaseDir(s1Id)).length === 0,
+	);
+	setGhTable(watched23);
+	const goneRepo = text(
+		await call(s1, "release_watch", { action: "add", registry: "github", package: "someorg/none" }),
+	);
+	process.env.SGH_FAIL = "1";
+	const failedRepo = text(
+		await call(s1, "release_watch", { action: "add", registry: "github", package: "someorg/widget" }),
+	);
+	const failedPulls = text(await call(s1, "pr_watch", { action: "add", repo: "someorg/widget" }));
+	delete process.env.SGH_FAIL;
+	const gonePulls = text(await call(s1, "pr_watch", { action: "add", repo: "someorg/none" }));
+	check(
+		"add names a repository GitHub does not find and a failed query, for releases and pull requests",
+		goneRepo.includes("GitHub does not find the repository someorg/none") &&
+			failedRepo.includes("Could not read the releases") &&
+			failedPulls.includes("Could not read the pull requests") &&
+			gonePulls.includes("GitHub does not find the repository someorg/none"),
+	);
+	check(
+		"pr_watch refuses an overlong filter",
+		(await call(s1, "pr_watch", { action: "add", repo: "someorg/widget", title: "x".repeat(201) })).isError === true,
+	);
+
+	// Several crates in one poll: a 429 stops the rest, a failed dependency read keeps the version for the next poll.
+	crates.versions.alpha = [version("1.0.0", "2026-12-01T00:00:00Z")];
+	crates.versions.beta = [version("1.0.0", "2026-12-01T00:00:00Z")];
+	crates.dependencies["alpha@1.0.0"] = [];
+	crates.status["alpha@1.0.0"] = 500;
+	const unknownDeps = text(
+		await call(s1, "release_watch", {
+			action: "add",
+			registry: "crates.io",
+			package: "alpha",
+			requires: { crate: "cc" },
+		}),
+	);
+	delete crates.status["alpha@1.0.0"];
+	check("add says when the newest version's dependencies cannot be read", unknownDeps.includes("is unknown"));
+	await call(s1, "release_watch", { action: "add", registry: "crates.io", package: "beta" });
+	const betaFile = () =>
+		JSON.parse(
+			readFileSync(
+				join(
+					releaseDir(s1Id),
+					filesIn(releaseDir(s1Id)).find((f) => f.includes("beta")),
+				),
+				"utf8",
+			),
+		);
+	const alphaFile = () =>
+		JSON.parse(
+			readFileSync(
+				join(
+					releaseDir(s1Id),
+					filesIn(releaseDir(s1Id)).find((f) => f.includes("alpha")),
+				),
+				"utf8",
+			),
+		);
+	crates.status.alpha = 429;
+	crates.versions.beta = [version("1.1.0-rc.1", "2026-12-20T00:00:00Z"), ...crates.versions.beta];
+	const throttledFrom = crates.calls.length;
+	await tick(s1, 301_000);
+	await waitFor(() => crates.calls.length > throttledFrom);
+	await settle(1_500);
+	check(
+		"a 429 from crates.io asks nothing more of it in that poll",
+		crates.calls.slice(throttledFrom).every((c) => c.url.includes("/alpha/")) &&
+			betaFile().checked === "2026-12-01T00:00:00Z",
+	);
+	crates.status.alpha = 500;
+	await tick(s1, 301_000);
+	check(
+		"a passed-over pre-release moves its subscription's mark while a failing crate keeps its own",
+		(await waitFor(() => betaFile().checked === "2026-12-20T00:00:00Z")) &&
+			alphaFile().checked === "2026-12-01T00:00:00Z",
+	);
+	delete crates.status.alpha;
+	crates.versions.alpha = [version("1.1.0", "2026-12-21T00:00:00Z"), ...crates.versions.alpha];
+	crates.status["alpha@1.1.0"] = 500;
+	const depsFrom = crates.calls.length;
+	await tick(s1, 301_000);
+	await waitFor(() => crates.calls.slice(depsFrom).some((c) => c.url.endsWith("/alpha/1.1.0/dependencies")));
+	await settle(300);
+	check(
+		"a version whose dependencies cannot be read is neither reported nor passed over",
+		alphaFile().checked === "2026-12-01T00:00:00Z" && filesIn(releaseDir(s1Id)).length === 2,
+	);
+	delete crates.status["alpha@1.1.0"];
+
+	// A turn end names every subscription the session still waits on.
+	setGhTable({ "pulls:someorg/widget": [pull(24, "spxg", "x")], ...watched23 });
+	await call(s1, "pr_watch", { action: "add", repo: "someorg/widget", label: "ready" });
+	check(
+		"adding the same pull request filter again keeps the one subscription",
+		text(await call(s1, "pr_watch", { action: "add", repo: "SomeOrg/Widget", label: "Ready" })).includes(
+			"Already waiting for a pull request on",
+		) && filesIn(openingDir(s1Id)).length === 1,
+	);
+	const statusFrom = called("sendMessage").length;
+	await s1.fire("agent_start");
+	await s1.tools
+		.get("notify_status")
+		.execute(
+			"w",
+			{ summary: "Waiting.", urgency: "green", remaining: [], effect: "none" },
+			undefined,
+			undefined,
+			s1.ctx,
+		);
+	await s1.fire("session_stop");
+	await settle(300);
+	const waitsText = called("sendMessage")
+		.slice(statusFrom)
+		.map((c) => c.body.text ?? "")
+		.join("\n");
+	check(
+		"a turn end names the releases and the new pull requests the session waits for",
+		waitsText.includes("Still waiting on") &&
+			waitsText.includes("the next alpha release") &&
+			waitsText.includes("the next beta release") &&
+			waitsText.includes("a new pull request on someorg/widget"),
+	);
+
+	// Malformed subscription files and held items are discarded, valid ones beside them kept.
+	const badRelease = [
+		{ id: "x" },
+		{ id: "x", registry: "crates.io", package: "p", prereleases: false },
+		{ id: "x", registry: "npm", package: "p", prereleases: false, checked: "", by: s1Id, at: 1, requires: null },
+		{
+			id: "x",
+			registry: "crates.io",
+			package: "bad name",
+			prereleases: false,
+			checked: "",
+			by: s1Id,
+			at: 1,
+			requires: null,
+		},
+		{ id: "x", registry: "github", package: "nope", prereleases: false, checked: "", by: s1Id, at: 1, requires: null },
+		{
+			id: "x",
+			registry: "crates.io",
+			package: "p",
+			prereleases: false,
+			checked: "",
+			by: s1Id,
+			at: 1,
+			requires: { req: 1 },
+		},
+		{
+			id: "x",
+			registry: "crates.io",
+			package: "p",
+			prereleases: false,
+			checked: "",
+			by: "no token",
+			at: 1,
+			requires: null,
+		},
+	];
+	for (const [index, raw] of badRelease.entries()) {
+		writeFileSync(join(releaseDir(s1Id), `bad-${index}.json`), JSON.stringify(raw));
+	}
+	writeFileSync(join(openingDir(s1Id), "bad-0.json"), JSON.stringify({ id: "x", owner: "someorg", name: "widget" }));
+	const pendingDir = join(root, "notify-telegram/graph/pending", s1Id);
+	mkdirSync(pendingDir, { recursive: true });
+	writeFileSync(
+		join(pendingDir, "p-bad-release.json"),
+		JSON.stringify({ kind: "release", at: 1, registry: "npm", package: "p", event: "gone" }),
+	);
+	writeFileSync(
+		join(pendingDir, "p-bad-published.json"),
+		JSON.stringify({ kind: "release", at: 1, registry: "github", package: "p", event: "published" }),
+	);
+	writeFileSync(
+		join(pendingDir, "p-bad-opened.json"),
+		JSON.stringify({ kind: "opened", at: 1, owner: ".x", name: "w", filter: "", event: "gone" }),
+	);
+	writeFileSync(
+		join(pendingDir, "p-bad-opening.json"),
+		JSON.stringify({ kind: "opened", at: 1, owner: "x", name: "w", filter: "", event: "opened" }),
+	);
+	await tick(s1, 301_000);
+	await waitFor(() => !filesIn(releaseDir(s1Id)).some((f) => f.startsWith("bad-")));
+	await s1.pump(200);
+	check(
+		"malformed subscription files and held items are discarded while valid ones stay",
+		!filesIn(releaseDir(s1Id)).some((f) => f.startsWith("bad-")) &&
+			!filesIn(openingDir(s1Id)).some((f) => f.startsWith("bad-")) &&
+			filesIn(releaseDir(s1Id)).length === 2 &&
+			filesIn(openingDir(s1Id)).length === 1 &&
+			!pendingOf(s1Id).some((f) => f.startsWith("p-bad")),
+	);
+	const releaseIds = filesIn(releaseDir(s1Id)).map((f) => f.slice(0, -".json".length));
+	for (const id of releaseIds) await call(s1, "release_watch", { action: "remove", id });
+	check("remove ends a release subscription by its id", filesIn(releaseDir(s1Id)).length === 0);
+
+	// A session without the pairing is told release watches need it.
+	unlinkSync(join(root, "notify-telegram.json"));
+	const noCfg = spawn("0d1c0003-0000-7000-8000-000000000003", "/home/dev/work/s3");
+	await noCfg.fire("session_start");
+	check("release_watch needs the pairing", (await call(noCfg, "release_watch", {})).isError === true);
+	writeConfig();
+	await noCfg.fire("session_shutdown");
+
+	await s1.fire("session_shutdown");
+	globalThis.fetch = fetchBefore;
+	process.env.PATH = savedPath;
+}
 // ---------------------------------------------------------- pane state for the bar
 heading("pane state for the tmux bar");
 {
