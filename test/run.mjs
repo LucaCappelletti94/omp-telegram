@@ -27372,6 +27372,25 @@ heading("a launched child joins the tasks its requester belongs to or conducts")
 		"a child of a session in no task joins nothing",
 		!holds("joined", stray.id) && !holds("apart", stray.id) && !holds("bossed", stray.id),
 	);
+	await child.fire("session_shutdown");
+	await conductor.pump(150);
+	const leadsBeforeResume = leadsTo(conductor).length;
+	process.env.OMP_TELEGRAM_LAUNCH = "0d0e0600-launch-0001";
+	const resumedChild = spawn(ids.child, "/home/dev/widget.upstreams/fix");
+	await resumedChild.fire("session_start");
+	await conductor.pump(150);
+	check(
+		"a launched child restarted with its already claimed launch rejoins nothing and leads nowhere",
+		["joined", "already", "napping"].every((slug) => !holds(slug, ids.child)) &&
+			leadsTo(conductor).length === leadsBeforeResume,
+	);
+	process.env.OMP_TELEGRAM_SESSION_REQUEST = "0d0e0600-card-absent";
+	const unknownCard = spawn("0d0e06fe-0000-7000-8000-000000000009", "/home/dev/slice");
+	await unknownCard.fire("session_start");
+	check(
+		"a session naming a card request that no longer exists joins nothing",
+		["joined", "apart", "already", "napping", "bossed"].every((slug) => !holds(slug, unknownCard.id)),
+	);
 	const requestsDir = join(stateDir, "graph/requests");
 	mkdirSync(requestsDir, { recursive: true });
 	const sessionCard = (id, requester) => {
