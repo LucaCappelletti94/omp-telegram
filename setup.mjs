@@ -7,6 +7,9 @@ import { fileURLToPath } from "node:url";
 
 const PAIRING_WINDOW_MS = 5 * 60_000;
 const RETRY_MS = 3_000;
+const SPEECH_IMAGE =
+	"ghcr.io/gradium-ai/ptts-openai-server:0.10.0@sha256:9e766cfa8a77ca79e51f62ee40e4c27e70bf34ea2efbc35a847072c86d0d4690";
+const SPEECH_URL = "http://127.0.0.1:8880/v1";
 
 /** Pairs Telegram and installs the boot unit using injectable host services. */
 export async function runSetup({
@@ -16,6 +19,7 @@ export async function runSetup({
 	agentDir,
 	checkout,
 	bootUnitOnly = false,
+	speechOnly = false,
 	fs = filesystem,
 	exec = execFileSync,
 	configHome = process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"),
@@ -60,12 +64,54 @@ export async function runSetup({
 			return 1;
 		}
 	}
-	if (bootUnitOnly) {
+	/** Runs Gradium's Phonon speech server as a user unit and points voice notes at it. */
+	function installSpeechServer() {
+		try {
+			const docker = exec("which", ["docker"], { encoding: "utf8", timeout: 5_000 }).trim();
+			if (!isAbsolute(docker)) throw new Error("docker must resolve to an absolute path.");
+			const unitDir = join(configHome, "systemd", "user");
+			const unitPath = join(unitDir, "omp-telegram-tts.service");
+			const unit = [
+				"[Unit]",
+				"Description=Phonon speech server for omp-telegram voice notes",
+				"",
+				"[Service]",
+				`ExecStartPre=-${docker} rm -f omp-telegram-tts`,
+				`ExecStart=${docker} run --rm --name omp-telegram-tts -p 127.0.0.1:8880:8880 -v omp-telegram-tts-hf:/home/phonon/.cache/huggingface -e PTTS_LANG=en -e PTTS_QUANT=q8 -e PTTS_MAX_CONCURRENT_REQUESTS=4 ${SPEECH_IMAGE}`,
+				`ExecStop=${docker} stop omp-telegram-tts`,
+				"Restart=on-failure",
+				"RestartSec=10",
+				"",
+				"[Install]",
+				"WantedBy=default.target",
+				"",
+			].join("\n");
+			mkdirSync(unitDir, { recursive: true });
+			writeFileSync(`${unitPath}.tmp`, unit, { mode: 0o600 });
+			renameSync(`${unitPath}.tmp`, unitPath);
+			exec("systemctl", ["--user", "daemon-reload"], { timeout: 10_000 });
+			exec("systemctl", ["--user", "enable", "--now", "omp-telegram-tts.service"], { timeout: 60_000 });
+			const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+			const temp = `${configPath}.tmp`;
+			writeFileSync(temp, `${JSON.stringify({ ...config, tts: { ...config.tts, url: SPEECH_URL } }, null, 2)}\n`, {
+				mode: 0o600,
+			});
+			renameSync(temp, configPath);
+			log(`Installed and started ${unitPath}.`);
+			log("Its first start downloads the Phonon model and voices, so the first voice note can take a few minutes.");
+			log("Reply /listen to a session message on Telegram to hear it, or send /voice on to hear every one.");
+			return 0;
+		} catch (error) {
+			log(`Could not install the speech server, which runs in Docker. ${error.message}`);
+			return 1;
+		}
+	}
+	if (bootUnitOnly || speechOnly) {
 		if (!existsSync(configPath)) {
 			log(`No Telegram configuration at ${configPath}. Run node setup.mjs to pair the bot first.`);
 			return 1;
 		}
-		return installBootUnit();
+		return speechOnly ? installSpeechServer() : installBootUnit();
 	}
 	const call = async (token, method, body) => {
 		const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
@@ -189,6 +235,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 		agentDir: process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".omp", "agent"),
 		checkout: fileURLToPath(new URL(".", import.meta.url)).replace(/\/$/, ""),
 		bootUnitOnly: process.argv.includes("--boot-unit"),
+		speechOnly: process.argv.includes("--tts"),
 	});
 	rl.close();
 	process.exit(code);
