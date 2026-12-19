@@ -42,6 +42,7 @@ check(
 	"a link keeps its label and drops its target",
 	speechText("See [the plan](https://example.com/plan) now.") === "See the plan now.",
 );
+check("a URL without a host is read as a link", speechText("See https://%zz now.") === "See a link now.");
 check(
 	"a bare URL is read as its host",
 	speechText("Install from https://pippo.tail0b5119.ts.net:8446/voice-lines.apk today.") ===

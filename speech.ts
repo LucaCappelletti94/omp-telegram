@@ -47,9 +47,8 @@ function spokenInline(line: string): string {
  */
 export function speechText(message: string): string {
 	let lines = plainStamps(message).split("\n");
-	if (lines.length >= 2 && CONTEXT_LINE.test(lines[1] ?? "")) lines = lines.slice(2);
-	while (lines.length > 0 && (lines.at(-1) ?? "").trim().length === 0) lines.pop();
-	while (lines.length > 0 && /^`[^`]+`$/u.test((lines.at(-1) ?? "").trim())) lines.pop();
+	if (CONTEXT_LINE.test(lines[1] ?? "")) lines = lines.slice(2);
+	lines = lines.slice(0, lines.findLastIndex((line) => !/^\s*(?:`[^`]+`)?\s*$/u.test(line)) + 1);
 	const spoken: string[] = [];
 	let fence: string | null = null;
 	for (const raw of lines) {
