@@ -799,7 +799,10 @@ heading("review documents");
 	await unconfigured.fire("session_shutdown");
 	await review.fire("session_shutdown");
 }
-/** A fake of the OpenAI transcription API: answers `replies` in order and refuses with `statuses` first. */
+/**
+ * A fake of the OpenAI transcription API: answers `replies` in order, a string as the transcript and anything else as
+ * the whole body, and refuses with `statuses` first.
+ */
 const transcriptionServer = () => {
 	const state = { requests: [], replies: [], statuses: [] };
 	const server = createServer((request, response) => {
@@ -822,9 +825,10 @@ const transcriptionServer = () => {
 					.end(JSON.stringify({ error: { message: `refused with ${status}` } }));
 				return;
 			}
+			const reply = state.replies.shift() ?? "";
 			response
 				.writeHead(200, { "content-type": "application/json" })
-				.end(JSON.stringify({ text: state.replies.shift() ?? "" }));
+				.end(JSON.stringify(typeof reply === "string" ? { text: reply } : reply));
 		});
 	});
 	state.ready = new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1468,6 +1472,56 @@ heading("voice input");
 	check(
 		"the picked session gets the transcript marked as a voice note",
 		lastSteer(other) === "Voice note, transcribed: Which one of you is free?",
+	);
+
+	const noticed = (pattern) => called("sendMessage").some((call) => pattern.test(call.body.text ?? ""));
+	writeConfig({ stt: { url: `${stt.url()}/`, model: "whisper-1" } });
+	talker.heartbeat();
+	await settle(60);
+	stt.replies.push("Named model.");
+	api.queued = [voiceNote(9908, status)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"a configured transcription model is asked for",
+		stt.requests.at(-1)?.model === "whisper-1" && lastSteer(talker) === "Voice note, transcribed: Named model.",
+	);
+	stt.replies.push({ language: "en" });
+	api.queued = [voiceNote(9909, status)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"a reply without a transcript is named in a notice and the note arrives as a file",
+		noticed(/could not be transcribed, because the transcription server at \S+ answered without a transcript/) &&
+			lastSteer(talker).includes("sent a file from Telegram (audio/ogg)"),
+	);
+	stt.statuses.push(500);
+	api.queued = [voiceNote(9910, 777_777)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"an untranscribed voice note no session owns is dropped with a notice",
+		noticed(/could not be transcribed, because .*500.*no live omp session owns the message it replies to/),
+	);
+	api.failMethods = ["getFile"];
+	api.failStatus = 429;
+	api.queued = [voiceNote(9911, 777_777)];
+	await talker.pump(300);
+	api.failMethods = [];
+	api.failStatus = undefined;
+	check(
+		"an unfetched voice note no session owns is dropped with a notice",
+		noticed(/could not be fetched, because Telegram did not hand it over, and no live omp session owns/),
+	);
+	writeConfig({ stt: { url: "http://127.0.0.1:1/v1" } });
+	talker.heartbeat();
+	await settle(60);
+	api.queued = [voiceNote(9912, status)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"an unreachable transcription server is named in a notice",
+		noticed(/the transcription server at http:\/\/127\.0\.0\.1:1\/v1 could not be reached/),
 	);
 
 	await other.fire("session_shutdown");
