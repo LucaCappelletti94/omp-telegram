@@ -838,6 +838,24 @@ heading("voice notes");
 		},
 	});
 
+	const configPath = join(root, "notify-telegram.json");
+	const savedConfig = readFileSync(configPath, "utf8");
+	writeFileSync(configPath, "");
+	const unconfigured = spawn("01a0a0df-0000-0000-0000-000000000000", "/home/dev/work/unconfigured");
+	try {
+		await unconfigured.fire("session_start");
+	} finally {
+		writeFileSync(configPath, savedConfig);
+	}
+	const noTelegram = await unconfigured.tools
+		.get("notify_voice")
+		.execute("voice-unconfigured", { text: "Hello." }, undefined, undefined, unconfigured.ctx);
+	check(
+		"notify_voice without Telegram configured is refused",
+		noTelegram.isError === true && noTelegram.content[0].text.includes("Telegram is not configured"),
+	);
+	await unconfigured.fire("session_shutdown");
+
 	const listener = spawn("01a0a0e0-0000-0000-0000-000000000000", "/home/dev/work/listener");
 	await listener.fire("session_start");
 
@@ -917,6 +935,30 @@ heading("voice notes");
 		.execute("voice-5", { text: "\u{1F389}" }, undefined, undefined, listener.ctx);
 	check("text with nothing to say is refused", empty.isError === true && voices().length === failedBefore + 1);
 
+	speech.statuses = [200, 500];
+	const partialBefore = voices().length;
+	const partial = await listener.tools
+		.get("notify_voice")
+		.execute("voice-6", { text: "Sentence number two is right here. ".repeat(80) }, undefined, undefined, listener.ctx);
+	check(
+		"a failure after the first part fails the tool and names the part that went out",
+		partial.isError === true &&
+			voices().length === partialBefore + 1 &&
+			partial.details.messageIds.length === 1 &&
+			partial.content[0].text.includes(`The first 1 went out: ${partial.details.messageIds[0]}.`),
+	);
+	api.failMethods = ["sendVoice"];
+	const refused = await listener.tools
+		.get("notify_voice")
+		.execute("voice-7", { text: "Nobody hears this." }, undefined, undefined, listener.ctx);
+	api.failMethods = [];
+	check(
+		"a voice note Telegram refuses fails the tool",
+		refused.isError === true &&
+			refused.content[0].text.includes("Telegram refused the voice note.") &&
+			refused.details.messageIds.length === 0,
+	);
+
 	api.queued = [thumbsDown(9808, agentNote)];
 	await listener.pump(300);
 	const graded = readFileSync(join(root, "notify-telegram/feedback.jsonl"), "utf8")
@@ -942,6 +984,28 @@ heading("voice notes");
 	check(
 		"an agent edits a voice note through its caption",
 		captioned.isError !== true && lastCall("editMessageCaption")?.body.message_id === agentNote,
+	);
+
+	writeConfig({ tts: { url: "http://127.0.0.1:1/v1/" } });
+	listener.heartbeat();
+	await settle(60);
+	const unreachable = await listener.tools
+		.get("notify_voice")
+		.execute("voice-8", { text: "Nowhere to go." }, undefined, undefined, listener.ctx);
+	check(
+		"an unreachable speech server is named in the failure",
+		unreachable.isError === true &&
+			unreachable.content[0].text.includes("the speech server at http://127.0.0.1:1/v1 could not be reached"),
+	);
+	writeConfig({ tts: { url: "ftp://127.0.0.1/v1" } });
+	listener.heartbeat();
+	await settle(60);
+	const notHttp = await listener.tools
+		.get("notify_voice")
+		.execute("voice-9", { text: "Wrong scheme." }, undefined, undefined, listener.ctx);
+	check(
+		"a speech server address that is not HTTP counts as no speech server",
+		notHttp.isError === true && notHttp.content[0].text.includes("setup.mjs --tts"),
 	);
 
 	await listener.fire("session_shutdown");

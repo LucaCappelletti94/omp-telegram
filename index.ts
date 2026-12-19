@@ -14341,7 +14341,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	/**
 	 * Reads `spoken` aloud as voice notes in order, each captioned and sent with `reply`. The notes are `owner`'s own
-	 * session messages, or untracked without one. Stops at the first failure, naming it.
+	 * session messages. Stops at the first failure, naming it.
 	 */
 	async function sendVoiceNotes(
 		cfg: Config,
@@ -14349,7 +14349,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		spoken: string,
 		caption: string,
 		reply: { reply_parameters?: string },
-		owner: { session: SentRecord["session"]; payload: unknown } | null,
+		owner: { session: SentRecord["session"]; payload: unknown },
 	): Promise<{ messageIds: number[]; error: string | null }> {
 		const chunks = speechChunks(spoken);
 		const messageIds: number[] = [];
@@ -14361,21 +14361,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const fields = {
 				...reply,
 				chat_id: cfg.chatId,
-				...(caption.length > 0 || part.length > 0
-					? { caption: [caption, part].filter((line) => line.length > 0).join("\n") }
-					: {}),
+				caption: part.length > 0 ? `${caption}\n${part}` : caption,
 				voice: "attach://f0",
 			};
 			const files = [{ field: "f0", name: `voice-${index + 1}.ogg`, data: audio }];
 			showUploading("upload_voice");
-			const sent =
-				owner === null
-					? await uploadTelegram<TelegramMessage>(cfg, "sendVoice", fields, files)
-					: await withSentRecordMarker(async () => {
-							const accepted = await uploadTelegram<TelegramMessage>(cfg, "sendVoice", fields, files);
-							if (accepted !== null) trackSent(accepted, "voice", chunk, owner.session, owner.payload);
-							return accepted;
-						});
+			const sent = await withSentRecordMarker(async () => {
+				const accepted = await uploadTelegram<TelegramMessage>(cfg, "sendVoice", fields, files);
+				if (accepted !== null) trackSent(accepted, "voice", chunk, owner.session, owner.payload);
+				return accepted;
+			});
 			if (sent === null)
 				return { messageIds, error: `Telegram refused the voice note.${throttleNote()}${outageNote()}` };
 			messageIds.push(sent.message_id);
