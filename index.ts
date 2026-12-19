@@ -1186,6 +1186,8 @@ const BALLOT_GUIDE =
 /** A launch its child has not claimed within this long is shown as never started. */
 const LAUNCH_STALE_MS = 3_600_000;
 const LAUNCH_ENV = "OMP_TELEGRAM_LAUNCH";
+/** The session request whose Launch tap opened this session, named in its window's environment. */
+const SESSION_REQUEST_ENV = "OMP_TELEGRAM_SESSION_REQUEST";
 /** The task a newly opened conductor claims, named in its window's environment. */
 const CONDUCT_ENV = "OMP_TELEGRAM_CONDUCT";
 /** How long a resumed session gets to come live before another Resume tap opens a window again. */
@@ -12627,15 +12629,21 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		});
 	}
 
-	function claimLaunch(ctx: ExtensionContext): void {
+	/** The requester of the upstream launch or session card that opened this session, and how it launched it. */
+	function claimLaunch(ctx: ExtensionContext): { requester: string; how: string } | null {
 		const id = process.env[LAUNCH_ENV];
-		if (id === undefined) return;
+		const card = process.env[SESSION_REQUEST_ENV];
 		// Cleared so a shell or a nested omp started from this session cannot claim it again.
 		delete process.env[LAUNCH_ENV];
-		if (!isStateToken(id)) return;
+		delete process.env[SESSION_REQUEST_ENV];
+		if (card !== undefined) {
+			const request = readRequest(card);
+			return request?.kind === "session" ? { requester: request.requester, how: "a launch" } : null;
+		}
+		if (id === undefined || !isStateToken(id)) return null;
 		const file = join(LAUNCHES_DIR, `${id}.json`);
 		const launch = parseLaunch(readJsonFile(file));
-		if (launch === null) return;
+		if (launch === null) return null;
 		const self = sessionId;
 		saveOwnNode(ctx, (node) => {
 			node.label = clip(launch.problem, 80);
@@ -12646,7 +12654,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			}
 		});
 		rmSync(file, { force: true });
-		detach(() => joinRequesterTasks(launch.parent), "launch joins");
+		return { requester: launch.parent, how: "an upstream launch" };
 	}
 
 	/**
@@ -12690,13 +12698,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		return `Removed ${held}.`;
 	}
 
-	/** A member's `upstream_launch` child joins every task its requester belongs to, keeping a closing conductor open. */
-	async function joinRequesterTasks(parent: string): Promise<void> {
+	/** A launched child joins every task its requester belongs to or conducts, keeping a closing conductor open. */
+	async function joinRequesterTasks(parent: string, how: string): Promise<void> {
 		const self = sessionId;
-		const text = `${titleOf(self)} joined as an upstream launch of ${titleOf(parent)}.`;
+		const text = `${titleOf(self)} joined as ${how} of ${titleOf(parent)}.`;
 		const line = transcriptLines(self).lines;
 		for (const listed of listTasks(TASKS_DIR)) {
-			if (!listed.members.some((member) => member.session === parent)) continue;
+			if (listed.conductor !== parent && !listed.members.some((member) => member.session === parent)) continue;
 			const joined = await updateTask(TASKS_DIR, listed.slug, (task) => {
 				if (task.members.some((member) => member.session === self)) return { task: null, result: null };
 				const members = [...task.members, newMember(self, line)];
@@ -13080,7 +13088,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				request.title,
 				request.tmux,
 				[...(request.launchModel.length > 0 ? ["--model", request.launchModel] : []), `@${promptPath}`],
-				[],
+				[`${SESSION_REQUEST_ENV}=${request.id}`],
 				ACTION_REQUEST_TIMEOUT_MS,
 			);
 			if (!opened.ok) throw new Error(`tmux new-window failed. ${opened.stderr}`);
@@ -16002,7 +16010,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 		await readTmuxPlace();
 		if (registered) {
-			claimLaunch(ctx);
+			const launched = claimLaunch(ctx);
+			if (launched !== null) await joinRequesterTasks(launched.requester, launched.how);
 			await claimTask();
 		}
 		syncOwnNode(ctx);

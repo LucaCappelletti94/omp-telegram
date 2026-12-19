@@ -13406,6 +13406,10 @@ process.exit(result.status ?? 1);
 			!window.includes(fields.prompt),
 	);
 	check(
+		"the fresh tab names its session request for the child to claim",
+		window[window.indexOf(`OMP_TELEGRAM_SESSION_REQUEST=${id}`) - 1] === "-e",
+	);
+	check(
 		"fresh tab opens in the recorded requester tmux session",
 		requestOf(id).tmux === "requester" && window[window.indexOf("-t") + 1] === "requester:",
 	);
@@ -27265,7 +27269,7 @@ heading("members leaving a task and its conductor closing");
 	);
 }
 
-heading("an upstream launch of a member joins its requester's tasks");
+heading("a launched child joins the tasks its requester belongs to or conducts");
 {
 	clockSkew = 0;
 	writeConfig();
@@ -27275,20 +27279,19 @@ heading("an upstream launch of a member joins its requester's tasks");
 	rmSync(tasksDir, { recursive: true, force: true });
 	mkdirSync(tasksDir, { recursive: true });
 	const ids = Object.fromEntries(
-		["conductor", "parent", "child", "loner", "orphan"].map((name, i) => [
-			name,
-			`0d0e0600-0000-7000-8000-00000000000${i + 1}`,
-		]),
+		["conductor", "parent", "child", "loner", "orphan", "boss", "bossChild", "cardChild", "bossCard", "cardOrphan"].map(
+			(name, i) => [name, `0d0e06${String(i + 1).padStart(2, "0")}-0000-7000-8000-000000000001`],
+		),
 	);
-	const writeTask = (slug, members) =>
+	const writeTask = (slug, members, conducted = ids.conductor, state = "live") =>
 		writeFileSync(
 			join(tasksDir, `${slug}.json`),
 			JSON.stringify({
 				name: slug,
 				slug,
 				brief: "b",
-				conductor: ids.conductor,
-				state: "live",
+				conductor: conducted,
+				state,
 				launchedAt: 0,
 				members: members.map((session) => ({ session, joinedAt: 1 })),
 				candidates: [],
@@ -27297,11 +27300,17 @@ heading("an upstream launch of a member joins its requester's tasks");
 			}),
 		);
 	const taskOf = (slug) => JSON.parse(readFileSync(join(tasksDir, `${slug}.json`), "utf8"));
+	const holds = (slug, session) => taskOf(slug).members.some((m) => m.session === session);
 	writeTask("joined", [ids.parent]);
 	writeTask("apart", [ids.loner]);
 	writeTask("already", [ids.parent, ids.child]);
+	writeTask("napping", [ids.parent], ids.conductor, "dormant");
+	writeTask("bossed", [ids.loner], ids.boss);
 	const conductor = spawn(ids.conductor, join(tasksDir, "joined"));
 	await conductor.fire("session_start");
+	const boss = spawn(ids.boss, join(tasksDir, "bossed"));
+	await boss.fire("session_start");
+	const leadsTo = (session) => session.customs.filter((c) => String(c.message.content).includes(" joined as "));
 	const launch = (id, parent) => {
 		const launchesDir = join(stateDir, "graph/launches");
 		mkdirSync(launchesDir, { recursive: true });
@@ -27325,11 +27334,19 @@ heading("an upstream launch of a member joins its requester's tasks");
 	writeFileSync(join(transcripts, `2026-01-01T00-00-00Z_${ids.child}.jsonl`), "{}\n".repeat(4));
 	const child = spawn(ids.child, "/home/dev/widget.upstreams/fix");
 	await child.fire("session_start");
-	await settle(200);
+	const firstTurn = await child.fire("before_agent_start", { prompt: "go", systemPrompt: ["base"] });
 	check(
-		"a member's launched child joins every task of its requester and nothing else",
-		taskOf("joined").members.some((m) => m.session === ids.child) &&
-			!taskOf("apart").members.some((m) => m.session === ids.child),
+		"a member's launched child joins every task of its requester, dormant ones included, and nothing else",
+		holds("joined", ids.child) &&
+			holds("napping", ids.child) &&
+			!holds("apart", ids.child) &&
+			!holds("bossed", ids.child),
+	);
+	check(
+		"a launched child's first turn already carries the member instruction",
+		(firstTurn.find((r) => Array.isArray(r?.systemPrompt))?.systemPrompt ?? []).some(
+			(section) => section.includes("is a member of 3 tasks") && section.includes('"napping"'),
+		),
 	);
 	check(
 		"a launched member starts updates and reviews at its transcript line count",
@@ -27348,13 +27365,118 @@ heading("an upstream launch of a member joins its requester's tasks");
 		),
 	);
 	launch("0d0e0600-launch-0002", ids.orphan);
-	const stray = spawn("0d0e0600-0000-7000-8000-000000000009", "/home/dev/widget.upstreams/other");
+	const stray = spawn("0d0e06ff-0000-7000-8000-000000000009", "/home/dev/widget.upstreams/other");
 	await stray.fire("session_start");
 	await settle(200);
 	check(
 		"a child of a session in no task joins nothing",
-		!taskOf("joined").members.some((m) => m.session === stray.id) &&
-			!taskOf("apart").members.some((m) => m.session === stray.id),
+		!holds("joined", stray.id) && !holds("apart", stray.id) && !holds("bossed", stray.id),
+	);
+	await child.fire("session_shutdown");
+	await conductor.pump(150);
+	const leadsBeforeResume = leadsTo(conductor).length;
+	process.env.OMP_TELEGRAM_LAUNCH = "0d0e0600-launch-0001";
+	const resumedChild = spawn(ids.child, "/home/dev/widget.upstreams/fix");
+	await resumedChild.fire("session_start");
+	await conductor.pump(150);
+	check(
+		"a launched child restarted with its already claimed launch rejoins nothing and leads nowhere",
+		["joined", "already", "napping"].every((slug) => !holds(slug, ids.child)) &&
+			leadsTo(conductor).length === leadsBeforeResume,
+	);
+	process.env.OMP_TELEGRAM_SESSION_REQUEST = "0d0e0600-card-absent";
+	const unknownCard = spawn("0d0e06fe-0000-7000-8000-000000000009", "/home/dev/slice");
+	await unknownCard.fire("session_start");
+	check(
+		"a session naming a card request that no longer exists joins nothing",
+		["joined", "apart", "already", "napping", "bossed"].every((slug) => !holds(slug, unknownCard.id)),
+	);
+	const requestsDir = join(stateDir, "graph/requests");
+	mkdirSync(requestsDir, { recursive: true });
+	const sessionCard = (id, requester) => {
+		writeFileSync(
+			join(requestsDir, `${id}.json`),
+			JSON.stringify({
+				kind: "session",
+				id,
+				requester,
+				owner: "",
+				name: "",
+				messageId: null,
+				at: Date.now(),
+				stateAt: Date.now(),
+				error: "",
+				head: "",
+				launchPid: process.pid,
+				state: "running",
+				title: "Slice",
+				prompt: "Work on the slice.",
+				dir: "/home/dev/slice",
+				worktree: null,
+				tmux: "work",
+				tab: "",
+				document: false,
+				created: false,
+				model: null,
+				launchModel: "",
+			}),
+		);
+		process.env.OMP_TELEGRAM_SESSION_REQUEST = id;
+	};
+	const conductorLeads = leadsTo(conductor).length;
+	sessionCard("0d0e0600-card-0001", ids.parent);
+	const cardChild = spawn(ids.cardChild, "/home/dev/slice");
+	await cardChild.fire("session_start");
+	check(
+		"a session launched from a member's card joins its requester's tasks before its first turn",
+		holds("joined", ids.cardChild) && holds("napping", ids.cardChild) && !holds("apart", ids.cardChild),
+	);
+	check(
+		"a session launched from a card clears the request id from the environment",
+		process.env.OMP_TELEGRAM_SESSION_REQUEST === undefined,
+	);
+	await conductor.pump(150);
+	check(
+		"the conductor hears that the card's session joined as a launch of its requester",
+		leadsTo(conductor)
+			.slice(conductorLeads)
+			.some((c) => String(c.message.content).includes(`${ids.cardChild.slice(0, 8)} joined as a launch of`)),
+	);
+	launch("0d0e0600-launch-0003", ids.boss);
+	const bossChild = spawn(ids.bossChild, "/home/dev/widget.upstreams/bossed");
+	await bossChild.fire("session_start");
+	sessionCard("0d0e0600-card-0002", ids.boss);
+	const bossCard = spawn(ids.bossCard, "/home/dev/slice");
+	await bossCard.fire("session_start");
+	check(
+		"children of a conductor join the task it conducts and no other",
+		holds("bossed", ids.bossChild) &&
+			holds("bossed", ids.bossCard) &&
+			!holds("joined", ids.bossChild) &&
+			!holds("joined", ids.bossCard),
+	);
+	await boss.pump(150);
+	const bossLeads = leadsTo(boss)
+		.map((c) => String(c.message.content))
+		.join("\n");
+	const times = (phrase) => bossLeads.split(phrase).length - 1;
+	check(
+		"the conductor hears exactly once about each child of its own launches",
+		times(" joined as ") === 2 &&
+			times("Widget breaks. joined as an upstream launch of") === 1 &&
+			times(`${ids.bossCard.slice(0, 8)} joined as a launch of`) === 1,
+	);
+	sessionCard("0d0e0600-card-0003", ids.orphan);
+	const cardOrphan = spawn(ids.cardOrphan, "/home/dev/slice");
+	await cardOrphan.fire("session_start");
+	await conductor.pump(150);
+	await boss.pump(150);
+	check(
+		"a session launched from the card of a session in no task joins nothing and leads nowhere",
+		["joined", "apart", "already", "napping", "bossed"].every((slug) => !holds(slug, ids.cardOrphan)) &&
+			[...leadsTo(conductor), ...leadsTo(boss)].every(
+				(c) => !String(c.message.content).includes(ids.cardOrphan.slice(0, 8)),
+			),
 	);
 }
 
