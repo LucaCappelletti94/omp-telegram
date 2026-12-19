@@ -797,6 +797,223 @@ heading("review documents");
 	await unconfigured.fire("session_shutdown");
 	await review.fire("session_shutdown");
 }
+heading("voice notes");
+{
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const speech = { requests: [], statuses: [] };
+	const speechServer = createServer((request, response) => {
+		let body = "";
+		request.on("data", (chunk) => {
+			body += chunk;
+		});
+		request.on("end", () => {
+			if (request.method !== "POST" || request.url !== "/v1/audio/speech") {
+				response.writeHead(404).end();
+				return;
+			}
+			speech.requests.push(JSON.parse(body));
+			const status = speech.statuses.shift() ?? 200;
+			if (status !== 200) {
+				response
+					.writeHead(status, { "content-type": "application/json" })
+					.end(JSON.stringify({ error: { message: `refused with ${status}` } }));
+				return;
+			}
+			response.writeHead(200, { "content-type": "audio/opus" }).end(`OggS ${speech.requests.length}`);
+		});
+	});
+	await new Promise((resolve) => speechServer.listen(0, "127.0.0.1", resolve));
+	const speechUrl = `http://127.0.0.1:${speechServer.address().port}/v1`;
+	const voices = () => called("sendVoice");
+	const audioOf = (call) => Buffer.from(call.bytes.f0).toString("utf8");
+	const thumbsDown = (updateId, messageId) => ({
+		update_id: updateId,
+		message_reaction: {
+			chat: { id: CHAT },
+			message_id: messageId,
+			user: { id: CHAT },
+			date: 1,
+			old_reaction: [],
+			new_reaction: [{ type: "emoji", emoji: "\u{1F44E}" }],
+		},
+	});
+
+	const configPath = join(root, "notify-telegram.json");
+	const savedConfig = readFileSync(configPath, "utf8");
+	writeFileSync(configPath, "");
+	const unconfigured = spawn("01a0a0df-0000-0000-0000-000000000000", "/home/dev/work/unconfigured");
+	try {
+		await unconfigured.fire("session_start");
+	} finally {
+		writeFileSync(configPath, savedConfig);
+	}
+	const noTelegram = await unconfigured.tools
+		.get("notify_voice")
+		.execute("voice-unconfigured", { text: "Hello." }, undefined, undefined, unconfigured.ctx);
+	check(
+		"notify_voice without Telegram configured is refused",
+		noTelegram.isError === true && noTelegram.content[0].text.includes("Telegram is not configured"),
+	);
+	await unconfigured.fire("session_shutdown");
+
+	const listener = spawn("01a0a0e0-0000-0000-0000-000000000000", "/home/dev/work/listener");
+	await listener.fire("session_start");
+
+	const off = await listener.tools
+		.get("notify_voice")
+		.execute("voice-off", { text: "Hello." }, undefined, undefined, listener.ctx);
+	check(
+		"notify_voice without a speech server says how to start one",
+		off.isError === true && off.content[0].text.includes("setup.mjs --tts"),
+	);
+
+	writeConfig({ tts: { url: speechUrl, voice: "Delia" } });
+	listener.heartbeat();
+	await settle(60);
+
+	const spoken = await listener.tools
+		.get("notify_voice")
+		.execute(
+			"voice-1",
+			{ text: "**Build** is green. See [the log](https://example.com/log)." },
+			undefined,
+			undefined,
+			listener.ctx,
+		);
+	const note = voices().at(-1);
+	const asked = speech.requests.at(-1);
+	check(
+		"notify_voice sends the server's audio as a voice note",
+		spoken.isError !== true && note !== undefined && audioOf(note) === `OggS ${speech.requests.length}`,
+	);
+	check(
+		"the speech request asks for Ogg Opus in the configured voice",
+		asked.response_format === "opus" && asked.voice === "Delia",
+	);
+	check(
+		"the spoken text names the session first and drops Markdown",
+		asked.input.startsWith("listener") && asked.input.endsWith("Build is green. See the log."),
+	);
+	check("a voice note is captioned with the badge line", note.body.caption === badgeLineOf(listener.id));
+	const agentNote = spoken.details.messageIds[0];
+	check(
+		"an agent's voice note is a replyable session message",
+		record(listener.id).recent.includes(agentNote) && sentRecordFile(agentNote).kind === "voice",
+	);
+
+	const before = voices().length;
+	const split = await listener.tools
+		.get("notify_voice")
+		.execute("voice-2", { text: "Sentence number one is right here. ".repeat(80) }, undefined, undefined, listener.ctx);
+	const parts = voices().slice(before);
+	check(
+		"text longer than one voice note goes out as numbered parts in order",
+		split.isError !== true &&
+			parts.length === 2 &&
+			parts[0].body.caption.endsWith("part 1 of 2") &&
+			parts[1].body.caption.endsWith("part 2 of 2") &&
+			audioOf(parts[0]) < audioOf(parts[1]),
+	);
+
+	speech.statuses = [500];
+	const failedBefore = voices().length;
+	const failed = await listener.tools
+		.get("notify_voice")
+		.execute("voice-3", { text: "Will fail." }, undefined, undefined, listener.ctx);
+	check(
+		"a refusing speech server fails the tool and sends nothing",
+		failed.isError === true && failed.content[0].text.includes("500") && voices().length === failedBefore,
+	);
+	speech.statuses = [429];
+	const requestsBefore = speech.requests.length;
+	const busy = await listener.tools
+		.get("notify_voice")
+		.execute("voice-4", { text: "Waits its turn." }, undefined, undefined, listener.ctx);
+	check("a busy speech server is asked again", busy.isError !== true && speech.requests.length === requestsBefore + 2);
+	const empty = await listener.tools
+		.get("notify_voice")
+		.execute("voice-5", { text: "\u{1F389}" }, undefined, undefined, listener.ctx);
+	check("text with nothing to say is refused", empty.isError === true && voices().length === failedBefore + 1);
+
+	speech.statuses = [200, 500];
+	const partialBefore = voices().length;
+	const partial = await listener.tools
+		.get("notify_voice")
+		.execute("voice-6", { text: "Sentence number two is right here. ".repeat(80) }, undefined, undefined, listener.ctx);
+	check(
+		"a failure after the first part fails the tool and names the part that went out",
+		partial.isError === true &&
+			voices().length === partialBefore + 1 &&
+			partial.details.messageIds.length === 1 &&
+			partial.content[0].text.includes(`The first 1 went out: ${partial.details.messageIds[0]}.`),
+	);
+	api.failMethods = ["sendVoice"];
+	const refused = await listener.tools
+		.get("notify_voice")
+		.execute("voice-7", { text: "Nobody hears this." }, undefined, undefined, listener.ctx);
+	api.failMethods = [];
+	check(
+		"a voice note Telegram refuses fails the tool",
+		refused.isError === true &&
+			refused.content[0].text.includes("Telegram refused the voice note.") &&
+			refused.details.messageIds.length === 0,
+	);
+
+	api.queued = [thumbsDown(9808, agentNote)];
+	await listener.pump(300);
+	const graded = readFileSync(join(root, "notify-telegram/feedback.jsonl"), "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	await listener.pump(250);
+	check(
+		"a bad grade on an agent's voice note asks for it again through notify_voice",
+		graded.find((line) => line.messageId === agentNote)?.redo === true &&
+			listener.steers.some((steer) => steerText(steer).includes("notify_voice")),
+	);
+
+	const captioned = await listener.tools
+		.get("notify_message")
+		.execute(
+			"voice-edit",
+			{ action: "edit", message_id: agentNote, text: "Relabelled." },
+			undefined,
+			undefined,
+			listener.ctx,
+		);
+	check(
+		"an agent edits a voice note through its caption",
+		captioned.isError !== true && lastCall("editMessageCaption")?.body.message_id === agentNote,
+	);
+
+	writeConfig({ tts: { url: "http://127.0.0.1:1/v1/" } });
+	listener.heartbeat();
+	await settle(60);
+	const unreachable = await listener.tools
+		.get("notify_voice")
+		.execute("voice-8", { text: "Nowhere to go." }, undefined, undefined, listener.ctx);
+	check(
+		"an unreachable speech server is named in the failure",
+		unreachable.isError === true &&
+			unreachable.content[0].text.includes("the speech server at http://127.0.0.1:1/v1 could not be reached"),
+	);
+	writeConfig({ tts: { url: "ftp://127.0.0.1/v1" } });
+	listener.heartbeat();
+	await settle(60);
+	const notHttp = await listener.tools
+		.get("notify_voice")
+		.execute("voice-9", { text: "Wrong scheme." }, undefined, undefined, listener.ctx);
+	check(
+		"a speech server address that is not HTTP counts as no speech server",
+		notHttp.isError === true && notHttp.content[0].text.includes("setup.mjs --tts"),
+	);
+
+	await listener.fire("session_shutdown");
+	rmSync(join(root, "notify-telegram/feedback.jsonl"), { force: true });
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	writeConfig();
+	await new Promise((resolve) => speechServer.close(resolve));
+}
 
 // ---------------------------------------------------------------- registration
 heading("registration and startup");
@@ -10902,6 +11119,7 @@ api.queued = [
 		callback_query: { id: "ext-cb-5b", data: `e:${raceKey}:keep`, from: { id: CHAT }, message: raceMessage },
 	},
 ];
+const raceEditsBefore = called("editMessageReplyMarkup").length;
 await extSess.pump(250);
 check(
 	"the first press on a key wins",
@@ -10914,7 +11132,9 @@ check(
 );
 check(
 	"only the first press settles the keyboard",
-	called("editMessageReplyMarkup").filter((c) => c.body.message_id === 46).length === 1,
+	called("editMessageReplyMarkup")
+		.slice(raceEditsBefore)
+		.filter((c) => c.body.message_id === 46).length === 1,
 );
 
 // An asker that never created the answers directory still gets its answer recorded.

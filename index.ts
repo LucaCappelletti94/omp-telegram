@@ -117,6 +117,7 @@ import {
 	transcriptCwd,
 	writePrivateJson,
 } from "./restore.ts";
+import { speechChunks, speechText } from "./speech.ts";
 import {
 	buildOpeningQuery,
 	buildReleaseQuery,
@@ -221,6 +222,12 @@ const MEDIA_DIR = join(STATE_DIR, "media");
 const MEDIA_RETRY_DIR = join(STATE_DIR, "media-retry");
 /** Every session message as sent, keyed by message id: a reaction names only the id. */
 const SENT_DIR = join(STATE_DIR, "sent");
+const SPEECH_REQUEST_MS = 5 * 60_000;
+/** How long a busy speech server is asked again before a voice note gives up. */
+const SPEECH_BUSY_WAIT_MS = 10 * 60_000;
+const SPEECH_BUSY_RETRY_MS = 1_000;
+const TTS_SETUP_HINT =
+	"Voice notes are off. Run `node setup.mjs --tts` in the omp-telegram checkout to start the speech server and turn them on.";
 const SENT_IN_FLIGHT_DIR = join(STATE_DIR, "sent-in-flight");
 /** Uniquely routed user messages eligible for session cleanup. */
 const INCOMING_DIR = join(STATE_DIR, "incoming");
@@ -384,7 +391,7 @@ const REACTION_GRADES: Readonly<Record<string, number>> = Object.fromEntries(
 const REDO_GRADE = -2;
 
 /** What a message was, so a grade on it can be read later and a redo can name the tool. */
-type SentKind = "status" | "question" | "standing" | "snippet" | "file" | "approval" | "notice";
+type SentKind = "status" | "question" | "standing" | "snippet" | "file" | "approval" | "notice" | "voice";
 const SENT_KINDS: Readonly<Record<SentKind, true>> = {
 	status: true,
 	question: true,
@@ -393,6 +400,7 @@ const SENT_KINDS: Readonly<Record<SentKind, true>> = {
 	file: true,
 	approval: true,
 	notice: true,
+	voice: true,
 };
 
 interface SentRecord {
@@ -440,6 +448,7 @@ const REDO_TARGET_KINDS: Readonly<Record<RedoTargetKind, true>> = {
 	standing: true,
 	snippet: true,
 	file: true,
+	voice: true,
 };
 
 function isRedoTargetKind(value: unknown): value is RedoTargetKind {
@@ -560,6 +569,8 @@ interface Config {
 	/** Limits heavy commands are admitted under, the defaults with whatever numbers `leases` overrides. */
 	leases: LeasePolicy;
 	github: { ownOwners: string[] };
+	/** The OpenAI-compatible speech server voice notes come from, null while voice notes are off. */
+	tts: { url: string; voice: string } | null;
 	/** This extension instance's lifetime, ended at shutdown so no throttle wait outlives the session. Never written to disk. */
 	lifetime?: AbortSignal;
 }
@@ -2254,7 +2265,16 @@ function loadConfig(): Config | null {
 		userName: typeof raw.userName === "string" && raw.userName.trim().length > 0 ? raw.userName.trim() : null,
 		leases: leasePolicyOf(raw.leases),
 		github: { ownOwners: ownOwnersOf(raw.github) },
+		tts: ttsOf(raw.tts),
 	};
+}
+
+function ttsOf(raw: unknown): Config["tts"] {
+	if (raw === null || typeof raw !== "object" || !("url" in raw)) return null;
+	const { url } = raw;
+	if (typeof url !== "string" || !/^https?:\/\/\S+$/u.test(url)) return null;
+	const voice = "voice" in raw && typeof raw.voice === "string" ? raw.voice.trim() : "";
+	return { url: url.replace(/\/+$/u, ""), voice: voice.length > 0 ? voice : "default" };
 }
 
 function ownOwnersOf(raw: unknown): string[] {
@@ -5690,7 +5710,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** Telegram's own upload status, for the seconds a file spends going up. */
-	function showUploading(action: "upload_photo" | "upload_document"): void {
+	function showUploading(action: "upload_photo" | "upload_document" | "record_voice" | "upload_voice"): void {
 		if (config === null) return;
 		const cfg = config;
 		detach(() => callTelegram(cfg, "sendChatAction", { chat_id: cfg.chatId, action }, 10_000), "upload action");
@@ -6691,6 +6711,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				return `${opening} the snippet you sent, which did not make sense on the phone: send it again with notify_snippet, with a purpose line that says what the text is for and where it goes.${quoted}`;
 			case "file":
 				return `${opening} the file you sent, which did not make sense on the phone: send it again with notify_file, with a caption that says what it shows and why it matters.${quoted}`;
+			case "voice":
+				return `${opening} the voice note you sent, which did not make sense when heard: send it again with notify_voice, written to be listened to.${quoted}`;
 			default:
 				return `${opening} your turn-end status, which did not stand on its own: write it again with notify_status, stating what changed, what is open, and what you need while assuming this message is all the reader sees.${quoted}`;
 		}
@@ -14280,6 +14302,82 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		});
 	}
 
+	/** Ogg Opus of `input` from the speech server, or why there is none. A busy server is asked again for a while. */
+	async function synthesize(
+		cfg: Config,
+		tts: { url: string; voice: string },
+		input: string,
+	): Promise<Uint8Array | string> {
+		const busyUntil = monotonicMs() + SPEECH_BUSY_WAIT_MS;
+		for (;;) {
+			const timeout = AbortSignal.timeout(SPEECH_REQUEST_MS);
+			try {
+				const response = await fetch(`${tts.url}/audio/speech`, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ model: "tts-1", input, voice: tts.voice, response_format: "opus" }),
+					signal: cfg.lifetime === undefined ? timeout : AbortSignal.any([cfg.lifetime, timeout]),
+				});
+				if (response.ok) return new Uint8Array(await response.arrayBuffer());
+				const detail = clip((await response.text()).trim(), 300);
+				if (response.status !== 429 || monotonicMs() >= busyUntil) {
+					return `the speech server at ${tts.url} answered HTTP ${response.status}${detail.length > 0 ? `: ${detail}` : ""}`;
+				}
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				return `the speech server at ${tts.url} could not be reached (${reason})`;
+			}
+			await sleepMs(SPEECH_BUSY_RETRY_MS);
+		}
+	}
+
+	/** What a voice note says: the session's folder and name, then the message as speech. */
+	function spokenMessage(session: SentRecord["session"] | null, text: string): string {
+		const body = speechText(text);
+		if (body.length === 0 || session === null) return body;
+		const intro = [basename(session.cwd), speechText(session.name)].filter((part) => part.length > 0).join(", ");
+		return intro.length === 0 ? body : `${intro}.\n\n${body}`;
+	}
+
+	/**
+	 * Reads `spoken` aloud as voice notes in order, each captioned and sent with `reply`. The notes are `owner`'s own
+	 * session messages. Stops at the first failure, naming it.
+	 */
+	async function sendVoiceNotes(
+		cfg: Config,
+		tts: { url: string; voice: string },
+		spoken: string,
+		caption: string,
+		reply: { reply_parameters?: string },
+		owner: { session: SentRecord["session"]; payload: unknown },
+	): Promise<{ messageIds: number[]; error: string | null }> {
+		const chunks = speechChunks(spoken);
+		const messageIds: number[] = [];
+		for (const [index, chunk] of chunks.entries()) {
+			showUploading("record_voice");
+			const audio = await synthesize(cfg, tts, chunk);
+			if (typeof audio === "string") return { messageIds, error: audio };
+			const part = chunks.length > 1 ? `part ${index + 1} of ${chunks.length}` : "";
+			const fields = {
+				...reply,
+				chat_id: cfg.chatId,
+				caption: part.length > 0 ? `${caption}\n${part}` : caption,
+				voice: "attach://f0",
+			};
+			const files = [{ field: "f0", name: `voice-${index + 1}.ogg`, data: audio }];
+			showUploading("upload_voice");
+			const sent = await withSentRecordMarker(async () => {
+				const accepted = await uploadTelegram<TelegramMessage>(cfg, "sendVoice", fields, files);
+				if (accepted !== null) trackSent(accepted, "voice", chunk, owner.session, owner.payload);
+				return accepted;
+			});
+			if (sent === null)
+				return { messageIds, error: `Telegram refused the voice note.${throttleNote()}${outageNote()}` };
+			messageIds.push(sent.message_id);
+		}
+		return { messageIds, error: null };
+	}
+
 	registerTool({
 		name: "notify_file",
 		label: "Notify File",
@@ -14704,7 +14802,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const text = typeof p.text === "string" ? p.text.trim() : "";
 				if (text.length === 0) return fail("`text` must contain the replacement message body.");
 				const source = `${messageHead(ctx)}\n\n${text}`;
-				const caption = previous.kind === "file";
+				const caption = previous.kind === "file" || previous.kind === "voice";
 				const max = caption ? CAPTION_MAX : TELEGRAM_TEXT_MAX;
 				if (source.length > max) return fail(`The replacement including the session head exceeds ${max} characters.`);
 				const edited = await sendOrEdit(
@@ -14852,6 +14950,52 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			return sendSnippet(params as { purpose?: unknown; text: string; language?: unknown }, ctx);
+		},
+	});
+
+	registerTool({
+		name: "notify_voice",
+		label: "Notify Voice",
+		description:
+			"Send the user a voice note reading `text` aloud, for when the user cannot read the screen, such as while driving, or asks to hear something. Write `text` to be heard: plain sentences, since code blocks are skipped, links read as their label, URLs as their host, and emoji not at all. The note opens with the session's folder and name and carries the badge line as its caption. Text longer than about 1500 characters arrives as numbered parts that play in sequence. Fails when no speech server is configured, when it refuses, or when nothing is left to say.",
+		approval: "read",
+		strict: true,
+		parameters: z.object({ text: z.string() }),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const fail = (text: string) => ({ content: [{ type: "text" as const, text: `Error: ${text}` }], isError: true });
+			const cfg = config;
+			if (cfg === null) return fail("Telegram is not configured");
+			const tts = cfg.tts;
+			if (tts === null) return fail(TTS_SETUP_HINT);
+			const { text } = params as { text: string };
+			const session = snapshotSentSession();
+			const spoken = spokenMessage(session, text);
+			if (spoken.length === 0) {
+				return fail("`text` has nothing left to say once code blocks, link targets and emoji are left out.");
+			}
+			const caption = badgeLine(session.emoji, session.cwd, session.name, session.tag);
+			const { messageIds, error } = await sendVoiceNotes(cfg, tts, spoken, caption, uploadThread(), {
+				session,
+				payload: { text },
+			});
+			if (messageIds.length > 0) {
+				lastNotifiedAt = Date.now();
+				writeSessionRecord(ctx);
+			}
+			if (error !== null) {
+				const partial =
+					messageIds.length > 0 ? ` The first ${messageIds.length} went out: ${messageIds.join(", ")}.` : "";
+				return { ...fail(`${error}.${partial}`), details: { messageIds } };
+			}
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text: `Sent ${messageIds.length === 1 ? "a voice note" : `${messageIds.length} voice notes`}: ${messageIds.join(", ")}.`,
+					},
+				],
+				details: { messageIds },
+			};
 		},
 	});
 
