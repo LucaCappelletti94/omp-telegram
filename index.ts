@@ -233,6 +233,8 @@ const SPEECH_REQUEST_MS = 5 * 60_000;
 /** How long a busy speech server is asked again before a voice note gives up. */
 const SPEECH_BUSY_WAIT_MS = 10 * 60_000;
 const SPEECH_BUSY_RETRY_MS = 1_000;
+/** A voice note waits this long for its transcript, which holds up the updates queued behind it. */
+const TRANSCRIBE_REQUEST_MS = 120_000;
 const TTS_SETUP_HINT =
 	"Voice notes are off. Run `node setup.mjs --tts` in the omp-telegram checkout to start the speech server and turn them on.";
 const SENT_IN_FLIGHT_DIR = join(STATE_DIR, "sent-in-flight");
@@ -586,6 +588,8 @@ interface Config {
 	github: { ownOwners: string[] };
 	/** The OpenAI-compatible speech server voice notes come from, null while voice notes are off. */
 	tts: { url: string; voice: string } | null;
+	/** The OpenAI-compatible transcription server voice notes are heard by, null while they arrive as files. */
+	stt: { url: string; model: string } | null;
 	/** This extension instance's lifetime, ended at shutdown so no throttle wait outlives the session. Never written to disk. */
 	lifetime?: AbortSignal;
 }
@@ -1037,6 +1041,8 @@ interface InboxEntry {
 	quote?: string;
 	/** The replied-to message as Telegram rendered it, for when no sent record holds it. */
 	replyText?: string;
+	/** True when `value` is what a voice note was heard to say. */
+	voice?: boolean;
 	caption?: string;
 	mime?: string;
 	/** Agent message id, which a reply quotes. */
@@ -2283,7 +2289,16 @@ function loadConfig(): Config | null {
 		leases: leasePolicyOf(raw.leases),
 		github: { ownOwners: ownOwnersOf(raw.github) },
 		tts: ttsOf(raw.tts),
+		stt: sttOf(raw.stt),
 	};
+}
+
+function sttOf(raw: unknown): Config["stt"] {
+	if (raw === null || typeof raw !== "object" || !("url" in raw)) return null;
+	const { url } = raw;
+	if (typeof url !== "string" || !/^https?:\/\/\S+$/u.test(url)) return null;
+	const model = "model" in raw && typeof raw.model === "string" ? raw.model.trim() : "";
+	return { url: url.replace(/\/+$/u, ""), model: model.length > 0 ? model : "phonon-2.5" };
 }
 
 function ttsOf(raw: unknown): Config["tts"] {
@@ -6373,7 +6388,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		media: IncomingFile,
 		updateId: number,
 		owner: string,
-	): Promise<{ path: string } | { retry: true } | { dropped: string }> {
+	): Promise<{ path: string; bytes: Uint8Array } | { retry: true } | { dropped: string }> {
 		const log = (reason: string, meta: Record<string, unknown> = {}): void => {
 			pi.logger.warn(`notify-telegram: media ${reason}`, { fileId: media.fileId, updateId, ...meta });
 		};
@@ -6443,7 +6458,40 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return { dropped: "That file could not be saved inside the state directory, so it was dropped." };
 		}
 		writeFileSync(path, bytes, { mode: 0o600 });
-		return { path };
+		return { path, bytes };
+	}
+
+	/** What a voice note says according to the transcription server, empty when it heard nothing, or why it failed. */
+	async function transcribe(
+		cfg: Config,
+		stt: { url: string; model: string },
+		audio: { path: string; bytes: Uint8Array },
+	): Promise<{ text: string } | { error: string }> {
+		const timeout = AbortSignal.timeout(TRANSCRIBE_REQUEST_MS);
+		try {
+			const form = new FormData();
+			form.append("file", new Blob([audio.bytes], { type: "audio/ogg" }), basename(audio.path));
+			form.append("model", stt.model);
+			const response = await fetch(`${stt.url}/audio/transcriptions`, {
+				method: "POST",
+				body: form,
+				signal: cfg.lifetime === undefined ? timeout : AbortSignal.any([cfg.lifetime, timeout]),
+			});
+			if (!response.ok) {
+				const detail = clip((await response.text()).trim(), 300);
+				return {
+					error: `the transcription server at ${stt.url} answered HTTP ${response.status}${detail.length > 0 ? `: ${detail}` : ""}`,
+				};
+			}
+			const parsed: unknown = await response.json();
+			if (typeof parsed !== "object" || parsed === null || !("text" in parsed) || typeof parsed.text !== "string") {
+				return { error: `the transcription server at ${stt.url} answered without a transcript` };
+			}
+			return { text: parsed.text.trim() };
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			return { error: `the transcription server at ${stt.url} could not be reached (${reason})` };
+		}
 	}
 
 	/** Hands a fetched file to the session it was routed to, exactly as on arrival. */
@@ -6537,6 +6585,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				kind: held.kind,
 				value: held.value,
 				...(typeof held.messageId === "number" ? { messageId: held.messageId } : {}),
+				...(held.voice === true ? { voice: true } : {}),
 			};
 		} catch {
 			return null;
@@ -7384,43 +7433,95 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 
 		const media = pickMedia(message);
+		// A voice note heard by the transcription server goes on as the text it said, routed like typed text.
+		let heard: string | null = null;
 		if (media !== null) {
+			const stt = media.kind === "voice" ? cfg.stt : null;
 			const target = routeMessage(replyTo);
-			if (target === null) {
+			// Heard text can still answer a launch card, which no session record lists.
+			if (target === null && stt === null) {
 				pollerNotice("No live omp session owns that message, so it was dropped.");
 				return;
 			}
-			const record = readSessionRecord(target);
+			const record = target === null ? null : readSessionRecord(target);
 			const owner = record === null ? "unknown" : fileOwner(record.tag, record.emoji);
 			const fetched = await downloadMedia(cfg, media, update.update_id, owner);
-			const job: MediaRetry = {
-				updateId: update.update_id,
-				media,
-				target,
-				owner,
-				messageId: message.message_id,
-				caption: message.caption,
-				replyTo,
-				...reference,
-				attempts: 1,
-				nextAt: 0,
-			};
+			if ("dropped" in fetched) {
+				pollerNotice(fetched.dropped);
+				return;
+			}
+			const job: MediaRetry | null =
+				target === null
+					? null
+					: {
+							updateId: update.update_id,
+							media,
+							target,
+							owner,
+							messageId: message.message_id,
+							caption: message.caption,
+							replyTo,
+							...reference,
+							attempts: 1,
+							nextAt: 0,
+						};
 			if ("retry" in fetched) {
+				if (job === null) {
+					pollerNotice(
+						"That voice note could not be fetched, because Telegram did not hand it over, and no live omp session owns the message it replies to, so it was dropped.",
+					);
+					return;
+				}
 				deferMedia(job);
 				pollerNotice(
 					"That file could not be fetched yet, because Telegram did not hand it over. It will be tried again until it arrives.",
 				);
 				return;
 			}
-			if ("dropped" in fetched) {
-				pollerNotice(fetched.dropped);
+			if (stt === null) {
+				if (job !== null) deliverMedia(job, fetched.path);
 				return;
 			}
-			deliverMedia(job, fetched.path);
-			return;
+			const transcript = await transcribe(cfg, stt, fetched);
+			if ("error" in transcript) {
+				if (job === null) {
+					pollerNotice(
+						`That voice note could not be transcribed, because ${transcript.error}, and no live omp session owns the message it replies to, so it was dropped.`,
+					);
+					return;
+				}
+				pollerNotice(
+					`That voice note could not be transcribed, because ${transcript.error}, so it arrives as an audio file.`,
+				);
+				deliverMedia(job, fetched.path);
+				return;
+			}
+			if (transcript.text.length === 0) {
+				pollerNotice("Nothing was heard in that voice note, so it was not delivered.");
+				return;
+			}
+			heard = transcript.text;
+			const echoed = heard;
+			detach(
+				() =>
+					sendOrEdit(
+						cfg,
+						"sendMessage",
+						{
+							chat_id: cfg.chatId,
+							reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true },
+						},
+						`\u{1F399}\uFE0F ${echoed}`,
+						"",
+						null,
+					),
+				"transcript echo",
+			);
 		}
+		const said = heard ?? text;
+		const voice = heard === null ? {} : { voice: true };
 
-		if (text === undefined || text.length === 0) {
+		if (said === undefined || said.length === 0) {
 			pollerNotice(
 				"That message type does not reach the agent. Send text, a photo, a voice note, an audio file, or a document.",
 			);
@@ -7432,7 +7533,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const allReqs = allRequests();
 			const requested = allReqs.find((entry) => entry.messageId === replyTo);
 			if (requested !== undefined) {
-				holdReply(requested, text, message.message_id, update.update_id, replyTo);
+				holdReply(requested, said, message.message_id, update.update_id, replyTo, heard !== null);
 				trackIncoming(message.message_id, requested.requester);
 				return;
 			}
@@ -7459,7 +7560,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							askWhichSession(
 								cfg,
 								update,
-								{ kind: "text", value: text, messageId: message.message_id },
+								{ kind: "text", value: said, messageId: message.message_id, ...voice },
 								`\u{1F535} ${rivals.length} sessions finished within a minute of each other, so I did not guess. Which one did you mean?`,
 								rivals,
 							),
@@ -7472,10 +7573,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 		deliver(routed, update.update_id, {
 			kind: "text",
-			value: text,
+			value: said,
 			messageId: message.message_id,
 			replyTo,
 			...reference,
+			...voice,
 		});
 		trackIncoming(message.message_id, routed);
 	}
@@ -8372,7 +8474,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				}
 				answerFromTelegram(owner, entry.replyTo);
 				const reference = replyReference(entry);
-				pi.sendUserMessage(reference === null ? entry.value : [reference, { type: "text", text: entry.value }]);
+				const said = entry.voice === true ? `Voice note, transcribed: ${entry.value}` : entry.value;
+				pi.sendUserMessage(reference === null ? said : [reference, { type: "text", text: said }]);
 				answer(entry.messageId);
 				replyOwedAt = Date.now();
 				ackDelivered(entry.messageId);
@@ -13411,13 +13514,21 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	 * does. A live requester takes it straight into the inbox, and an ended one keeps it held until a resume,
 	 * where its word wakes the resume card.
 	 */
-	function holdReply(request: RequestCard, text: string, messageId: number, updateId: number, cardId: number): void {
+	function holdReply(
+		request: RequestCard,
+		text: string,
+		messageId: number,
+		updateId: number,
+		cardId: number,
+		voice: boolean,
+	): void {
 		const requester = request.requester;
 		const entry: InboxEntry = {
 			kind: "text",
 			value: text,
 			messageId,
 			replyTo: cardId,
+			...(voice ? { voice: true } : {}),
 		};
 		if (isLiveSession(requester)) {
 			deliver(requester, updateId, entry);

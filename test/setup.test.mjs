@@ -455,5 +455,72 @@ heading("the speech server for voice notes");
 	rmSync(agentDir, { recursive: true, force: true });
 }
 
+heading("the transcription server for voice input");
+{
+	const agentDir = mkdtempSync(join(tmpdir(), "transcription-setup-suite-"));
+	const configPath = join(agentDir, "notify-telegram.json");
+	const unitPath = join(agentDir, "xdg/systemd/user/omp-telegram-stt.service");
+	const forbidden = () => {
+		throw new Error("Pairing must not run.");
+	};
+	const host = (commands) => (command, args) => {
+		commands.push([command, ...args]);
+		if (command === "which") return "/usr/bin/docker\n";
+		if (command !== "systemctl") throw new Error(`Unexpected command ${command}`);
+		return "";
+	};
+	const unpaired = await drive(forbidden, forbidden, agentDir, { transcriptionOnly: true });
+	check(
+		"transcription setup refuses an unpaired machine before any host command",
+		unpaired.code === 1 && unpaired.commands.length === 0 && unpaired.text.includes("node setup.mjs"),
+	);
+	fs.writeFileSync(
+		configPath,
+		'{"token":"kept","chatId":42,"tts":{"url":"http://127.0.0.1:8880/v1"},"stt":{"url":"http://old:1/v1","model":"phonon-2","kept":true}}\n',
+	);
+	const commands = [];
+	const run = await drive(forbidden, forbidden, agentDir, { transcriptionOnly: true, exec: host(commands) });
+	const unit = existsSync(unitPath) ? readFileSync(unitPath, "utf8") : "";
+	check("transcription setup installs the server unit", run.code === 0 && run.thrown === null && unit.length > 0);
+	check(
+		"the unit serves the pinned Phonon-2.5 image on loopback only",
+		/^ExecStart=\/usr\/bin\/docker run .*--network host .*ghcr\.io\/fermionresearch\/phonon-cpu:\S+@sha256:[0-9a-f]{64} serve phonon-2\.5 .*--host 127\.0\.0\.1 --port 8890$/mu.test(
+			unit,
+		),
+	);
+	check(
+		"the unit keeps the downloaded model across restarts",
+		unit.includes("-v omp-telegram-stt-cache:/home/phonon/.cache"),
+	);
+	check(
+		"the transcription unit is enabled and started",
+		commands.some((command) => command.join(" ") === "systemctl --user enable --now omp-telegram-stt.service"),
+	);
+	const written = JSON.parse(readFileSync(configPath, "utf8"));
+	check(
+		"the config points voice input at the model the server serves and keeps everything else",
+		written.token === "kept" &&
+			written.chatId === 42 &&
+			written.tts.url === "http://127.0.0.1:8880/v1" &&
+			written.stt.url === "http://127.0.0.1:8890/v1" &&
+			written.stt.model === "phonon-2.5" &&
+			written.stt.kept === true,
+	);
+	check("the config with voice input stays private", (fs.statSync(configPath).mode & 0o777) === 0o600);
+	const bytes = readFileSync(configPath, "utf8");
+	const dockerless = await drive(forbidden, forbidden, agentDir, {
+		transcriptionOnly: true,
+		exec: (command) => {
+			if (command === "which") throw new Error("which: no docker");
+			throw new Error(`Unexpected command ${command}`);
+		},
+	});
+	check(
+		"transcription setup without Docker says so and leaves the config alone",
+		dockerless.code === 1 && dockerless.text.includes("Docker") && readFileSync(configPath, "utf8") === bytes,
+	);
+	rmSync(agentDir, { recursive: true, force: true });
+}
+
 console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILED`);
 process.exit(fails === 0 ? 0 : 1);
