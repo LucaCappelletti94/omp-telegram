@@ -184,6 +184,8 @@ const BOT_COMMANDS = [
 	{ command: "fleet", description: "List every tmux omp window and its state" },
 	{ command: "hidequestions", description: "Hide open question buttons" },
 	{ command: "stop", description: "Abort the running turn, reply to pick the session" },
+	{ command: "listen", description: "Read a session message aloud, reply to pick it" },
+	{ command: "voice", description: "Read every session message aloud too: on or off" },
 	{ command: "deps", description: "Draw the dependencies between sessions" },
 	{ command: "resume", description: "Resume an ended session that has updates waiting" },
 	{ command: "conduct", description: "Open or resume the conductor of a task" },
@@ -222,6 +224,11 @@ const MEDIA_DIR = join(STATE_DIR, "media");
 const MEDIA_RETRY_DIR = join(STATE_DIR, "media-retry");
 /** Every session message as sent, keyed by message id: a reaction names only the id. */
 const SENT_DIR = join(STATE_DIR, "sent");
+/** Whether `/voice on` has every readable session message read aloud as well. */
+const VOICE_MODE_FILE = join(STATE_DIR, "voice.json");
+const LISTEN_CALLBACK = "listen";
+/** Speech shorter than this is quicker read than heard, so its message carries no Listen button. */
+const LISTEN_MIN_CHARS = 600;
 const SPEECH_REQUEST_MS = 5 * 60_000;
 /** How long a busy speech server is asked again before a voice note gives up. */
 const SPEECH_BUSY_WAIT_MS = 10 * 60_000;
@@ -401,6 +408,14 @@ const SENT_KINDS: Readonly<Record<SentKind, true>> = {
 	approval: true,
 	notice: true,
 	voice: true,
+};
+/** The kinds read aloud: never text meant for pasting, a file, or a voice note itself. */
+const SPOKEN_KINDS: Readonly<Partial<Record<SentKind, true>>> = {
+	status: true,
+	question: true,
+	standing: true,
+	approval: true,
+	notice: true,
 };
 
 interface SentRecord {
@@ -723,6 +738,8 @@ interface TelegramCallbackQuery {
 	message?: {
 		message_id: number;
 		chat: { id: number };
+		text?: string;
+		caption?: string;
 		reply_markup?: { inline_keyboard: { text: string; callback_data?: string }[][] };
 	};
 }
@@ -1006,7 +1023,7 @@ interface InboxEntry {
 	kind: "text" | "callback" | "file" | "command" | "redo" | "agent";
 	/** Text, callback payload, downloaded file path, command name, redo note, or agent message body. */
 	value: string;
-	/** Incoming Telegram message id for delivery receipts. For a redo, the graded message. */
+	/** Incoming Telegram message id for delivery receipts. For a redo, the graded message; for `listen`, the one to read. */
 	messageId?: number;
 	/** Original sent-message kind, used to reject a question redo that became stale in transit. */
 	targetKind?: SentKind;
@@ -2275,6 +2292,15 @@ function ttsOf(raw: unknown): Config["tts"] {
 	if (typeof url !== "string" || !/^https?:\/\/\S+$/u.test(url)) return null;
 	const voice = "voice" in raw && typeof raw.voice === "string" ? raw.voice.trim() : "";
 	return { url: url.replace(/\/+$/u, ""), voice: voice.length > 0 ? voice : "default" };
+}
+
+function voiceModeOn(): boolean {
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(VOICE_MODE_FILE, "utf8"));
+		return typeof parsed === "object" && parsed !== null && "on" in parsed && parsed.on === true;
+	} catch {
+		return false;
+	}
 }
 
 function ownOwnersOf(raw: unknown): string[] {
@@ -3822,6 +3848,21 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		beforeRecord?.(sent.message_id);
 		if (sessionCtx !== null) writeSessionRecord(sessionCtx);
 		recordSent(sent.message_id, kind, text, sentSession, payload, replyMarkup);
+		if (SPOKEN_KINDS[kind] === true && voiceModeOn()) {
+			readAloud(sent.message_id, text, sentSession, true, (error) =>
+				pi.logger.warn("notify-telegram: voice mode could not read a message aloud", { error }),
+			);
+		}
+	}
+
+	/** A message's own buttons, plus a Listen row when it is long, readable and voice notes are on but not automatic. */
+	function withListenButton(markup: unknown, kind: SentKind | null | undefined, text: string): unknown {
+		if (kind === null || kind === undefined || SPOKEN_KINDS[kind] !== true || config?.tts == null) return markup;
+		if (voiceModeOn() || speechText(text).length < LISTEN_MIN_CHARS) return markup;
+		const row = [{ text: "\u{1F50A} Listen", callback_data: LISTEN_CALLBACK }];
+		if (markup === null || typeof markup !== "object") return { inline_keyboard: [row] };
+		const keyboard = "inline_keyboard" in markup && Array.isArray(markup.inline_keyboard) ? markup.inline_keyboard : [];
+		return { ...markup, inline_keyboard: [...keyboard, row] };
 	}
 
 	/** Marks a message the user is waiting on, which is the one window where typing is not a lie. */
@@ -3849,7 +3890,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	): Promise<TelegramMessage | null> {
 		const previousRecord = method === "sendMessage" ? null : readSentRecord(Number(body.message_id));
 		const replyMarkup = body.reply_markup ?? previousRecord?.replyMarkup;
-		const wireBody = replyMarkup === undefined ? body : { ...body, reply_markup: replyMarkup };
+		const wireMarkup = withListenButton(replyMarkup, kind ?? previousRecord?.kind, plain + keep);
+		const wireBody = wireMarkup === undefined ? body : { ...body, reply_markup: wireMarkup };
 		const deliver = async (acceptEdit: () => void): Promise<TelegramMessage | null> => {
 			const textField = method === "editMessageCaption" ? "caption" : "text";
 			const quiet = method === "editMessageCaption" ? {} : { link_preview_options: { is_disabled: true } };
@@ -5421,7 +5463,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					const accepted = await callTelegram<TelegramMessage>(
 						cfg,
 						"sendRichMessage",
-						{ ...body, rich_message: { markdown: plain + keep } },
+						{
+							...body,
+							reply_markup: withListenButton(body.reply_markup, kind, plain + keep),
+							rich_message: { markdown: plain + keep },
+						},
 						15_000,
 					);
 					if (accepted !== null) {
@@ -6966,7 +7012,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const current = gradeReaction(reaction.new_reaction);
 		const previous = gradeReaction(reaction.old_reaction);
 		const { emoji, grade, ungraded } = current;
-		const agentWrote = record.kind !== "notice" && record.kind !== "approval";
+		// A voice note reading an earlier message aloud says nothing the agent wrote for it.
+		const reading =
+			record.kind === "voice" &&
+			typeof record.payload === "object" &&
+			record.payload !== null &&
+			"source" in record.payload;
+		const agentWrote = record.kind !== "notice" && record.kind !== "approval" && !reading;
 		const wantsRedo = grade !== null && grade <= REDO_GRADE && (previous.grade === null || grade < previous.grade);
 		const owner = wantsRedo && agentWrote ? readSessionRecord(record.session.id) : null;
 		const liveOwner = owner !== null && routable(owner);
@@ -7115,6 +7167,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				await answerUpdateCallback(cfg, callback.id, callback.data, callback.message.message_id);
 				return;
 			}
+			if (callback.data === LISTEN_CALLBACK) {
+				const message = callback.message;
+				listen(cfg, update.update_id, message.message_id, message.text ?? message.caption);
+				await callTelegram(
+					cfg,
+					"answerCallbackQuery",
+					{ callback_query_id: callback.id, text: cfg.tts === null ? "Voice notes are off." : "Reading it aloud." },
+					10_000,
+				);
+				return;
+			}
 			// A press on a settled question's dead buttons is not a routing failure, and saying the
 			// session is gone claims something alarming and untrue.
 			if (callback.data === SETTLED_CALLBACK) {
@@ -7182,9 +7245,38 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		};
 
 		const typed = typeof text === "string" ? text : "";
-		const command = /^\/(hidequestions|status|fleet|stop|deps|resume|conduct|shutdown|reboot)\b/u.exec(
+		const command = /^\/(hidequestions|status|fleet|stop|listen|voice|deps|resume|conduct|shutdown|reboot)\b/u.exec(
 			typed.trim(),
 		)?.[1];
+		if (command === "listen") {
+			let target = replyTo ?? null;
+			if (target === null) {
+				const spoken = allRecords()
+					.filter(({ record }) => routable(record))
+					.flatMap(({ record }) => record.recent)
+					.filter((id) => {
+						const kind = readSentRecord(id)?.kind;
+						return kind !== undefined && SPOKEN_KINDS[kind] === true;
+					});
+				target = spoken.length === 0 ? null : Math.max(...spoken);
+			}
+			listen(cfg, update.update_id, target, reference.replyText, message.message_id);
+			return;
+		}
+		if (command === "voice") {
+			const wanted = /^\/voice(?:@\w+)?\s+(on|off)\b/iu.exec(typed.trim())?.[1]?.toLowerCase();
+			if (wanted === "on" && cfg.tts === null) {
+				pollerNotice(TTS_SETUP_HINT);
+				return;
+			}
+			if (wanted !== undefined) writePrivateJson(STATE_DIR, basename(VOICE_MODE_FILE), { on: wanted === "on" });
+			pollerNotice(
+				(wanted ?? (voiceModeOn() ? "on" : "off")) === "on"
+					? "Voice mode is on: every session message also arrives as a voice note, until /voice off."
+					: "Voice mode is off: /listen, or the Listen button under a long message, reads one message aloud, and /voice on reads them all.",
+			);
+			return;
+		}
 		if (command === "shutdown" || command === "reboot") {
 			await commandShutdown(cfg, typed, command === "shutdown" ? "poweroff" : "reboot");
 			return;
@@ -8121,6 +8213,18 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						// Context-prefixed even for the fleet answer, so the reply says which session composed it.
 						const report = statusReport();
 						detach(() => sessionNotice(reporter, report), "status report");
+					}
+					const listening = sessionCtx;
+					if (entry.value === "listen" && listening !== null && isTelegramMessageId(entry.messageId)) {
+						const heard = readSentRecord(entry.messageId);
+						const tell = (text: string): void => detach(() => sessionNotice(listening, text), "listen notice");
+						const refused =
+							heard === null
+								? "That message is no longer on record, so there is nothing to read aloud."
+								: readAloud(entry.messageId, heard.text, heard.session, true, (error) =>
+										tell(`Could not read that message aloud: ${error}.`),
+									);
+						if (refused !== null) tell(refused);
 					}
 					continue;
 				}
@@ -14341,7 +14445,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	/**
 	 * Reads `spoken` aloud as voice notes in order, each captioned and sent with `reply`. The notes are `owner`'s own
-	 * session messages. Stops at the first failure, naming it.
+	 * session messages, or untracked without one. Stops at the first failure, naming it.
 	 */
 	async function sendVoiceNotes(
 		cfg: Config,
@@ -14349,7 +14453,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		spoken: string,
 		caption: string,
 		reply: { reply_parameters?: string },
-		owner: { session: SentRecord["session"]; payload: unknown },
+		owner: { session: SentRecord["session"]; payload: unknown } | null,
 	): Promise<{ messageIds: number[]; error: string | null }> {
 		const chunks = speechChunks(spoken);
 		const messageIds: number[] = [];
@@ -14361,21 +14465,90 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const fields = {
 				...reply,
 				chat_id: cfg.chatId,
-				caption: part.length > 0 ? `${caption}\n${part}` : caption,
+				...(caption.length > 0 || part.length > 0
+					? { caption: [caption, part].filter((line) => line.length > 0).join("\n") }
+					: {}),
 				voice: "attach://f0",
 			};
 			const files = [{ field: "f0", name: `voice-${index + 1}.ogg`, data: audio }];
 			showUploading("upload_voice");
-			const sent = await withSentRecordMarker(async () => {
-				const accepted = await uploadTelegram<TelegramMessage>(cfg, "sendVoice", fields, files);
-				if (accepted !== null) trackSent(accepted, "voice", chunk, owner.session, owner.payload);
-				return accepted;
-			});
+			const sent =
+				owner === null
+					? await uploadTelegram<TelegramMessage>(cfg, "sendVoice", fields, files)
+					: await withSentRecordMarker(async () => {
+							const accepted = await uploadTelegram<TelegramMessage>(cfg, "sendVoice", fields, files);
+							if (accepted !== null) trackSent(accepted, "voice", chunk, owner.session, owner.payload);
+							return accepted;
+						});
 			if (sent === null)
 				return { messageIds, error: `Telegram refused the voice note.${throttleNote()}${outageNote()}` };
 			messageIds.push(sent.message_id);
 		}
 		return { messageIds, error: null };
+	}
+
+	/**
+	 * Starts reading message `messageId` aloud as voice notes replying to it, this session's own when `own`, and
+	 * answers why nothing was started. A failure once started goes to `failed`.
+	 */
+	function readAloud(
+		messageId: number,
+		text: string,
+		session: SentRecord["session"] | null,
+		own: boolean,
+		failed: (error: string) => void,
+	): string | null {
+		const cfg = config;
+		const tts = cfg?.tts;
+		if (cfg === null || tts === null || tts === undefined) return TTS_SETUP_HINT;
+		const speaker = own ? snapshotSentSession() : session;
+		const spoken = spokenMessage(speaker, text);
+		if (spoken.length === 0) return "That message has nothing to read aloud.";
+		const caption = speaker === null ? "" : badgeLine(speaker.emoji, speaker.cwd, speaker.name, speaker.tag);
+		const reply = { reply_parameters: JSON.stringify({ message_id: messageId, allow_sending_without_reply: true }) };
+		detach(async () => {
+			const owner = own && speaker !== null ? { session: speaker, payload: { source: messageId } } : null;
+			const { error } = await sendVoiceNotes(cfg, tts, spoken, caption, reply, owner);
+			if (error !== null) failed(error);
+		}, "read aloud");
+		return null;
+	}
+
+	/** Has message `target` read aloud by the live session that sent it, or by this poller without tracking. */
+	function listen(
+		cfg: Config,
+		updateId: number,
+		target: number | null,
+		quoted: string | undefined,
+		incoming?: number,
+	): void {
+		if (cfg.tts === null) {
+			pollerNotice(TTS_SETUP_HINT);
+			return;
+		}
+		if (target === null) {
+			pollerNotice("No session message to read aloud yet.");
+			return;
+		}
+		const sent = readSentRecord(target);
+		if (sent !== null && SPOKEN_KINDS[sent.kind] !== true) {
+			pollerNotice(
+				sent.kind === "voice"
+					? "That is a voice note already."
+					: `That message is a ${sent.kind}, which is not read aloud.`,
+			);
+			return;
+		}
+		const owner = sent === null ? null : readSessionRecord(sent.session.id);
+		if (sent !== null && owner !== null && routable(owner)) {
+			deliver(sent.session.id, updateId, { kind: "command", value: "listen", messageId: target });
+			if (incoming !== undefined) trackIncoming(incoming, sent.session.id);
+			return;
+		}
+		const refused = readAloud(target, sent?.text ?? quoted ?? "", sent?.session ?? null, false, (error) =>
+			pollerNotice(`Could not read that message aloud: ${error}.`),
+		);
+		if (refused !== null) pollerNotice(refused);
 	}
 
 	registerTool({

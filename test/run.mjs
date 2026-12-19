@@ -216,7 +216,8 @@ globalThis.fetch = async (url, init) => {
 				bytes[key] = new Uint8Array(await value.arrayBuffer());
 			}
 		}
-		api.calls.push({ method, body, files, bytes, at: Date.now() });
+		const call = { method, body, files, bytes, at: Date.now() };
+		api.calls.push(call);
 		if (api.uploadGate !== null) await api.uploadGate;
 		if (api.down === true) {
 			return { ok: false, status: 502, json: async () => ({ ok: false, error_code: 502, description: "Bad Gateway" }) };
@@ -226,6 +227,7 @@ globalThis.fetch = async (url, init) => {
 		}
 		const result =
 			method === "sendMediaGroup" ? [{ message_id: api.nextMessage++ }] : { message_id: api.nextMessage++ };
+		call.result = result;
 		return { ok: true, json: async () => ({ ok: true, result }) };
 	}
 	const body = JSON.parse(init.body);
@@ -824,8 +826,13 @@ heading("voice notes");
 	});
 	await new Promise((resolve) => speechServer.listen(0, "127.0.0.1", resolve));
 	const speechUrl = `http://127.0.0.1:${speechServer.address().port}/v1`;
+	const voiceModeFile = join(root, "notify-telegram/voice.json");
 	const voices = () => called("sendVoice");
 	const audioOf = (call) => Buffer.from(call.bytes.f0).toString("utf8");
+	const replyTarget = (call) => JSON.parse(call.body.reply_parameters ?? "{}").message_id;
+	const listenButton = (body) =>
+		(body?.reply_markup?.inline_keyboard ?? []).flat().find((button) => button.callback_data === "listen");
+	const sentBody = (id) => called("sendMessage").find((call) => call.result?.message_id === id)?.body;
 	const thumbsDown = (updateId, messageId) => ({
 		update_id: updateId,
 		message_reaction: {
@@ -837,6 +844,42 @@ heading("voice notes");
 			new_reaction: [{ type: "emoji", emoji: "\u{1F44E}" }],
 		},
 	});
+	const command = (updateId, text, reply) => ({
+		update_id: updateId,
+		message: {
+			message_id: updateId,
+			date: 1,
+			chat: { id: CHAT },
+			text,
+			...(reply === undefined ? {} : { reply_to_message: reply }),
+		},
+	});
+	const pressListen = (updateId, messageId) => ({
+		update_id: updateId,
+		callback_query: {
+			id: `listen-${updateId}`,
+			data: "listen",
+			from: { id: CHAT },
+			message: { message_id: messageId, chat: { id: CHAT } },
+		},
+	});
+	const longSummary = "The speech server reads long messages aloud for the phone. ".repeat(12).trim();
+	/** Ends a turn with `summary` and answers the id of the status it sent. */
+	const endTurn = async (session, summary) => {
+		await session.fire("input");
+		await session.tools
+			.get("notify_status")
+			.execute(
+				`voice-${api.nextMessage}`,
+				{ summary, urgency: "green", remaining: [], effect: "none" },
+				undefined,
+				undefined,
+				session.ctx,
+			);
+		await session.fire("session_stop");
+		await settle(150);
+		return record(session.id).recent.findLast((id) => sentRecordFile(id).kind === "status");
+	};
 
 	const configPath = join(root, "notify-telegram.json");
 	const savedConfig = readFileSync(configPath, "utf8");
@@ -858,6 +901,8 @@ heading("voice notes");
 
 	const listener = spawn("01a0a0e0-0000-0000-0000-000000000000", "/home/dev/work/listener");
 	await listener.fire("session_start");
+	const reader = spawn("01a0a0e1-0000-0000-0000-000000000000", "/home/dev/work/reader");
+	await reader.fire("session_start");
 
 	const off = await listener.tools
 		.get("notify_voice")
@@ -866,9 +911,24 @@ heading("voice notes");
 		"notify_voice without a speech server says how to start one",
 		off.isError === true && off.content[0].text.includes("setup.mjs --tts"),
 	);
+	api.queued = [command(9800, "/listen")];
+	await listener.pump(250);
+	check(
+		"/listen without a speech server says how to start one",
+		lastCall("sendMessage").body.text.includes("setup.mjs --tts") && voices().length === 0,
+	);
+	api.queued = [command(9801, "/voice on")];
+	await listener.pump(250);
+	check(
+		"/voice on without a speech server is refused",
+		!existsSync(voiceModeFile) && lastCall("sendMessage").body.text.includes("setup.mjs --tts"),
+	);
+	const unheard = await endTurn(reader, longSummary);
+	check("a long message has no Listen button without a speech server", listenButton(sentBody(unheard)) === undefined);
 
 	writeConfig({ tts: { url: speechUrl, voice: "Delia" } });
 	listener.heartbeat();
+	reader.heartbeat();
 	await settle(60);
 
 	const spoken = await listener.tools
@@ -959,12 +1019,147 @@ heading("voice notes");
 			refused.details.messageIds.length === 0,
 	);
 
-	api.queued = [thumbsDown(9808, agentNote)];
+	const status = await endTurn(reader, longSummary);
+	check("a long session message carries a Listen button", listenButton(sentBody(status))?.text === "\u{1F50A} Listen");
+	const crowd = ["01a0a0e3", "01a0a0e4", "01a0a0e5"].map((prefix, index) =>
+		spawn(`${prefix}-0000-0000-0000-000000000000`, `/home/dev/work/crowd${index}`),
+	);
+	for (const session of crowd) {
+		await session.fire("session_start");
+		await endTurn(session, longSummary);
+	}
+	api.queued = [command(9813, "/status")];
+	for (const session of [listener, ...crowd, listener, ...crowd]) await session.pump(150);
+	const report = called("sendMessage").findLast((call) => (call.body.text ?? "").includes("State: idle."));
+	check(
+		"a long notice without buttons gets the Listen button alone",
+		JSON.stringify(report?.body.reply_markup?.inline_keyboard) ===
+			JSON.stringify([[{ text: "\u{1F50A} Listen", callback_data: "listen" }]]),
+	);
+	for (const session of crowd) await session.fire("session_shutdown");
+	const short = await endTurn(reader, "Short news.");
+	check("a short session message has no Listen button", listenButton(sentBody(short)) === undefined);
+
+	api.queued = [pressListen(9802, status)];
+	await listener.pump(250);
+	check(
+		"a Listen press reaches the session that sent the message",
+		inboxCount(reader.id) === 1 && lastCall("answerCallbackQuery").body.text === "Reading it aloud.",
+	);
+	await reader.pump(400);
+	const heard = voices().at(-1);
+	check("the owner reads its message aloud as a reply to it", replyTarget(heard) === status);
+	check(
+		"the reading leaves out the head and keeps the summary",
+		speech.requests.at(-1).input.startsWith("reader") &&
+			speech.requests.at(-1).input.includes("The speech server reads long messages aloud") &&
+			!speech.requests.at(-1).input.includes("Task:"),
+	);
+	const readerNote = heard.result.message_id;
+	check(
+		"a reading is the owner's own message",
+		record(reader.id).recent.includes(readerNote) && sentRecordFile(readerNote).kind === "voice",
+	);
+
+	api.queued = [command(9803, "/listen", { message_id: short })];
+	await listener.pump(250);
+	await reader.pump(400);
+	check("/listen as a reply reads that message", replyTarget(voices().at(-1)) === short);
+	api.queued = [command(9804, "/listen")];
+	await listener.pump(250);
+	await reader.pump(400);
+	check("a bare /listen reads the newest session message", replyTarget(voices().at(-1)) === short);
+	const repeatBefore = voices().length;
+	api.queued = [command(9805, "/listen", { message_id: readerNote })];
+	await listener.pump(250);
+	await reader.pump(250);
+	check(
+		"/listen on a voice note says it is not read aloud",
+		voices().length === repeatBefore && /voice note/i.test(lastCall("sendMessage").body.text),
+	);
+	api.queued = [command(9806, "/listen", { message_id: 123_456, text: "Plain words from elsewhere." })];
+	await listener.pump(400);
+	check(
+		"/listen on a message off the record reads the text Telegram quotes",
+		speech.requests.at(-1).input === "Plain words from elsewhere." && replyTarget(voices().at(-1)) === 123_456,
+	);
+	const sentSince = (count) =>
+		called("sendMessage")
+			.slice(count)
+			.map((call) => call.body.text ?? "");
+	const quietBefore = voices().length;
+	let messagesBefore = called("sendMessage").length;
+	api.queued = [command(9814, "/listen", { message_id: 123_457 })];
+	await listener.pump(250);
+	check(
+		"/listen on a message with nothing to say is refused",
+		voices().length === quietBefore && sentSince(messagesBefore).some((text) => /nothing to read aloud/.test(text)),
+	);
+	speech.statuses = [500];
+	messagesBefore = called("sendMessage").length;
+	api.queued = [command(9815, "/listen", { message_id: 123_458, text: "Never heard." })];
+	await listener.pump(400);
+	check(
+		"a reading the speech server refuses is reported",
+		voices().length === quietBefore &&
+			sentSince(messagesBefore).some((text) => /Could not read that message aloud: the speech server .*500/.test(text)),
+	);
+	const snippet = await reader.tools
+		.get("notify_snippet")
+		.execute("voice-snippet", { purpose: "a command", text: "ls" }, undefined, undefined, reader.ctx);
+	messagesBefore = called("sendMessage").length;
+	api.queued = [command(9816, "/listen", { message_id: snippet.details.messageId })];
+	await listener.pump(250);
+	check(
+		"/listen on a snippet says it is not read aloud",
+		voices().length === quietBefore &&
+			sentSince(messagesBefore).some((text) => text.includes("That message is a snippet, which is not read aloud.")),
+	);
+	const gone = await endTurn(reader, "Soon forgotten.");
+	messagesBefore = called("sendMessage").length;
+	api.queued = [command(9817, "/listen", { message_id: gone })];
+	await listener.pump(250);
+	rmSync(join(root, `notify-telegram/sent/${gone}.json`));
+	await reader.pump(400);
+	check(
+		"a message gone from the record before its session reads it is reported",
+		voices().length === quietBefore &&
+			sentSince(messagesBefore).some((text) => text.includes("That message is no longer on record")),
+	);
+	const later = await endTurn(reader, "Read me later.");
+	api.queued = [command(9818, "/listen", { message_id: later })];
+	await listener.pump(250);
+	writeConfig();
+	listener.heartbeat();
+	reader.heartbeat();
+	await settle(60);
+	messagesBefore = called("sendMessage").length;
+	await reader.pump(400);
+	check(
+		"a session asked to read aloud after voice notes were turned off says how to start them",
+		voices().length === quietBefore && sentSince(messagesBefore).some((text) => text.includes("setup.mjs --tts")),
+	);
+	api.queued = [pressListen(9819, status)];
+	await listener.pump(250);
+	check(
+		"a Listen press after voice notes were turned off says they are off",
+		lastCall("answerCallbackQuery").body.text === "Voice notes are off." && voices().length === quietBefore,
+	);
+	writeConfig({ tts: { url: speechUrl, voice: "Delia" } });
+	listener.heartbeat();
+	reader.heartbeat();
+	await settle(60);
+
+	api.queued = [thumbsDown(9807, readerNote), thumbsDown(9808, agentNote)];
 	await listener.pump(300);
 	const graded = readFileSync(join(root, "notify-telegram/feedback.jsonl"), "utf8")
 		.trim()
 		.split("\n")
 		.map((line) => JSON.parse(line));
+	check(
+		"a bad grade on a reading asks for no redo",
+		graded.find((line) => line.messageId === readerNote)?.redo === false,
+	);
 	await listener.pump(250);
 	check(
 		"a bad grade on an agent's voice note asks for it again through notify_voice",
@@ -985,6 +1180,50 @@ heading("voice notes");
 		"an agent edits a voice note through its caption",
 		captioned.isError !== true && lastCall("editMessageCaption")?.body.message_id === agentNote,
 	);
+
+	await reader.fire("session_shutdown");
+	api.queued = [command(9809, "/listen", { message_id: status })];
+	await listener.pump(400);
+	const orphan = voices().at(-1);
+	check(
+		"/listen on an ended session's message is read by the poller",
+		replyTarget(orphan) === status &&
+			inboxCount(reader.id) === 0 &&
+			orphan.body.caption.includes("reader") &&
+			!record(listener.id).recent.includes(orphan.result.message_id) &&
+			!existsSync(join(root, `notify-telegram/sent/${orphan.result.message_id}.json`)),
+	);
+
+	api.queued = [command(9810, "/voice on")];
+	await listener.pump(250);
+	check(
+		"/voice on turns every session message into a voice note too",
+		JSON.parse(readFileSync(voiceModeFile, "utf8")).on === true &&
+			/\/voice off/.test(lastCall("sendMessage").body.text),
+	);
+	const voicedBefore = voices().length;
+	const voiced = await endTurn(listener, longSummary);
+	await settle(300);
+	check(
+		"a session message in voice mode arrives as a voice note replying to it",
+		voices().length === voicedBefore + 1 && replyTarget(voices().at(-1)) === voiced,
+	);
+	check("a message read out in voice mode has no Listen button", listenButton(sentBody(voiced)) === undefined);
+	api.queued = [command(9811, "/voice")];
+	await listener.pump(250);
+	check("a bare /voice reports the mode", /voice mode is on/i.test(lastCall("sendMessage").body.text));
+	api.queued = [command(9812, "/voice off")];
+	await listener.pump(250);
+	const silentBefore = voices().length;
+	await endTurn(listener, "Quiet again.");
+	await settle(300);
+	check(
+		"/voice off stops the voice notes",
+		JSON.parse(readFileSync(voiceModeFile, "utf8")).on === false && voices().length === silentBefore,
+	);
+	api.queued = [command(9820, "/voice")];
+	await listener.pump(250);
+	check("a bare /voice reports the mode when it is off", /voice mode is off/i.test(lastCall("sendMessage").body.text));
 
 	writeConfig({ tts: { url: "http://127.0.0.1:1/v1/" } });
 	listener.heartbeat();
@@ -1009,6 +1248,18 @@ heading("voice notes");
 	);
 
 	await listener.fire("session_shutdown");
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	writeConfig({ tts: { url: speechUrl } });
+	const quiet = spawn("01a0a0e2-0000-0000-0000-000000000000", "/home/dev/work/quiet");
+	await quiet.fire("session_start");
+	api.queued = [command(9821, "/listen")];
+	await quiet.pump(250);
+	check(
+		"a bare /listen with no session message to read says so",
+		/No session message to read aloud yet/.test(lastCall("sendMessage").body.text),
+	);
+	await quiet.fire("session_shutdown");
+	rmSync(voiceModeFile, { force: true });
 	rmSync(join(root, "notify-telegram/feedback.jsonl"), { force: true });
 	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
 	writeConfig();
