@@ -393,5 +393,67 @@ heading("boot unit installation without pairing");
 	rmSync(agentDir, { recursive: true, force: true });
 }
 
+heading("the speech server for voice notes");
+{
+	const agentDir = mkdtempSync(join(tmpdir(), "speech-setup-suite-"));
+	const configPath = join(agentDir, "notify-telegram.json");
+	const unitPath = join(agentDir, "xdg/systemd/user/omp-telegram-tts.service");
+	const forbidden = () => {
+		throw new Error("Pairing must not run.");
+	};
+	const host = (commands) => (command, args) => {
+		commands.push([command, ...args]);
+		if (command === "which") return "/usr/bin/docker\n";
+		if (command !== "systemctl") throw new Error(`Unexpected command ${command}`);
+		return "";
+	};
+	const unpaired = await drive(forbidden, forbidden, agentDir, { speechOnly: true });
+	check(
+		"speech setup refuses an unpaired machine before any host command",
+		unpaired.code === 1 && unpaired.commands.length === 0 && unpaired.text.includes("node setup.mjs"),
+	);
+	fs.writeFileSync(configPath, '{"token":"kept","chatId":42,"tts":{"url":"http://old:1/v1","voice":"Delia"}}\n');
+	const commands = [];
+	const run = await drive(forbidden, forbidden, agentDir, { speechOnly: true, exec: host(commands) });
+	const unit = existsSync(unitPath) ? readFileSync(unitPath, "utf8") : "";
+	check("speech setup installs the server unit", run.code === 0 && run.thrown === null && unit.length > 0);
+	check(
+		"the unit runs the pinned Phonon server image on loopback only",
+		/^ExecStart=\/usr\/bin\/docker run .*-p 127\.0\.0\.1:8880:8880 .*ghcr\.io\/gradium-ai\/ptts-openai-server:\S+@sha256:[0-9a-f]{64}$/mu.test(
+			unit,
+		),
+	);
+	check(
+		"the unit keeps the downloaded model across restarts",
+		unit.includes("-v omp-telegram-tts-hf:/home/phonon/.cache/huggingface"),
+	);
+	check(
+		"the unit is enabled and started",
+		commands.some((command) => command.join(" ") === "systemctl --user enable --now omp-telegram-tts.service"),
+	);
+	const written = JSON.parse(readFileSync(configPath, "utf8"));
+	check(
+		"the config points voice notes at the server and keeps everything else",
+		written.token === "kept" &&
+			written.chatId === 42 &&
+			written.tts.url === "http://127.0.0.1:8880/v1" &&
+			written.tts.voice === "Delia",
+	);
+	check("the config stays private", (fs.statSync(configPath).mode & 0o777) === 0o600);
+	const bytes = readFileSync(configPath, "utf8");
+	const dockerless = await drive(forbidden, forbidden, agentDir, {
+		speechOnly: true,
+		exec: (command) => {
+			if (command === "which") throw new Error("which: no docker");
+			throw new Error(`Unexpected command ${command}`);
+		},
+	});
+	check(
+		"speech setup without Docker says so and leaves the config alone",
+		dockerless.code === 1 && dockerless.text.includes("Docker") && readFileSync(configPath, "utf8") === bytes,
+	);
+	rmSync(agentDir, { recursive: true, force: true });
+}
+
 console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILED`);
 process.exit(fails === 0 ? 0 : 1);
