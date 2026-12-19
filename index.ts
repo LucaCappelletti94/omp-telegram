@@ -7251,13 +7251,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		if (command === "listen") {
 			let target = replyTo ?? null;
 			if (target === null) {
-				const newest = routeMessage(undefined);
-				const recent = newest === null ? [] : (readSessionRecord(newest)?.recent ?? []);
-				target =
-					recent.findLast((id) => {
+				const spoken = allRecords()
+					.filter(({ record }) => routable(record))
+					.flatMap(({ record }) => record.recent)
+					.filter((id) => {
 						const kind = readSentRecord(id)?.kind;
 						return kind !== undefined && SPOKEN_KINDS[kind] === true;
-					}) ?? null;
+					});
+				target = spoken.length === 0 ? null : Math.max(...spoken);
 			}
 			listen(cfg, update.update_id, target, reference.replyText, message.message_id);
 			return;
