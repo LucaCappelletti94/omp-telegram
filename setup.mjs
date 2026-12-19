@@ -10,6 +10,10 @@ const RETRY_MS = 3_000;
 const SPEECH_IMAGE =
 	"ghcr.io/gradium-ai/ptts-openai-server:0.10.0@sha256:9e766cfa8a77ca79e51f62ee40e4c27e70bf34ea2efbc35a847072c86d0d4690";
 const SPEECH_URL = "http://127.0.0.1:8880/v1";
+const TRANSCRIPTION_IMAGE =
+	"ghcr.io/fermionresearch/phonon-cpu:2.0.12@sha256:fcfd06c83e5355b2d06c21084f9f3579b30296298906c0addd78e9938cb1b8f6";
+const TRANSCRIPTION_MODEL = "phonon-2.5";
+const TRANSCRIPTION_PORT = 8890;
 
 /** Pairs Telegram and installs the boot unit using injectable host services. */
 export async function runSetup({
@@ -20,6 +24,7 @@ export async function runSetup({
 	checkout,
 	bootUnitOnly = false,
 	speechOnly = false,
+	transcriptionOnly = false,
 	fs = filesystem,
 	exec = execFileSync,
 	configHome = process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"),
@@ -64,21 +69,24 @@ export async function runSetup({
 			return 1;
 		}
 	}
-	/** Runs Gradium's Phonon speech server as a user unit and points voice notes at it. */
-	function installSpeechServer() {
+	/**
+	 * Runs a server container as the user unit `name`.service and writes `settings` under `key` in the config.
+	 * `run` is everything after `docker run --rm --name name`.
+	 */
+	function installContainer({ name, description, run, key, settings, done }) {
 		try {
 			const docker = exec("which", ["docker"], { encoding: "utf8", timeout: 5_000 }).trim();
 			if (!isAbsolute(docker)) throw new Error("docker must resolve to an absolute path.");
 			const unitDir = join(configHome, "systemd", "user");
-			const unitPath = join(unitDir, "omp-telegram-tts.service");
+			const unitPath = join(unitDir, `${name}.service`);
 			const unit = [
 				"[Unit]",
-				"Description=Phonon speech server for omp-telegram voice notes",
+				`Description=${description}`,
 				"",
 				"[Service]",
-				`ExecStartPre=-${docker} rm -f omp-telegram-tts`,
-				`ExecStart=${docker} run --rm --name omp-telegram-tts -p 127.0.0.1:8880:8880 -v omp-telegram-tts-hf:/home/phonon/.cache/huggingface -e PTTS_LANG=en -e PTTS_QUANT=q8 -e PTTS_MAX_CONCURRENT_REQUESTS=4 ${SPEECH_IMAGE}`,
-				`ExecStop=${docker} stop omp-telegram-tts`,
+				`ExecStartPre=-${docker} rm -f ${name}`,
+				`ExecStart=${docker} run --rm --name ${name} ${run}`,
+				`ExecStop=${docker} stop ${name}`,
 				"Restart=on-failure",
 				"RestartSec=10",
 				"",
@@ -90,28 +98,53 @@ export async function runSetup({
 			writeFileSync(`${unitPath}.tmp`, unit, { mode: 0o600 });
 			renameSync(`${unitPath}.tmp`, unitPath);
 			exec("systemctl", ["--user", "daemon-reload"], { timeout: 10_000 });
-			exec("systemctl", ["--user", "enable", "--now", "omp-telegram-tts.service"], { timeout: 60_000 });
+			exec("systemctl", ["--user", "enable", "--now", `${name}.service`], { timeout: 60_000 });
 			const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
 			const temp = `${configPath}.tmp`;
-			writeFileSync(temp, `${JSON.stringify({ ...config, tts: { ...config.tts, url: SPEECH_URL } }, null, 2)}\n`, {
+			writeFileSync(temp, `${JSON.stringify({ ...config, [key]: { ...config[key], ...settings } }, null, 2)}\n`, {
 				mode: 0o600,
 			});
 			renameSync(temp, configPath);
 			log(`Installed and started ${unitPath}.`);
-			log("Its first start downloads the Phonon model and voices, so the first voice note can take a few minutes.");
-			log("Reply /listen to a session message on Telegram to hear it, or send /voice on to hear every one.");
+			for (const line of done) log(line);
 			return 0;
 		} catch (error) {
-			log(`Could not install the speech server, which runs in Docker. ${error.message}`);
+			log(`Could not install the ${description}, which runs in Docker. ${error.message}`);
 			return 1;
 		}
 	}
-	if (bootUnitOnly || speechOnly) {
+	const installSpeechServer = () =>
+		installContainer({
+			name: "omp-telegram-tts",
+			description: "Phonon speech server for omp-telegram voice notes",
+			run: `-p 127.0.0.1:8880:8880 -v omp-telegram-tts-hf:/home/phonon/.cache/huggingface -e PTTS_LANG=en -e PTTS_QUANT=q8 -e PTTS_MAX_CONCURRENT_REQUESTS=4 ${SPEECH_IMAGE}`,
+			key: "tts",
+			settings: { url: SPEECH_URL },
+			done: [
+				"Its first start downloads the Phonon model and voices, so the first voice note can take a few minutes.",
+				"Reply /listen to a session message on Telegram to hear it, or send /voice on to hear every one.",
+			],
+		});
+	// Phonon's server refuses to listen beyond loopback without an API key, so it shares the host's network.
+	const installTranscriptionServer = () =>
+		installContainer({
+			name: "omp-telegram-stt",
+			description: "Phonon transcription server for omp-telegram voice input",
+			run: `--network host -v omp-telegram-stt-cache:/home/phonon/.cache ${TRANSCRIPTION_IMAGE} serve ${TRANSCRIPTION_MODEL} --served-model-name ${TRANSCRIPTION_MODEL} --host 127.0.0.1 --port ${TRANSCRIPTION_PORT}`,
+			key: "stt",
+			settings: { url: `http://127.0.0.1:${TRANSCRIPTION_PORT}/v1`, model: TRANSCRIPTION_MODEL },
+			done: [
+				"Its first start downloads the Phonon-2.5 model, so the first voice note can take a minute.",
+				"Send a voice note on Telegram and the session receives what you said.",
+			],
+		});
+	if (bootUnitOnly || speechOnly || transcriptionOnly) {
 		if (!existsSync(configPath)) {
 			log(`No Telegram configuration at ${configPath}. Run node setup.mjs to pair the bot first.`);
 			return 1;
 		}
-		return speechOnly ? installSpeechServer() : installBootUnit();
+		if (speechOnly) return installSpeechServer();
+		return transcriptionOnly ? installTranscriptionServer() : installBootUnit();
 	}
 	const call = async (token, method, body) => {
 		const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
@@ -236,6 +269,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 		checkout: fileURLToPath(new URL(".", import.meta.url)).replace(/\/$/, ""),
 		bootUnitOnly: process.argv.includes("--boot-unit"),
 		speechOnly: process.argv.includes("--tts"),
+		transcriptionOnly: process.argv.includes("--stt"),
 	});
 	rl.close();
 	process.exit(code);

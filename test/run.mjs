@@ -799,6 +799,44 @@ heading("review documents");
 	await unconfigured.fire("session_shutdown");
 	await review.fire("session_shutdown");
 }
+/**
+ * A fake of the OpenAI transcription API: answers `replies` in order, a string as the transcript and anything else as
+ * the whole body, and refuses with `statuses` first.
+ */
+const transcriptionServer = () => {
+	const state = { requests: [], replies: [], statuses: [] };
+	const server = createServer((request, response) => {
+		const chunks = [];
+		request.on("data", (chunk) => chunks.push(chunk));
+		request.on("end", async () => {
+			if (request.method !== "POST" || request.url !== "/v1/audio/transcriptions") {
+				response.writeHead(404).end();
+				return;
+			}
+			const form = await new Response(Buffer.concat(chunks), {
+				headers: { "content-type": request.headers["content-type"] },
+			}).formData();
+			const file = form.get("file");
+			state.requests.push({ model: form.get("model"), file: await file.text(), type: file.type });
+			const status = state.statuses.shift() ?? 200;
+			if (status !== 200) {
+				response
+					.writeHead(status, { "content-type": "application/json" })
+					.end(JSON.stringify({ error: { message: `refused with ${status}` } }));
+				return;
+			}
+			const reply = state.replies.shift() ?? "";
+			response
+				.writeHead(200, { "content-type": "application/json" })
+				.end(JSON.stringify(typeof reply === "string" ? { text: reply } : reply));
+		});
+	});
+	state.ready = new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	state.url = () => `http://127.0.0.1:${server.address().port}/v1`;
+	state.close = () => new Promise((resolve) => server.close(resolve));
+	return state;
+};
+
 heading("voice notes");
 {
 	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
@@ -1264,6 +1302,234 @@ heading("voice notes");
 	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
 	writeConfig();
 	await new Promise((resolve) => speechServer.close(resolve));
+}
+
+heading("voice input");
+{
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const stt = transcriptionServer();
+	await stt.ready;
+	const voiceNote = (updateId, replyTo) => ({
+		update_id: updateId,
+		message: {
+			message_id: updateId,
+			date: 1,
+			chat: { id: CHAT },
+			voice: { file_id: `voice-${updateId}`, mime_type: "audio/ogg" },
+			...(replyTo === undefined ? {} : { reply_to_message: { message_id: replyTo } }),
+		},
+	});
+	const lastSteer = (session) => steerText(session.steers.at(-1));
+	const echoOf = (messageId) =>
+		called("sendMessage").find((call) => call.body.reply_parameters?.message_id === messageId);
+	/** Ends a turn of `session` and answers the id of its status. */
+	const endTurn = async (session, summary) => {
+		await session.fire("input");
+		await session.tools
+			.get("notify_status")
+			.execute(
+				`heard-${api.nextMessage}`,
+				{ summary, urgency: "green", remaining: [], effect: "none" },
+				undefined,
+				undefined,
+				session.ctx,
+			);
+		await session.fire("session_stop");
+		await settle(150);
+		return record(session.id).recent.findLast((id) => sentRecordFile(id).kind === "status");
+	};
+
+	const talker = spawn("01a0a0f0-0000-0000-0000-000000000000", "/home/dev/work/talker");
+	await talker.fire("session_start");
+	const status = await endTurn(talker, "Waiting for your word.");
+
+	api.queued = [voiceNote(9900, status)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"without a transcription server a voice note still arrives as a file",
+		stt.requests.length === 0 && lastSteer(talker).includes("sent a file from Telegram (audio/ogg)"),
+	);
+
+	writeConfig({ stt: { url: stt.url() } });
+	talker.heartbeat();
+	await settle(60);
+
+	stt.replies.push("Run the tests on the phone.");
+	api.queued = [voiceNote(9901, status)];
+	await talker.pump(300);
+	await talker.pump(300);
+	const asked = stt.requests.at(-1);
+	check(
+		"a voice note goes to the transcription server with its audio and the default model",
+		asked?.model === "phonon-2.5" && asked.file === "fake-image-bytes" && asked.type === "audio/ogg",
+	);
+	check(
+		"the transcript reaches the session as a message marked as a voice note",
+		lastSteer(talker) === "Voice note, transcribed: Run the tests on the phone.",
+	);
+	const echo = echoOf(9901);
+	check(
+		"the transcript is echoed as a reply to the voice note",
+		echo?.body.text.includes("Run the tests on the phone.") === true,
+	);
+	check("the echo is no session message", !record(talker.id).recent.includes(echo?.result.message_id));
+
+	const asking = talker.tools
+		.get("ask")
+		.execute(
+			"heard-ask",
+			{ questions: [{ id: "phone", question: "Which phone?", options: askOpts("Galaxy", "Fairphone") }] },
+			undefined,
+			undefined,
+			stubbornCtx(talker.ctx, {}),
+		);
+	await settle(150);
+	stt.replies.push("The Fairphone, please.");
+	api.queued = [voiceNote(9902)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"a bare voice note answers the open question with the transcript alone",
+		(await asking).details.customInput === "The Fairphone, please.",
+	);
+
+	stt.statuses.push(500);
+	api.queued = [voiceNote(9903, status)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"a refusing transcription server is named in a notice",
+		called("sendMessage").some(
+			(call) => /could not be transcribed/.test(call.body.text) && call.body.text.includes("500"),
+		),
+	);
+	check(
+		"an untranscribed voice note still arrives as a file",
+		lastSteer(talker).includes("sent a file from Telegram (audio/ogg)"),
+	);
+
+	stt.replies.push("   ");
+	const steersBeforeSilence = talker.steers.length;
+	api.queued = [voiceNote(9904, status)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"a voice note with nothing heard is not delivered",
+		talker.steers.length === steersBeforeSilence && /nothing was heard/i.test(lastCall("sendMessage").body.text),
+	);
+
+	const requestsBeforeAudio = stt.requests.length;
+	api.queued = [
+		{
+			update_id: 9905,
+			message: {
+				message_id: 9905,
+				date: 1,
+				chat: { id: CHAT },
+				audio: { file_id: "song", mime_type: "audio/mpeg", file_name: "song.mp3" },
+				reply_to_message: { message_id: status },
+			},
+		},
+	];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"an audio file is delivered as a file and never transcribed",
+		stt.requests.length === requestsBeforeAudio && lastSteer(talker).includes("audio/mpeg"),
+	);
+
+	const other = spawn("01a0a0f1-0000-0000-0000-000000000000", "/home/dev/work/other");
+	await other.fire("session_start");
+	await endTurn(talker, "Done here.");
+	await endTurn(other, "Done there.");
+	stt.replies.push("Which one of you is free?");
+	api.queued = [voiceNote(9906)];
+	await talker.pump(400);
+	const held = JSON.parse(readFileSync(join(root, "notify-telegram/pending-messages/9906.json"), "utf8"));
+	check(
+		"a bare voice note to sessions that finished together is held as its transcript",
+		held.kind === "text" && held.value === "Which one of you is free?" && held.voice === true,
+	);
+	const picker = called("sendMessage").findLast((call) =>
+		(call.body.reply_markup?.inline_keyboard ?? [])
+			.flat()
+			.some((button) => button.callback_data?.startsWith("m:9906:")),
+	);
+	api.queued = [
+		{
+			update_id: 9907,
+			callback_query: {
+				id: "heard-pick",
+				data: `m:9906:${record(other.id).tag}`,
+				from: { id: CHAT },
+				message: { message_id: picker?.result.message_id, chat: { id: CHAT } },
+			},
+		},
+	];
+	await talker.pump(300);
+	await other.pump(300);
+	check(
+		"the picked session gets the transcript marked as a voice note",
+		lastSteer(other) === "Voice note, transcribed: Which one of you is free?",
+	);
+
+	const noticed = (pattern) => called("sendMessage").some((call) => pattern.test(call.body.text ?? ""));
+	writeConfig({ stt: { url: `${stt.url()}/`, model: "whisper-1" } });
+	talker.heartbeat();
+	await settle(60);
+	stt.replies.push("Named model.");
+	api.queued = [voiceNote(9908, status)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"a configured transcription model is asked for",
+		stt.requests.at(-1)?.model === "whisper-1" && lastSteer(talker) === "Voice note, transcribed: Named model.",
+	);
+	stt.replies.push({ language: "en" });
+	api.queued = [voiceNote(9909, status)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"a reply without a transcript is named in a notice and the note arrives as a file",
+		noticed(/could not be transcribed, because the transcription server at \S+ answered without a transcript/) &&
+			lastSteer(talker).includes("sent a file from Telegram (audio/ogg)"),
+	);
+	stt.statuses.push(500);
+	api.queued = [voiceNote(9910, 777_777)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"an untranscribed voice note no session owns is dropped with a notice",
+		noticed(/could not be transcribed, because .*500.*no live omp session owns the message it replies to/),
+	);
+	api.failMethods = ["getFile"];
+	api.failStatus = 429;
+	api.queued = [voiceNote(9911, 777_777)];
+	await talker.pump(300);
+	api.failMethods = [];
+	api.failStatus = undefined;
+	check(
+		"an unfetched voice note no session owns is dropped with a notice",
+		noticed(/could not be fetched, because Telegram did not hand it over, and no live omp session owns/),
+	);
+	writeConfig({ stt: { url: "http://127.0.0.1:1/v1" } });
+	talker.heartbeat();
+	await settle(60);
+	api.queued = [voiceNote(9912, status)];
+	await talker.pump(300);
+	await talker.pump(300);
+	check(
+		"an unreachable transcription server is named in a notice",
+		noticed(/the transcription server at http:\/\/127\.0\.0\.1:1\/v1 could not be reached/),
+	);
+
+	await other.fire("session_shutdown");
+	await talker.fire("session_shutdown");
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	rmSync(join(root, "notify-telegram/media"), { recursive: true, force: true });
+	writeConfig();
+	await stt.close();
 }
 
 // ---------------------------------------------------------------- registration
@@ -15783,6 +16049,34 @@ esac
 		!up.customs.some((c) => String(c.message.content).includes("Use its result.")),
 	);
 	check("a text reply does not change the request state", requestOf(replyId).state === "pending");
+	const cardStt = transcriptionServer();
+	await cardStt.ready;
+	writeConfig({ stt: { url: cardStt.url() } });
+	up.heartbeat();
+	await settle(60);
+	cardStt.replies.push("Leave it to the other session.");
+	api.queued = [
+		{
+			update_id: 17000 + ++tapSeq,
+			message: {
+				message_id: 17000 + tapSeq,
+				date: 1,
+				chat: { id: CHAT },
+				voice: { file_id: "card-voice", mime_type: "audio/ogg" },
+				reply_to_message: { message_id: requestOf(replyId).messageId },
+			},
+		},
+	];
+	await deliver();
+	await settle(300);
+	check(
+		"a voice reply to a card reaches the session as its transcript",
+		up.steers.some((s) => steerText(s) === "Voice note, transcribed: Leave it to the other session."),
+		JSON.stringify(up.steers.map((s) => steerText(s))),
+	);
+	writeConfig();
+	up.heartbeat();
+	await cardStt.close();
 	check(
 		"a text reply does not launch",
 		ghText() === "" && gitText() === "" && !tmuxText().includes("new-window") && !tmuxText().includes("new-session"),
