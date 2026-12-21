@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { approvalTransition } from "../approval.ts";
+import { approvalTransition, inboxLine, inboxPage, inboxTap, nightHour, nightWindow } from "../approval.ts";
 
 const states = [
 	"pending",
@@ -51,6 +51,7 @@ const rows = {
 	expire: ["expired", "expired", "expired", "running", "done", "declined", "retracted", "expired", "expired", "stale"],
 	end: states,
 	restart: states,
+	night: states,
 };
 for (const [event, expected] of Object.entries(rows)) {
 	for (const [index, state] of states.entries())
@@ -67,3 +68,56 @@ for (const kind of ["commit", "decision", "push", "pr"])
 	});
 test("spent commit approval survives a moved head", () =>
 	assert.equal(approvalTransition("commit", "approved", "moved"), "approved"));
+test("inbox tap keeps full-context requests behind their cards", () => {
+	for (const kind of ["commit", "push", "merge"]) assert.equal(inboxTap(kind), "approve");
+	for (const kind of ["decision", "pr", "launch", "session"]) assert.equal(inboxTap(kind), "card");
+});
+test("inbox pages preserve complete lines and clamp the selected page", () => {
+	const entries = Array.from({ length: 5 }, (_, index) => ({ id: index, line: "x".repeat(10) }));
+	const first = inboxPage(entries, 0, 25, 36);
+	assert.deepEqual(
+		first.entries.map((entry) => entry.id),
+		[0, 1],
+	);
+	assert.equal(first.pages, 3);
+	assert.equal(inboxPage(entries, 99, 25, 36).page, 2);
+	assert.deepEqual(
+		inboxPage(entries, 2, 25, 36).entries.map((entry) => entry.id),
+		[4],
+	);
+	assert.equal(inboxPage([], 9, 25, 36).page, 0);
+});
+test("inbox pages reserve room for navigation buttons", () => {
+	const entries = Array.from({ length: 80 }, (_, index) => ({ id: index, line: "x" }));
+	assert.equal(inboxPage(entries, 0, 1800, 36).entries.length, 36);
+	assert.equal(inboxPage(entries, 0, 1800, 36).pages, 3);
+});
+test("inbox line includes condition and pinned coverage", () => {
+	assert.match(
+		inboxLine({
+			badge: "A",
+			kind: "push",
+			repo: "owner/repo",
+			reference: "branch",
+			sha: "abcdef012345",
+			summary: "Push changes",
+			condition: "After tests",
+			coverage: { patch: 75, target: 80, uncovered: ["file:2"] },
+		}),
+		/abcdef0[\s\S]*75%[\s\S]*5[\s\S]*1[\s\S]*After tests/,
+	);
+});
+test("offline hour averages recent overnight taps across midnight", () => {
+	const now = new Date(2026, 11, 21, 23).getTime();
+	const taps = [19, 20, 21].flatMap((day) => [
+		new Date(2026, 11, day, 10).getTime(),
+		new Date(2026, 11, day, 22).getTime(),
+	]);
+	assert.equal(nightHour(taps, now), 22);
+	assert.equal(nightHour([], now), null);
+	for (const hour of [6, 12, 17, 21]) assert.equal(nightWindow(22, new Date(2026, 11, 21, hour).getTime()), false);
+	for (const hour of [22, 23, 0, 5]) assert.equal(nightWindow(22, new Date(2026, 11, 21, hour).getTime()), true);
+	assert.equal(nightWindow(1, new Date(2026, 11, 21, 12).getTime()), false);
+	assert.equal(nightHour([new Date(2026, 11, 20, 12).getTime()], now), null);
+	assert.equal(nightHour([new Date(2026, 11, 19, 23).getTime(), new Date(2026, 11, 20, 1).getTime()], now), 0);
+});
