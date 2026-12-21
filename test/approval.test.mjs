@@ -151,6 +151,30 @@ test("inbox line includes condition and pinned coverage", () => {
 		/abcdef0[\s\S]*75%[\s\S]*5[\s\S]*1[\s\S]*After tests/,
 	);
 });
+test("inbox coverage distinguishes unknown measurements from a met target", () => {
+	for (const [patch, target, expected] of [
+		[null, 80, "Patch unknown · target 80%"],
+		[90, null, "Patch 90% · target unknown"],
+		[null, null, "Patch unknown · target unknown"],
+		[90, 80, "Patch 90% · target 80%"],
+	]) {
+		const line = inboxLine({
+			badge: "A",
+			kind: "push",
+			repo: "owner/repo",
+			reference: "branch",
+			sha: "abcdef012345",
+			coverage: { patch, target, uncovered: [] },
+		});
+		assert.equal(line, `A · push · owner/repo branch abcdef0\n${expected} · 0 uncovered lines`);
+	}
+});
+test("night batching stays hidden without recent past taps", () => {
+	const now = new Date(2026, 11, 21, 23).getTime();
+	const hour = nightHour([now, now + 1, now - 8 * 86400000], now);
+	assert.equal(hour, null);
+	assert.equal(nightWindow(hour, now), false);
+});
 test("offline hour averages recent overnight taps across midnight", () => {
 	const now = new Date(2026, 11, 21, 23).getTime();
 	const taps = [19, 20, 21].flatMap((day) => [
@@ -165,3 +189,8 @@ test("offline hour averages recent overnight taps across midnight", () => {
 	assert.equal(nightHour([new Date(2026, 11, 20, 12).getTime()], now), null);
 	assert.equal(nightHour([new Date(2026, 11, 19, 23).getTime(), new Date(2026, 11, 20, 1).getTime()], now), 0);
 });
+for (const kind of ["commit", "decision"])
+	test(`${kind} permission survives unrelated pull request outcomes`, () => {
+		for (const state of ["pending", "approved"])
+			for (const event of ["merged", "closed"]) assert.equal(approvalTransition(kind, state, event), state);
+	});

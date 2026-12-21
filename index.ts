@@ -5887,9 +5887,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	/** Renders the pinned fleet board without clock-dependent text. */
 	function dashboardReport(): DashboardContent {
 		liveWaitingFingerprint();
-		const waiting = readJsonFile(join(STATE_DIR, "waiting-list.json")) as { items: { id: string; label?: string }[] };
+		const waiting = readJsonFile(join(STATE_DIR, "waiting-list.json")) as { items: { id: string; label: string }[] };
 		const waitingLines = [
-			...new Set(waiting.items.filter((item) => !item.id.startsWith("approval:")).map((item) => item.label ?? item.id)),
+			...new Set(waiting.items.filter((item) => !item.id.startsWith("approval:")).map((item) => item.label)),
 		];
 		const live = liveByFocus();
 		const inbox = approvalInbox();
@@ -18339,7 +18339,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				turnSummary.urgency === "red" || turnSummary.question !== undefined || turnSummary.options !== undefined,
 			)
 		) {
-			lastSummary = clip(turnSummary.text.split("\n")[0]?.trim() ?? "", STATUS_SUMMARY_MAX);
+			lastSummary = clip((turnSummary.text.split("\n")[0] as string).trim(), STATUS_SUMMARY_MAX);
 			lastSummaryAt = Date.now();
 			writePrivateJson(join(STATE_DIR, "conductor-turns"), `${sessionId}.json`, {
 				...turnSummary,
