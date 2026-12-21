@@ -55,7 +55,7 @@ function diffPath(value: string): string {
 	const bytes: number[] = [];
 	for (let index = 1; index < value.length - 1; index++) {
 		if (value[index] !== "\\") {
-			const character = String.fromCodePoint(value.codePointAt(index) ?? 0);
+			const character = String.fromCodePoint(value.codePointAt(index) as number);
 			bytes.push(...Buffer.from(character));
 			index += character.length - 1;
 			continue;
@@ -65,7 +65,7 @@ function diffPath(value: string): string {
 			bytes.push(Number.parseInt(octal[0], 8));
 			index += octal[0].length;
 		} else {
-			const escaped = value[++index] ?? "";
+			const escaped = value[++index] as string;
 			bytes.push(
 				...Buffer.from(
 					({ t: "\t", n: "\n", r: "\r", b: "\b", f: "\f", v: "\v", a: "\x07" } as Record<string, string>)[escaped] ??
@@ -136,9 +136,9 @@ export function parseCodecovTarget(yaml: string): number | null {
 	for (const line of yaml.split(/\r?\n/u)) {
 		const entry = /^( *)([\w]+):(?:\s*(.*))?$/u.exec(line);
 		if (!entry) continue;
-		const indent = entry[1]?.length ?? 0;
-		while (stack.length && (stack.at(-1)?.indent ?? 0) >= indent) stack.pop();
-		const key = entry[2] ?? "";
+		const indent = (entry[1] as string).length;
+		while (stack.length && (stack.at(-1) as (typeof stack)[number]).indent >= indent) stack.pop();
+		const key = entry[2] as string;
 		const path = [...stack.map((part) => part.key), key].join(".");
 		if (path === "coverage.status.patch.default.target") {
 			const value = /^['"]?(\d+(?:\.\d+)?)%?['"]?\s*(?:#.*)?$/u.exec(entry[3] ?? "");

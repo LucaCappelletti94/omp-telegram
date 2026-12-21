@@ -577,6 +577,604 @@ const singleQuestion = {
 	],
 };
 
+heading("approval request errors");
+{
+	const fixtureClock = clockSkew;
+	const previousPath = process.env.PATH;
+	const previousFetch = globalThis.fetch;
+	const requests = join(root, "notify-telegram/graph/requests");
+	const worktree = join(root, "approval-errors-worktree");
+	const binary = join(root, "approval-errors-bin");
+	mkdirSync(worktree);
+	mkdirSync(binary);
+	const remote = join(binary, "remote.json");
+	const commands = join(binary, "commands.log");
+	writeFileSync(remote, JSON.stringify({ state: "OPEN", headRefOid: "a".repeat(40) }));
+	writeFileSync(commands, "");
+	writeFileSync(
+		join(binary, "gh"),
+		`#!/usr/bin/env node
+const filesystem = require("node:fs");
+const arguments_ = process.argv.slice(2);
+filesystem.appendFileSync(${JSON.stringify(commands)}, arguments_.join(" ") + "\\n");
+const pull = JSON.parse(filesystem.readFileSync(${JSON.stringify(remote)}, "utf8"));
+if (pull.error) { console.error(pull.error); process.exit(1); }
+if (arguments_[0] === "pr" && arguments_[1] === "view") console.log(JSON.stringify(pull));
+else process.exit(1);
+`,
+		{ mode: 0o755 },
+	);
+	process.env.PATH = `${binary}:${previousPath}`;
+	unlinkSync(join(root, "notify-telegram.json"));
+	const unpaired = spawn("approval-errors-unpaired", worktree);
+	await unpaired.fire("session_start");
+	const unpairedResult = await unpaired.tools
+		.get("approval")
+		.execute("unpaired", { kind: "commit", worktree, summary: "Review changes" }, undefined, undefined, unpaired.ctx);
+	check(
+		"unpaired approval refuses publication",
+		unpairedResult.isError && unpairedResult.content[0].text.includes("Pair Telegram"),
+	);
+	await unpaired.fire("session_shutdown");
+	writeConfig();
+	const member = spawn("approval-errors-member", worktree);
+	await member.fire("session_start");
+	const tool = member.tools.get("approval");
+	const execute = (input) => tool.execute("approval-errors", input, undefined, undefined, member.ctx);
+	const requestOf = (identifier) => JSON.parse(readFileSync(join(requests, `${identifier}.json`), "utf8"));
+	const saveRequest = (request) => writeFileSync(join(requests, `${request.id}.json`), JSON.stringify(request));
+	const decision = {
+		kind: "decision",
+		question: "Choose storage",
+		context: "Keep records locally",
+		options: ["SQLite", "Files"],
+	};
+	let update = 410000;
+	const tap = async (identifier, action, messageId = requestOf(identifier).messageId ?? 1) => {
+		const callback = `approval-errors-${++update}`;
+		api.queued.push({
+			update_id: update,
+			callback_query: {
+				id: callback,
+				data: `u:${identifier}:${action}`,
+				from: { id: CHAT },
+				message: { message_id: messageId, chat: { id: CHAT } },
+			},
+		});
+		const deadline = performance.now() + 4000;
+		await member.pump(20);
+		while (
+			!called("answerCallbackQuery").some((call) => call.body.callback_query_id === callback) &&
+			performance.now() < deadline
+		)
+			await settle(20);
+		return called("answerCallbackQuery").find((call) => call.body.callback_query_id === callback)?.body.text;
+	};
+	try {
+		const empty = await execute({ action: "list" });
+		check("empty approval list contains only its heading", empty.content[0].text.trim() === "**Approval inbox**");
+		const invalid = [
+			["missing kind", {}, "Choose commit"],
+			["missing worktree", { kind: "commit", summary: "Review" }, "existing absolute worktree"],
+			["relative worktree", { kind: "commit", worktree: ".", summary: "Review" }, "existing absolute worktree"],
+			[
+				"absent worktree",
+				{ kind: "commit", worktree: join(root, "absent"), summary: "Review" },
+				"existing absolute worktree",
+			],
+			["missing summary", { kind: "commit", worktree }, "existing absolute worktree"],
+			["blank summary", { kind: "commit", worktree, summary: " " }, "existing absolute worktree"],
+			["noncheckout", { kind: "commit", worktree, summary: "Review" }, "Git checkout"],
+			["missing question", { ...decision, question: undefined }, "question, context"],
+			["blank question", { ...decision, question: " " }, "question, context"],
+			["missing context", { ...decision, context: undefined }, "question, context"],
+			["blank context", { ...decision, context: " " }, "question, context"],
+			["missing options", { ...decision, options: undefined }, "two to six"],
+			["one option", { ...decision, options: ["Only"] }, "two to six"],
+			["seven options", { ...decision, options: Array(7).fill("Choice") }, "two to six"],
+			["blank option", { ...decision, options: ["Choice", " "] }, "nonempty options"],
+			["missing pull", { kind: "merge" }, "pull request URL"],
+			["invalid pull", { kind: "merge", pr: "https://example.invalid/pull/1" }, "pull request URL"],
+			["missing retract identity", { action: "retract" }, "requested by this session"],
+		];
+		const sentBefore = called("sendMessage").length;
+		for (const [label, input, expected] of invalid) {
+			const result = await execute(input);
+			check(`approval rejects ${label}`, result.isError && result.content[0].text.includes(expected));
+		}
+		check("invalid approval inputs publish no cards", called("sendMessage").length === sentBefore);
+		for (const pull of [
+			{ state: "CLOSED", headRefOid: "a".repeat(40) },
+			{ state: "OPEN", headRefOid: "unreadable" },
+			{ error: "Pull request unavailable" },
+		]) {
+			writeFileSync(remote, JSON.stringify(pull));
+			const result = await execute({ kind: "merge", pr: "https://github.com/owner/repo/pull/9" });
+			check(
+				"unreadable or closed pull refuses merge permission",
+				result.isError && result.content[0].text.includes(pull.error ? "Could not read" : "open with a readable head"),
+			);
+		}
+		execFileSync("git", ["init", "-q", worktree]);
+		const unborn = await execute({ kind: "commit", worktree, summary: "Initial commit", condition: "  Review  " });
+		check(
+			"unborn checkout records an empty head and trimmed condition",
+			requestOf(unborn.details.id).sha === "" && requestOf(unborn.details.id).condition === "Review",
+		);
+		await member.fire("agent_start");
+		await member.tools
+			.get("notify_status")
+			.execute(
+				"commit-wait",
+				{ summary: "Waiting for commit permission.", urgency: "green", effect: "none", remaining: [] },
+				undefined,
+				undefined,
+				member.ctx,
+			);
+		await member.fire("session_stop");
+		await settle(100);
+		check(
+			"commit wait identifies the checkout requiring permission",
+			called("sendMessage").some((call) => call.body.text.includes(`commit approval for ${worktree}`)),
+		);
+		check(
+			"unborn checkout can receive initial commit permission",
+			(await tap(unborn.details.id, "l")) === "Request approved.",
+		);
+		const commitFixture = () =>
+			execFileSync("git", [
+				"-C",
+				worktree,
+				"-c",
+				"user.name=Fixture",
+				"-c",
+				"user.email=fixture@example.invalid",
+				"commit",
+				"-q",
+				"--allow-empty",
+				"-m",
+				"Fixture",
+			]);
+		commitFixture();
+		for (const unavailable of [false, true]) {
+			const proposal = await execute({ kind: "commit", worktree, summary: "Reviewed commit" });
+			if (unavailable) renameSync(worktree, `${worktree}-moved`);
+			else commitFixture();
+			try {
+				const toast = await tap(proposal.details.id, "l");
+				check(
+					`callback rejects ${unavailable ? "unavailable" : "moved"} checkout`,
+					toast === "The worktree head changed." &&
+						requestOf(proposal.details.id).state === "stale" &&
+						requestOf(proposal.details.id).error.includes("Request approval again"),
+				);
+			} finally {
+				if (unavailable) renameSync(`${worktree}-moved`, worktree);
+			}
+		}
+		const proposed = await execute(decision);
+		const original = requestOf(proposed.details.id);
+		const foreign = { ...original, requester: "approval-errors-foreign" };
+		saveRequest(foreign);
+		check("another session cannot retract permission", (await execute({ action: "retract", id: original.id })).isError);
+		saveRequest(original);
+		for (const mutation of [
+			{ owner: 3 },
+			{ state: "unknown" },
+			{ state: "superseded" },
+			{ summary: null },
+			{ number: "9" },
+			{ choice: "0" },
+			{ options: null },
+			{ options: ["Files", 2] },
+		]) {
+			saveRequest({ ...original, ...mutation });
+			const listed = await execute({ action: "list" });
+			check(
+				`malformed approval ${Object.keys(mutation)[0]} stays hidden`,
+				!listed.content[0].text.includes(original.id) &&
+					(await execute({ action: "retract", id: original.id })).isError,
+			);
+		}
+		saveRequest(original);
+		for (const action of ["l", "o5", "unknown"]) {
+			const toast = await tap(original.id, action);
+			check(
+				`decision ignores invalid choice ${action}`,
+				toast === "That request is pending." &&
+					requestOf(original.id).state === "pending" &&
+					requestOf(original.id).choice === null,
+			);
+		}
+		check("decision decline settles permission", (await tap(original.id, "c")) === "Request declined.");
+		check("settled decision rejects retraction", (await execute({ action: "retract", id: original.id })).isError);
+		const beforeOversized = readdirSync(requests).length;
+		const oversized = await execute({ ...decision, context: "x".repeat(5000) });
+		check(
+			"approval exceeding the Telegram message limit creates neither permission nor card",
+			oversized.isError &&
+				oversized.content[0].text.includes("message limit") &&
+				readdirSync(requests).length === beforeOversized,
+		);
+		const completeContext = "x".repeat(2000);
+		const largeApproval = await execute({ ...decision, context: completeContext });
+		check(
+			"large approval preserves complete context and pending permission",
+			!largeApproval.isError &&
+				requestOf(largeApproval.details.id).context === completeContext &&
+				requestOf(largeApproval.details.id).state === "pending" &&
+				requestOf(largeApproval.details.id).choice === null &&
+				lastCall("sendMessage").body.text.includes(completeContext),
+		);
+		api.failMethods = ["sendMessage"];
+		const failedCard = await execute(decision);
+		delete api.failMethods;
+		check(
+			"failed card publication preserves retractable pending permission",
+			!failedCard.isError &&
+				requestOf(failedCard.details.id).messageId === null &&
+				requestOf(failedCard.details.id).state === "pending" &&
+				!(await execute({ action: "retract", id: failedCard.details.id })).isError,
+		);
+		const raced = await execute(decision);
+		const lock = join(requests, "proposals.lock");
+		holdFreshLock(lock);
+		const retracting = execute({ action: "retract", id: raced.details.id });
+		unlinkSync(join(requests, `${raced.details.id}.json`));
+		unlinkSync(lock);
+		const racedResult = await retracting;
+		check(
+			"retraction cannot recreate permission removed while awaiting its lock",
+			racedResult.isError && !existsSync(join(requests, `${raced.details.id}.json`)),
+		);
+		globalThis.fetch = async (url, init) => {
+			if (String(url).endsWith("/sendMessage")) {
+				const body = JSON.parse(init.body);
+				if (body.text.includes("Choose storage")) {
+					for (const filename of readdirSync(requests).filter((filename) => filename.endsWith(".json"))) {
+						const request = JSON.parse(readFileSync(join(requests, filename), "utf8"));
+						if (request.requester === member.id && request.state === "pending") unlinkSync(join(requests, filename));
+					}
+				}
+			}
+			return previousFetch(url, init);
+		};
+		const removed = await execute(decision);
+		globalThis.fetch = previousFetch;
+		check(
+			"publication cannot resurrect concurrently removed permission",
+			!existsSync(join(requests, `${removed.details.id}.json`)) &&
+				(await tap(removed.details.id, "o0", api.nextMessage - 1)) === "That request is closed.",
+		);
+		check(
+			"approval validation and callbacks never execute a merge",
+			!readFileSync(commands, "utf8").includes("pr merge"),
+		);
+	} finally {
+		globalThis.fetch = previousFetch;
+		delete api.failMethods;
+		await member.fire("session_shutdown");
+		if (existsSync(requests)) {
+			for (const filename of readdirSync(requests).filter((filename) => filename.endsWith(".json"))) {
+				const request = JSON.parse(readFileSync(join(requests, filename), "utf8"));
+				if (request.requester === member.id) unlinkSync(join(requests, filename));
+			}
+		}
+		process.env.PATH = previousPath;
+		writeConfig();
+		clockSkew = fixtureClock;
+	}
+}
+
+heading("inbox card errors");
+{
+	const fixtureClock = clockSkew;
+	const previousFailures = api.failMethods;
+	writeConfig({ pinnedDashboard: true, dashboardSeconds: 0 });
+	const member = spawn("inbox-card-errors", root);
+	await member.fire("session_start");
+	const requests = join(root, "notify-telegram/graph/requests");
+	mkdirSync(requests, { recursive: true });
+	const dashboardPath = join(root, "notify-telegram/dashboard.json");
+	const identifiers = [];
+	const store = (request) => {
+		if (!identifiers.includes(request.id)) identifiers.push(request.id);
+		writeFileSync(join(requests, `${request.id}.json`), JSON.stringify(request));
+		return request;
+	};
+	const requestOf = (identifier) => JSON.parse(readFileSync(join(requests, `${identifier}.json`), "utf8"));
+	const base = {
+		requester: member.id,
+		owner: "",
+		name: "",
+		messageId: 90001,
+		at: Date.now(),
+		stateAt: Date.now(),
+		error: "",
+		head: "Review complete details",
+		launchPid: 0,
+		state: "pending",
+	};
+	let update = 415000;
+	const tap = async (data, messageId = 90001) => {
+		const callback = `inbox-card-${++update}`;
+		api.queued.push({
+			update_id: update,
+			callback_query: {
+				id: callback,
+				data,
+				from: { id: CHAT },
+				message: { message_id: messageId, chat: { id: CHAT } },
+			},
+		});
+		const deadline = performance.now() + 4000;
+		await member.pump(20);
+		while (
+			!called("answerCallbackQuery").some((call) => call.body.callback_query_id === callback) &&
+			performance.now() < deadline
+		)
+			await settle(20);
+		return called("answerCallbackQuery").find((call) => call.body.callback_query_id === callback)?.body.text;
+	};
+	const list = async () =>
+		(
+			await member.tools
+				.get("approval")
+				.execute("inbox-card-list", { action: "list" }, undefined, undefined, member.ctx)
+		).content[0].text;
+	try {
+		for (const kind of ["pr", "session"]) {
+			for (const document of [false, true]) {
+				const details = document
+					? `Complete ${kind} details\n${"雪".repeat(5000)}\nEnd details`
+					: `Complete ${kind} details`;
+				const request = store({
+					...base,
+					id: `inbox-card-${kind}-${document}`,
+					kind,
+					document,
+					...(kind === "pr"
+						? {
+								owner: "fixture",
+								name: "project",
+								base: "main",
+								branch: "reviewed",
+								title: "Reviewed pull request",
+								body: details,
+								labels: ["bug"],
+								sha: "a".repeat(40),
+								currentSha: "",
+								fork: false,
+								shared: true,
+								template: "Review template",
+								url: "",
+							}
+						: {
+								title: "Reviewed session",
+								prompt: details,
+								dir: root,
+								worktree: null,
+								tmux: "",
+								tab: "",
+								created: false,
+								model: null,
+							}),
+				});
+				check(`${kind} fixture appears in the live inbox`, (await list()).includes(kind));
+				for (const failure of document ? ["sendDocument", "sendMessage", null] : ["sendMessage", null]) {
+					api.failMethods = failure === null ? [] : [failure];
+					const beforeMessage = called("sendMessage").length;
+					const beforeDocument = called("sendDocument").length;
+					const oldMessage = requestOf(request.id).messageId;
+					const toast = await tap(`u:${request.id}:v`);
+					const pending = requestOf(request.id);
+					check(
+						`${kind} full card ${failure ?? "success"} preserves pending consent`,
+						pending.state === "pending" &&
+							toast === (failure ? "The request card could not be sent." : "Request card opened.") &&
+							(failure ? pending.messageId === oldMessage : pending.messageId !== oldMessage),
+					);
+					if (failure === "sendDocument") {
+						check(
+							`${kind} failed document publishes no incomplete action card`,
+							called("sendMessage").length === beforeMessage,
+						);
+					} else if (document) {
+						const uploaded = called("sendDocument")
+							.slice(beforeDocument)
+							.find((call) => call.files?.document === `${kind}-${request.id}.md`);
+						check(
+							`${kind} full card document preserves every detail`,
+							new TextDecoder().decode(uploaded?.bytes.document) === details,
+						);
+					}
+					if (failure === null) {
+						const card = lastCall("sendMessage");
+						check(
+							`${kind} full card retains title and actionable request identity`,
+							card.body.text.includes(request.title) &&
+								card.body.reply_markup.inline_keyboard
+									.flat()
+									.some((button) => button.callback_data === `u:${request.id}:l`),
+						);
+						check(
+							`${kind} full card retains inline details or document reference`,
+							document ? card.body.text.includes("document") : card.body.text.includes(details),
+						);
+						if (document) {
+							const uploaded = called("sendDocument")
+								.slice(beforeDocument)
+								.find((call) => call.files?.document === `${kind}-${request.id}.md`);
+							check(
+								`${kind} full card follows its complete document`,
+								api.calls.indexOf(uploaded) < api.calls.indexOf(card),
+							);
+						}
+					}
+				}
+			}
+		}
+		api.failMethods = [];
+		const decision = await member.tools.get("approval").execute(
+			"inbox-card-decision",
+			{
+				kind: "decision",
+				question: "Choose durable storage",
+				context: "Preserve the complete records",
+				options: ["SQLite", "Files"],
+			},
+			undefined,
+			undefined,
+			member.ctx,
+		);
+		identifiers.push(decision.details.id);
+		const decisionRequest = requestOf(decision.details.id);
+		for (let index = 0; index < 24; index++)
+			store({
+				...decisionRequest,
+				id: `inbox-card-page-${index}`,
+				summary: `Request ${index} ${"review ".repeat(35)}`,
+			});
+		const oversized = store({
+			...decisionRequest,
+			id: "inbox-card-oversized",
+			summary: "Complete oversized summary ".repeat(100),
+		});
+		const push = store({
+			...base,
+			id: "inbox-card-push",
+			kind: "push",
+			owner: "fixture",
+			name: "project",
+			worktree: root,
+			remote: "origin",
+			remoteUrl: "https://github.com/fixture/project.git",
+			destination: "https://github.com/fixture/project.git",
+			branch: "reviewed",
+			sha: "b".repeat(40),
+			remoteSha: "c".repeat(40),
+			currentSha: "",
+			commits: ["bbbb Complete visible commit"],
+			count: 1,
+			removed: ["cccc Removed visible commit"],
+			removedCount: 2,
+			force: true,
+			shared: true,
+			next: "Open the reviewed pull request",
+		});
+		const completeList = await list();
+		check("live list preserves oversized approval details", completeList.includes(oversized.summary));
+		check(
+			"live list preserves hidden-history push details",
+			[push.commits[0], push.removed[0], push.next].every((detail) => completeList.includes(detail)),
+		);
+		member.heartbeat();
+		await member.pump(150);
+		const board = JSON.parse(readFileSync(dashboardPath, "utf8"));
+		const standaloneMessage = 91000;
+		const beforeStandalone = called("editMessageText").length;
+		const standaloneToast = await tap("ib:1", standaloneMessage);
+		const standalone = called("editMessageText")
+			.slice(beforeStandalone)
+			.find((call) => call.body.message_id === standaloneMessage);
+		check(
+			"standalone inbox navigation edits its message and persists the board page",
+			standaloneToast?.startsWith("Page 2 of ") &&
+				standalone?.body.text.includes("Approval inbox") &&
+				JSON.parse(readFileSync(dashboardPath, "utf8")).page === 1,
+		);
+		const beforeBoard = called("editMessageText").length;
+		await tap("ib:0", board.messageId);
+		check(
+			"board navigation keeps the fleet dashboard",
+			called("editMessageText")
+				.slice(beforeBoard)
+				.some((call) => call.body.message_id === board.messageId && call.body.text.includes("🎛")) &&
+				JSON.parse(readFileSync(dashboardPath, "utf8")).page === 0,
+		);
+		for (let index = 0; index < 24; index++) unlinkSync(join(requests, `inbox-card-page-${index}.json`));
+		await tap("ib:999", standaloneMessage);
+		const lastPage = called("editMessageText").findLast((call) => call.body.message_id === standaloneMessage).body;
+		check(
+			"oversized and hidden removed history expose only full-card navigation",
+			[oversized.id, push.id].every(
+				(identifier) =>
+					lastPage.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === `u:${identifier}:v`) &&
+					!lastPage.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === `u:${identifier}:l`),
+			),
+		);
+		await tap(`u:${oversized.id}:v`);
+		check(
+			"oversized full card preserves every summary character without granting permission",
+			lastCall("sendMessage").body.text.includes(oversized.summary) && requestOf(oversized.id).state === "pending",
+		);
+		await tap(`u:${push.id}:v`);
+		check(
+			"hidden-history push full card retains disclosed changes without pushing",
+			[push.commits[0], push.removed[0], push.next].every((detail) =>
+				lastCall("sendMessage").body.text.includes(detail),
+			) && requestOf(push.id).state === "pending",
+		);
+		await tap(`u:${decision.details.id}:v`);
+		check(
+			"small decision full card retains its context and choices",
+			[decisionRequest.question, decisionRequest.context, ...decisionRequest.options].every((detail) =>
+				lastCall("sendMessage").body.text.includes(detail),
+			) && requestOf(decision.details.id).state === "pending",
+		);
+		await tap(`u:${decision.details.id}:o1`);
+		check(
+			"only explicit choice consumes decision permission",
+			requestOf(decision.details.id).state === "approved" && requestOf(decision.details.id).choice === 1,
+		);
+		for (const page of [undefined, 1.5]) {
+			writeFileSync(dashboardPath, JSON.stringify({ ...board, page }));
+			const repairedToast = await tap("ib:0", board.messageId);
+			check(
+				"legacy or invalid board pages recover without losing pending requests",
+				repairedToast?.startsWith("Page 1 of ") &&
+					JSON.parse(readFileSync(dashboardPath, "utf8")).page === 0 &&
+					requestOf(push.id).state === "pending",
+			);
+		}
+		const sessionPath = join(sessionsDir, `${member.id}.json`);
+		const sessionContents = readFileSync(sessionPath, "utf8");
+		unlinkSync(sessionPath);
+		try {
+			const beforeEmpty = called("editMessageText").length;
+			await tap("ib:0", board.messageId);
+			check(
+				"an empty fleet keeps pending requests visible on the board",
+				called("editMessageText")
+					.slice(beforeEmpty)
+					.some(
+						(call) =>
+							call.body.message_id === board.messageId &&
+							call.body.text.includes("No live omp sessions.") &&
+							call.body.text.includes("Approval inbox"),
+					) && requestOf(push.id).state === "pending",
+			);
+		} finally {
+			writeFileSync(sessionPath, sessionContents);
+		}
+		unlinkSync(dashboardPath);
+		const missingBoardToast = await tap("ib:0", standaloneMessage);
+		check(
+			"standalone inbox navigates without a persisted board",
+			missingBoardToast?.startsWith("Page 1 of ") &&
+				called("editMessageText")
+					.findLast((call) => call.body.message_id === standaloneMessage)
+					?.body.text.includes("Approval inbox"),
+		);
+	} finally {
+		api.failMethods = previousFailures;
+		await member.fire("session_shutdown");
+		for (const identifier of identifiers) rmSync(join(requests, `${identifier}.json`), { force: true });
+		writeConfig();
+		clockSkew = fixtureClock;
+	}
+}
+
 heading("approval inbox");
 {
 	const fixtureClock = clockSkew;
@@ -857,9 +1455,13 @@ const pull = JSON.parse(fs.readFileSync(${JSON.stringify(remote)}, "utf8"));
 if (args[0] === "pr" && args[1] === "view") console.log(JSON.stringify({headRefOid:pull.headRefOid,state:pull.state}));
 else if (args[0] === "api" && args[1] === "graphql") {
  const aliases = [...args.join(" ").matchAll(/(w\\d+): repository/g)];
- console.log(JSON.stringify({data:Object.fromEntries(aliases.map(match => [match[1],{pullRequest:pull}]))}));
+ if (pull.queryFailure) { console.log("{}"); process.exit(0); }
+ console.log(JSON.stringify({
+  data:Object.fromEntries(aliases.map(match => [match[1],{pullRequest:pull.gone ? null : pull}])),
+  errors:pull.gone ? aliases.map(match => ({type:"NOT_FOUND",path:[match[1]],message:"No pull request"})) : []
+ }));
 } else if (args[0] === "pr" && args[1] === "merge") {
- if (pull.failMerge) process.exit(1);
+ if (pull.failMerge) { console.error("Merge denied by repository policy"); process.exit(1); }
 } else process.exit(1);
 `;
 		writeFileSync(join(binary, "gh"), script, { mode: 0o755 });
@@ -913,8 +1515,30 @@ else if (args[0] === "api" && args[1] === "graphql") {
 			await tap(proposal.details.id, "l");
 			return proposal.details.id;
 		};
+		const mergeCommands = () =>
+			readFileSync(commands, "utf8")
+				.split("\n")
+				.filter((command) => command.startsWith("pr merge "));
 		const green = await merge();
 		check("merge tap arms the recorded head", requestOf(green).state === "armed");
+		await member.fire("agent_start");
+		await member.tools
+			.get("notify_status")
+			.execute(
+				"merge-wait",
+				{ summary: "Waiting for merge checks.", urgency: "green", effect: "none", remaining: [] },
+				undefined,
+				undefined,
+				member.ctx,
+			);
+		await member.fire("session_stop");
+		await settle(100);
+		check(
+			"merge waits identify the PR whose permission is armed",
+			called("sendMessage").some((call) =>
+				call.body.text.includes("merge approval for https://github.com/owner/repo/pull/7"),
+			),
+		);
 		await member.tools
 			.get("pr_watch")
 			.execute(
@@ -955,6 +1579,100 @@ else if (args[0] === "api" && args[1] === "graphql") {
 		await tick();
 		check("late patch status releases the approved merge", requestOf(missingPatch).state === "done");
 		globalThis.fetch = previousFetch;
+		const checkRun = await merge();
+		const beforeCheckRun = mergeCommands().length;
+		const preservedWatchPath = join(root, "notify-telegram/graph/watches", member.id, "owner+repo+7.json");
+		const preservedWatch = readFileSync(preservedWatchPath, "utf8");
+		const queryFailures = () => member.warns.filter((warning) => warning.m.includes("a pr watch query failed")).length;
+		const beforeQueryFailures = queryFailures();
+		writePull({ queryFailure: true });
+		jump(61000);
+		member.heartbeat();
+		const queryDeadline = performance.now() + 4000;
+		while (queryFailures() === beforeQueryFailures && performance.now() < queryDeadline) await member.pump(20);
+		check(
+			"an unusable watch response preserves merge permission and the last snapshot",
+			queryFailures() === beforeQueryFailures + 1 &&
+				requestOf(checkRun).state === "armed" &&
+				readFileSync(preservedWatchPath, "utf8") === preservedWatch &&
+				mergeCommands().length === beforeCheckRun,
+		);
+		for (const snapshot of [
+			{ isDraft: true },
+			{ mergeable: "UNKNOWN" },
+			{ statusCheckRollup: null },
+			{
+				statusCheckRollup: {
+					commit: { oid: sha },
+					contexts: {
+						pageInfo: { hasNextPage: false },
+						nodes: [{ __typename: "CheckRun", name: "codecov/patch", status: "IN_PROGRESS", conclusion: null }],
+					},
+				},
+			},
+		]) {
+			writePull(snapshot);
+			await tick();
+			check(
+				"an unusable merge verdict retains permission without running merge",
+				requestOf(checkRun).state === "armed" && mergeCommands().length === beforeCheckRun,
+			);
+		}
+		writePull({
+			statusCheckRollup: {
+				commit: { oid: sha },
+				contexts: {
+					pageInfo: { hasNextPage: false },
+					nodes: [{ __typename: "CheckRun", name: "codecov/patch", status: "COMPLETED", conclusion: "SUCCESS" }],
+				},
+			},
+		});
+		await tick();
+		check(
+			"a successful patch CheckRun spends permission once",
+			requestOf(checkRun).state === "done" && mergeCommands().length === beforeCheckRun + 1,
+		);
+		const revokedDuringPoll = await merge();
+		const beforeRevokedPoll = mergeCommands().length;
+		const beforeRevokedFetch = globalThis.fetch;
+		globalThis.fetch = async (url, init) => {
+			if (!String(url).startsWith("https://api.codecov.io/")) return beforeRevokedFetch(url, init);
+			await tool.execute(
+				"retract-during-poll",
+				{ action: "retract", id: revokedDuringPoll },
+				undefined,
+				undefined,
+				member.ctx,
+			);
+			return { ok: true, json: async () => ({}) };
+		};
+		writePull({
+			baseRefOid: "d".repeat(40),
+			statusCheckRollup: {
+				commit: { oid: sha },
+				contexts: {
+					pageInfo: { hasNextPage: false },
+					nodes: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS" }],
+				},
+			},
+		});
+		try {
+			await tick();
+		} finally {
+			globalThis.fetch = beforeRevokedFetch;
+		}
+		check(
+			"retraction during the coverage lookup prevents spending the older permission",
+			requestOf(revokedDuringPoll).state === "retracted" && mergeCommands().length === beforeRevokedPoll,
+		);
+		const gone = await merge();
+		const beforeGone = mergeCommands().length;
+		writePull({ gone: true });
+		await tick();
+		check(
+			"a missing PR retires permission without running merge",
+			requestOf(gone).state === "stale" && mergeCommands().length === beforeGone,
+		);
 		const moved = await merge();
 		writePull({ headRefOid: "c".repeat(40) });
 		await tick();
@@ -1011,7 +1729,10 @@ else if (args[0] === "api" && args[1] === "graphql") {
 		const failed = await merge();
 		writePull({ failMerge: true });
 		await tick();
-		check("merge command failure leaves a retryable request", requestOf(failed).state === "failed");
+		check(
+			"merge command failure preserves its error for retry",
+			requestOf(failed).state === "failed" && requestOf(failed).error === "Merge denied by repository policy",
+		);
 		writePull();
 		await tap(failed, "l");
 		check(
@@ -1022,7 +1743,21 @@ else if (args[0] === "api" && args[1] === "graphql") {
 				.some((button) => button.callback_data === `u:${failed}:c`),
 		);
 		await tick();
-		check("retry rechecks the approved head before merging", requestOf(failed).state === "done");
+		check(
+			"retry rechecks the approved head and clears the previous failure",
+			requestOf(failed).state === "done" && requestOf(failed).error === "",
+		);
+		const failedMoved = await merge();
+		writePull({ failMerge: true });
+		await tick();
+		const beforeMovedRetry = mergeCommands().length;
+		writePull({ headRefOid: "c".repeat(40) });
+		await tap(failedMoved, "l");
+		await tick();
+		check(
+			"a retry cannot merge a replacement head",
+			requestOf(failedMoved).state === "stale" && mergeCommands().length === beforeMovedRetry,
+		);
 		const interrupted = await merge();
 		writeFileSync(
 			join(requests, `${interrupted}.json`),
@@ -1039,11 +1774,83 @@ else if (args[0] === "api" && args[1] === "graphql") {
 		member.heartbeat();
 		await member.pump(150);
 		check("armed merge restores its missing watch", existsSync(restoredWatch));
+		const pairedId = "approval-paired-recovery";
+		const pairedRequest = {
+			...requestOf(restart),
+			id: pairedId,
+			kind: "pr",
+			state: "done",
+			mergeWhenGreen: true,
+			base: "main",
+			branch: "feature",
+			title: "Recover paired permission",
+			body: "Preserve the approved head.",
+			labels: [],
+			currentSha: sha,
+			fork: false,
+			shared: false,
+			template: "",
+			document: false,
+		};
+		writeFileSync(join(requests, `${pairedId}.json`), JSON.stringify(pairedRequest));
+		const invalidPairId = "approval-invalid-pair";
+		writeFileSync(
+			join(requests, `${invalidPairId}.json`),
+			JSON.stringify({ ...pairedRequest, id: invalidPairId, url: "" }),
+		);
+		const beforeRecovery = mergeCommands().length;
+		const recoveryLock = join(requests, "proposals.lock");
+		writeFileSync(recoveryLock, "");
+		utimesSync(recoveryLock, new Date(Date.now()), new Date(Date.now()));
+		try {
+			member.heartbeat();
+			member.heartbeat();
+		} finally {
+			unlinkSync(recoveryLock);
+		}
+		await member.pump(150);
+		const pairedPermission = requestOf(`${pairedId}-merge`);
+		check(
+			"an opened PR recovers separate pending permission without merging",
+			pairedPermission.state === "pending" &&
+				pairedPermission.sha === sha &&
+				pairedPermission.requester === member.id &&
+				mergeCommands().length === beforeRecovery,
+		);
+		check(
+			"an opened PR without a usable URL cannot create merge permission",
+			!existsSync(join(requests, `${invalidPairId}-merge.json`)),
+		);
+		const pairedCards = () =>
+			called("sendMessage").filter((call) =>
+				JSON.stringify(call.body.reply_markup ?? {}).includes(`u:${pairedId}-merge:`),
+			).length;
+		const beforeRepeatedRecovery = pairedCards();
+		check("overlapping recovery publishes only one paired card", beforeRepeatedRecovery === 1);
+		member.heartbeat();
+		await member.pump(150);
+		check(
+			"repeated recovery preserves the paired permission and sends no duplicate card",
+			JSON.stringify(requestOf(`${pairedId}-merge`)) === JSON.stringify(pairedPermission) &&
+				pairedCards() === beforeRepeatedRecovery,
+		);
+		writeFileSync(
+			join(requests, `${restart}.json`),
+			JSON.stringify({ ...requestOf(restart), state: "running", stateAt: Date.now() - 240000, launchPid: deadPid }),
+		);
+		unlinkSync(restoredWatch);
 		rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
 		const replacement = spawn("approval-replacement", "/tmp");
 		await replacement.fire("session_start");
+		replacement.heartbeat();
+		await replacement.pump(150);
 		await tick(replacement);
-		check("a replacement poller resumes armed merge permission", requestOf(restart).state === "done");
+		check(
+			"a replacement poller restores the watch and resumes interrupted merge permission",
+			requestOf(restart).state === "done" &&
+				requestOf(`${pairedId}-merge`).state === "pending" &&
+				mergeCommands().length === beforeRecovery + 1,
+		);
 		await replacement.fire("session_shutdown");
 		process.env.PATH = previousPath;
 		for (const file of readdirSync(requests).filter((file) => file.endsWith(".json"))) {
@@ -1164,6 +1971,7 @@ heading("quiet conductor");
 			} else {
 				await conductor.fire("agent_end", { awaitingAsyncWork: true });
 				await settle(100);
+				if (!question) await conductor.fire("tool_result", { toolName: "wait", input: {}, content: [] });
 			}
 			const beforeTrigger = called("sendMessage").length;
 			await conductor.fire("agent_start");
@@ -1221,11 +2029,50 @@ heading("quiet conductor");
 	await conductor.fire("agent_start");
 	await status(false, "red");
 	check("red conductor job status reaches Telegram", called("sendMessage").length > beforeRed);
+	await conductor.fire("input", { source: "terminal" });
+	await conductor.fire("agent_start");
+	const fingerprintPath = join(root, "notify-telegram/conductor-status", `${conductor.id}.json`);
+	rmSync(fingerprintPath, { force: true });
+	const conductorChoice = await conductor.tools.get("notify_status").execute(
+		"conductor-choice",
+		{
+			summary: "Choose the review order.",
+			urgency: "orange",
+			question: "Which review should run next?",
+			options: [
+				{ label: "Parser", description: "Agent reviews parser changes." },
+				{ label: "Coverage", description: "Agent reviews coverage changes." },
+			],
+			remaining: [],
+		},
+		undefined,
+		undefined,
+		conductor.ctx,
+	);
+	check("conductor records the selectable question", !conductorChoice.isError);
+	await conductor.fire("session_stop");
+	await settle(100);
+	check(
+		"a delivered conductor choice records the waiting fingerprint",
+		record(conductor.id).standing?.messageId > 0 &&
+			existsSync(fingerprintPath) &&
+			typeof JSON.parse(readFileSync(fingerprintPath, "utf8")) === "string",
+	);
 	const nightMember = spawn("night-member", "/tmp");
 	await nightMember.fire("session_start");
 	const taskPath = join(tasks, "quiet.json");
 	const task = JSON.parse(readFileSync(taskPath, "utf8"));
-	writeFileSync(taskPath, JSON.stringify({ ...task, members: [{ session: nightMember.id, joinedAt: Date.now() }] }));
+	writeFileSync(
+		taskPath,
+		JSON.stringify({
+			...task,
+			members: [
+				{ session: conductor.id, joinedAt: Date.now() },
+				{ session: nightMember.id, joinedAt: Date.now() },
+				{ session: nightMember.id, joinedAt: Date.now() },
+			],
+		}),
+	);
 	const evening = new Date(Date.now());
 	evening.setHours(23, 0, 0, 0);
 	jump(evening.getTime() - Date.now());
@@ -1236,7 +2083,11 @@ heading("quiet conductor");
 		.get("approval")
 		.execute("night-list", { action: "list" }, undefined, undefined, conductor.ctx);
 	check("the learned offline hour exposes the night batch", inbox.content[0].text.includes("Night batch available"));
-	const nightCardsBefore = called("sendMessage").filter((call) => call.body.text.includes("Approval inbox")).length;
+	const inboxCalls = () =>
+		called("sendMessage").filter(
+			(call) => call.body.text.includes("Approval inbox") && !call.body.text.includes("Fleet"),
+		);
+	const nightCardsBefore = inboxCalls().length;
 	api.queued.push({
 		update_id: 430001,
 		message: { message_id: 430001, chat: { id: CHAT }, from: { id: CHAT }, text: "/night" },
@@ -1250,9 +2101,13 @@ heading("quiet conductor");
 			session.customs.some((entry) => entry.message.content.includes("overnight batch")),
 		),
 	);
+	check("night card waits for the led members", inboxCalls().length === nightCardsBefore);
+	const batchPath = join(root, "notify-telegram/night.json");
+	const readBatch = () => JSON.parse(readFileSync(batchPath, "utf8"));
 	check(
-		"night card waits for the led members",
-		called("sendMessage").filter((call) => call.body.text.includes("Approval inbox")).length === nightCardsBefore,
+		"night batch deduplicates conductor and member sessions",
+		JSON.stringify(readBatch().sessions) === JSON.stringify([conductor.id, nightMember.id]) &&
+			conductor.customs.filter((entry) => entry.message.content.includes("overnight batch")).length === 1,
 	);
 	await conductor.fire("agent_start");
 	await status();
@@ -1300,17 +2155,147 @@ heading("quiet conductor");
 			(call) => call.body.callback_query_id === "night-button" && call.body.text === "Overnight requests sent.",
 		),
 	);
-	const timeoutCards = called("sendMessage").filter((call) => call.body.text.includes("Approval inbox")).length;
+	const timeoutCards = inboxCalls().length;
 	jump(15 * 60_000 + 1);
 	conductor.heartbeat();
 	nightMember.heartbeat();
 	await conductor.pump(150);
 	await nightMember.pump(150);
+	check("night collection deadline releases the card without member turns", inboxCalls().length === timeoutCards + 1);
+	const waitForBatch = async (label, predicate) => {
+		const deadline = performance.now() + 4000;
+		while (!predicate() && performance.now() < deadline) {
+			conductor.heartbeat();
+			await conductor.pump(20);
+		}
+		check(label, predicate());
+	};
+	const writeBatch = (id, fields = {}) => {
+		const batch = {
+			id,
+			at: Date.now(),
+			sessions: [],
+			state: "waiting",
+			sender: 0,
+			sendingAt: 0,
+			...fields,
+		};
+		writeFileSync(batchPath, JSON.stringify(batch));
+		return batch;
+	};
+	const liveClaim = writeBatch("live-sender", {
+		state: "sending",
+		sender: process.pid,
+		sendingAt: Number(process.hrtime.bigint() / 1_000_000n),
+	});
+	const claimedCards = inboxCalls().length;
+	api.queued.push({
+		update_id: 430003,
+		message: { message_id: 430003, chat: { id: CHAT }, from: { id: CHAT }, text: "/night" },
+	});
+	await conductor.pump(100);
+	await nightMember.pump(100);
 	check(
-		"night collection deadline releases the card without member turns",
-		called("sendMessage").filter((call) => call.body.text.includes("Approval inbox")).length === timeoutCards + 1,
+		"night command preserves a live sending claim",
+		JSON.stringify(readBatch()) === JSON.stringify(liveClaim) && inboxCalls().length === claimedCards,
 	);
+	jump(45_001);
+	conductor.heartbeat();
+	nightMember.heartbeat();
+	await waitForBatch("expired sender completes its batch", () => readBatch().state === "sent");
+	await conductor.pump(30);
+	check("expired sender sends one inbox", inboxCalls().length === claimedCards + 1);
+	const deadClaim = writeBatch("dead-sender", {
+		state: "sending",
+		sender: 2147483647,
+		sendingAt: Number(process.hrtime.bigint() / 1_000_000n),
+	});
+	const recoveredCards = inboxCalls().length;
+	await waitForBatch("dead sender completes without claim expiry", () => readBatch().state === "sent");
+	check(
+		"dead sender recovery preserves the batch and sends one inbox",
+		readBatch().id === deadClaim.id && readBatch().sender === process.pid && inboxCalls().length === recoveredCards + 1,
+	);
+	const originalNightFetch = globalThis.fetch;
+	let failedNightSends = 0;
+	globalThis.fetch = async (url, init) => {
+		if (String(url).endsWith("/sendMessage") && JSON.parse(init.body).text.includes("Approval inbox")) {
+			failedNightSends += 1;
+			return { ok: false, status: 400, json: async () => ({ ok: false, description: "night send refused" }) };
+		}
+		return originalNightFetch(url, init);
+	};
+	try {
+		writeBatch("retry-night");
+		const retryCards = inboxCalls().length;
+		await waitForBatch(
+			"failed night send leaves a retryable batch",
+			() => failedNightSends > 0 && readBatch().state === "waiting",
+		);
+		check("failed night send publishes no inbox", inboxCalls().length === retryCards);
+		globalThis.fetch = originalNightFetch;
+		await waitForBatch("night retry marks its batch sent", () => readBatch().state === "sent");
+		conductor.heartbeat();
+		await conductor.pump(30);
+		check(
+			"night retry publishes exactly one inbox",
+			readBatch().id === "retry-night" && inboxCalls().length === retryCards + 1,
+		);
+		for (const change of ["replace", "delete", "state", "claim"]) {
+			let releaseSend;
+			let sending = false;
+			const sendGate = new Promise((resolve) => {
+				releaseSend = resolve;
+			});
+			globalThis.fetch = async (url, init) => {
+				if (String(url).endsWith("/sendMessage") && JSON.parse(init.body).text.includes("Approval inbox")) {
+					sending = true;
+					await sendGate;
+				}
+				return originalNightFetch(url, init);
+			};
+			writeBatch(`race-${change}`);
+			const raceCards = inboxCalls().length;
+			try {
+				await waitForBatch(`night ${change} race reaches the send`, () => sending);
+				const sendingBatch = readBatch();
+				check(`night ${change} race persists its sending claim`, sendingBatch.state === "sending");
+				let replacement;
+				if (change === "delete") rmSync(batchPath);
+				else {
+					replacement = {
+						...sendingBatch,
+						...(change === "replace" ? { id: "replacement-night" } : {}),
+						...(change === "state" ? { state: "sent" } : {}),
+						...(change === "claim" ? { sendingAt: sendingBatch.sendingAt + 1 } : {}),
+					};
+					writeFileSync(batchPath, JSON.stringify(replacement));
+				}
+				releaseSend();
+				const deadline = performance.now() + 4000;
+				while (inboxCalls().length === raceCards && performance.now() < deadline) await settle(10);
+				await settle(30);
+				check(
+					`night ${change} race leaves concurrent state intact`,
+					change === "delete" ? !existsSync(batchPath) : JSON.stringify(readBatch()) === JSON.stringify(replacement),
+				);
+				check(`night ${change} race publishes exactly one inbox`, inboxCalls().length === raceCards + 1);
+			} finally {
+				releaseSend();
+				globalThis.fetch = originalNightFetch;
+			}
+		}
+	} finally {
+		globalThis.fetch = originalNightFetch;
+	}
 	rmSync(join(root, "notify-telegram/night.json"), { force: true });
+	const deletedBatchCards = inboxCalls().length;
+	conductor.heartbeat();
+	await conductor.pump(30);
+	check(
+		"deleted night batch stays absent without publishing",
+		!existsSync(batchPath) && inboxCalls().length === deletedBatchCards,
+	);
 	rmSync(join(root, "notify-telegram/night-turns"), { recursive: true, force: true });
 	const finding = {
 		id: "board-finding",
@@ -14020,6 +15005,8 @@ heading("coverage_check");
 	git("init", "--initial-branch=main", directory);
 	git("-C", directory, "config", "user.email", "test@example.com");
 	git("-C", directory, "config", "user.name", "Test");
+	git("-C", directory, "commit", "--allow-empty", "-m", "Ancestor");
+	const ancestor = git("-C", directory, "rev-parse", "HEAD");
 	writeFileSync(join(directory, ".gitignore"), "target/\ncoverage/\n");
 	writeFileSync(join(directory, "Cargo.toml"), '[package]\nname = "fixture"\nversion = "0.1.0"\n');
 	writeFileSync(join(directory, "lib.rs"), "base\n");
@@ -14038,6 +15025,7 @@ heading("coverage_check");
 	const binary = join(root, "coverage-bin");
 	mkdirSync(binary);
 	const commandLog = join(root, "coverage-command.json");
+	const githubResponse = join(root, "coverage-github-response");
 	writeFileSync(
 		join(binary, "cargo"),
 		`#!/usr/bin/env node
@@ -14057,12 +15045,12 @@ fs.writeFileSync(args[args.indexOf("--output-path") + 1], "SF:" + process.cwd() 
 const args = process.argv.slice(2);
 const send = value => console.log(JSON.stringify(value));
 if (args[0] === "api" && args[1].includes("/compare/")) send({ merge_base_commit: { sha: ${JSON.stringify(base)} } });
-else if (args[0] === "api" && args[1].includes("/commits/")) send({ parents: [] });
+else if (args[0] === "api" && args[1].includes("/commits/")) send({ parents: args[1].endsWith(${JSON.stringify(base)}) ? [{ sha: ${JSON.stringify(ancestor)} }] : [] });
 else if (args[0] === "api" && args[1].includes("/branches/")) send({ commit: { sha: require("node:child_process").execFileSync("git", ["-C", ${JSON.stringify(directory)}, "rev-parse", "HEAD"], { encoding: "utf8" }).trim() } });
 else if (args[0] === "api" && args[1].includes("/forks")) send([[{ full_name: "fork/renamed", owner: { login: "fork" } }]]);
 else if (args[0] === "api" && args[1].startsWith("repos/ACCOUNT/UPSTREAM/contents")) send([]);
-else if (args[0] === "api" && args[1].startsWith("repos/fork/renamed/contents/package.json")) send({ encoding: "base64", content: Buffer.from('{"scripts":{"coverage":"fixture"}}').toString("base64") });
-else if (args[0] === "api" && args[1].startsWith("repos/fork/renamed/contents?")) send([{ name: "package.json", type: "file" }]);
+else if (args[0] === "api" && args[1].startsWith("repos/fork/renamed/contents/package.json")) send({ encoding: require("node:fs").existsSync(${JSON.stringify(githubResponse)}) ? "utf8" : "base64", content: Buffer.from('{"scripts":{"coverage":"fixture"}}').toString("base64") });
+else if (args[0] === "api" && args[1].startsWith("repos/fork/renamed/contents?")) send(require("node:fs").existsSync(${JSON.stringify(githubResponse)}) && require("node:fs").readFileSync(${JSON.stringify(githubResponse)}, "utf8") === "contents" ? { message: "Unavailable" } : [{ name: "package.json", type: "file" }]);
 else if (args[0] === "api" && args[1].includes("/contents") && !args[1].includes(".github")) send(args[1].includes("unsupported") ? [] : [{ name: "Cargo.toml", type: "file" }]);
 else if (args[0] === "api" && args[1].includes("/contents")) send([]);
 else if (args[0] === "api" && args[1].startsWith("repos/")) send({ fork: false, default_branch: "main" });
@@ -14105,6 +15093,24 @@ else process.exit(2);
 		);
 		check("coverage_check registers", requester.tools.has("coverage_check"));
 		if (requester.tools.has("coverage_check")) {
+			for (const [parameters, message] of [
+				[{ worktree: "." }, "absolute"],
+				[{ worktree: directory, remote: "bad/remote" }, "configured"],
+				[{ worktree: directory, remote: "-origin" }, "configured"],
+				[{ worktree: directory, base: "--all" }, "valid `base`"],
+			]) {
+				const refused = await invoke("coverage_check", parameters);
+				check(
+					`invalid coverage input refuses execution (${JSON.stringify(parameters)})`,
+					refused.isError && refused.content[0].text.includes(message) && !existsSync(commandLog),
+				);
+			}
+			git("-C", directory, "remote", "add", "local", bare);
+			const localRemote = await invoke("coverage_check", { worktree: directory, remote: "local" });
+			check(
+				"local remote refuses coverage without running cargo",
+				localRemote.isError && localRemote.content[0].text.includes("GitHub remote") && !existsSync(commandLog),
+			);
 			writeFileSync(join(directory, "dirty"), "changed");
 			const dirty = await invoke("coverage_check", { worktree: directory });
 			check("dirty worktree refuses coverage without running cargo", dirty.isError && !existsSync(commandLog));
@@ -14120,6 +15126,19 @@ else process.exit(2);
 				changed.isError && !existsSync(join(root, "notify-telegram/coverage/account/coverage", `${sha}.json`)),
 			);
 			unlinkSync(join(directory, "dirty"));
+			mkdirSync(join(directory, "codecov.yml"));
+			writeFileSync(join(directory, "codecov.yml", "invalid"), "directory");
+			git("-C", directory, "add", ".");
+			git("-C", directory, "commit", "-m", "Unreadable coverage configuration");
+			const invalidYamlSha = git("-C", directory, "rev-parse", "HEAD");
+			const unreadableYaml = await invoke("coverage_check", { worktree: directory });
+			check(
+				"unreadable coverage configuration refuses an estimate",
+				unreadableYaml.isError &&
+					unreadableYaml.content[0].text.includes("EISDIR") &&
+					!existsSync(join(root, "notify-telegram/coverage/account/coverage", `${invalidYamlSha}.json`)),
+			);
+			git("-C", directory, "reset", "--hard", sha);
 			const result = await invoke("coverage_check", { worktree: directory, args: ["--lib"] });
 			check(
 				"coverage tool records an estimate below target",
@@ -14137,13 +15156,23 @@ else process.exit(2);
 					command.args.includes("--release") &&
 					command.args.at(-1) === "--lib",
 			);
+			globalThis.fetch = async (url, init) =>
+				String(url).startsWith("https://api.codecov.io/")
+					? String(url).endsWith(`/commits/${ancestor}`)
+						? { ok: true, json: async () => ({ totals: { coverage: 95 } }) }
+						: { ok: false }
+					: previousFetch(url, init);
 			const proposedPush = await invoke("notify_push", push);
 			check(
-				"below-target push is proposed with its gap",
+				"push uses an ancestor report when its default branch has none",
 				!proposedPush.isError &&
 					lastCall("sendMessage").body.text.includes("gap 45.00") &&
 					lastCall("sendMessage").body.text.includes("1 uncovered changed lines"),
 			);
+			globalThis.fetch = async (url, init) =>
+				String(url).startsWith("https://api.codecov.io/")
+					? { ok: true, json: async () => ({ totals: { coverage: 95 } }) }
+					: previousFetch(url, init);
 			const proposedPr = await invoke("notify_pr", pull);
 			check(
 				"below-target PR is proposed with its estimate",
@@ -14254,6 +15283,23 @@ fs.writeFileSync("coverage/lcov.info", "SF:lib.rs\\nDA:2,1\\nDA:3,0\\nend_of_rec
 `,
 				{ mode: 0o755 },
 			);
+			for (const [response, message] of [
+				["contents", "repository contents"],
+				["manifest", "package manifest"],
+			]) {
+				writeFileSync(githubResponse, response);
+				const malformed = await invoke("notify_pr", { ...pull, repo: "account/upstream", head: "fork:feature" });
+				check(
+					`malformed GitHub ${response} refuses a PR proposal`,
+					malformed.isError && malformed.content[0].text.includes(message),
+				);
+			}
+			unlinkSync(githubResponse);
+			const missingNodePush = await invoke("notify_push", { ...push, remote: "upstream" });
+			check(
+				"package coverage runner requires a push estimate",
+				missingNodePush.isError && missingNodePush.content[0].text.includes("coverage_check"),
+			);
 			const missingNode = await invoke("notify_pr", { ...pull, repo: "account/upstream", head: "fork:feature" });
 			check(
 				"package coverage runner in the fork requires a target repository result",
@@ -14272,9 +15318,41 @@ fs.writeFileSync("coverage/lcov.info", "SF:lib.rs\\nDA:2,1\\nDA:3,0\\nend_of_rec
 					nodeResult.details?.patch === 50 &&
 					nodeCommand.args.join(" ") === "run coverage -- --fixture",
 			);
+			for (const arguments_ of [undefined, []]) {
+				const withoutArguments = await invoke("coverage_check", {
+					worktree: directory,
+					remote: "upstream",
+					args: arguments_,
+				});
+				const withoutArgumentsCommand = JSON.parse(readFileSync(commandLog, "utf8"));
+				check(
+					`package coverage without ${arguments_ ? "nonempty" : "supplied"} arguments omits the separator`,
+					!withoutArguments.isError &&
+						withoutArguments.details?.patch === 50 &&
+						withoutArgumentsCommand.args.join(" ") === "run coverage",
+				);
+			}
+			unlinkSync(commandLog);
+			setPressure({ cpu: 90 });
+			try {
+				const queued = await invoke("coverage_check", { worktree: directory, remote: "upstream" });
+				check(
+					"resource pressure queues coverage without executing npm",
+					queued.isError && queued.content[0].text.includes("Queued as resource lease") && !existsSync(commandLog),
+				);
+			} finally {
+				setPressure();
+			}
 			unlinkSync(join(directory, "package.json"));
 			git("-C", directory, "add", ".");
 			git("-C", directory, "commit", "-m", "Unsupported coverage runner");
+			const unsupportedCheck = await invoke("coverage_check", { worktree: directory });
+			check(
+				"unsupported coverage repository refuses execution",
+				unsupportedCheck.isError &&
+					unsupportedCheck.content[0].text.includes("no supported coverage runner") &&
+					!existsSync(commandLog),
+			);
 			const unsupportedPush = await invoke("notify_push", { ...push, remote: "upstream" });
 			check(
 				"unsupported coverage repository can propose and explains applicability",
