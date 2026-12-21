@@ -772,7 +772,7 @@ const verifiedFields = [
 	"mergeable",
 	"reviews(last: 50) { nodes { id author { login } state body submittedAt } }",
 	"comments(last: 50) { nodes { id author { login } authorAssociation body url createdAt viewerDidAuthor } }",
-	"statusCheckRollup { commit { oid } contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
+	"statusCheckRollup { commit { oid } contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
 	"baseRepository { nameWithOwner defaultBranchRef { name } }",
 ].join("\n");
 check(
@@ -866,6 +866,14 @@ const response = () => ({
 		},
 	},
 });
+for (const hasNextPage of [false, true, undefined]) {
+	const answer = response();
+	if (hasNextPage !== undefined) answer.data.w0.pullRequest.statusCheckRollup.contexts.pageInfo = { hasNextPage };
+	check(
+		`check pagination remains ${String(hasNextPage)}`,
+		parseWatchQuery(answer, ["w0"]).get("w0").data.checksHaveNextPage === hasNextPage,
+	);
+}
 const parsed = parseWatchQuery(response(), ["w0", "w1"]);
 check(
 	"the batch parses with each pull request's submitted reviews and checks",
