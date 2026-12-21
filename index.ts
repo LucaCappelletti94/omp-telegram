@@ -37,6 +37,10 @@ import {
 	inboxTap,
 	nightHour,
 	nightWindow,
+	sendConductorStatus,
+	type TurnTrigger,
+	waitingFingerprint,
+	waitingItems,
 } from "./approval.ts";
 import {
 	computePatchCoverage,
@@ -3626,6 +3630,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	let pendingAsk: PendingAsk | null = null;
 	let unsubscribeInput: (() => void) | null = null;
 	let turnSummary: TurnStatus | null = null;
+	let turnTrigger: TurnTrigger = "user";
+	let queuedTrigger: TurnTrigger | null = null;
 	let standingSeq = 0;
 	let standingQuestion: StandingQuestion | null = null;
 	let closeOfferMessageId: number | null = null;
@@ -5824,10 +5830,70 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		});
 	}
 
+	/** Computes the fleet's unresolved asks, approvals, merge opportunities and red statuses. */
+	function liveWaitingFingerprint(): string {
+		const records = allRecords();
+		const requests = allRequests();
+		const watches: { id: string; label: string; green: boolean; mergeable: boolean; armed: boolean }[] = [];
+		for (const session of listSessionDirs(WATCH_DIR)) {
+			for (const entry of listJson(join(WATCH_DIR, session))) {
+				const watch = prWatchOf(readJsonFile(join(WATCH_DIR, session, entry)));
+				if (watch === null || watch.ended) continue;
+				const identity = `${watch.owner}/${watch.name}/${watch.number}`;
+				const readiness = readJsonFile(
+					join(STATE_DIR, "merge-readiness", `${prWatchName(watch.owner, watch.name, watch.number)}.json`),
+				) as { head?: string; mergeable?: boolean; green?: boolean } | null;
+				watches.push({
+					id: identity,
+					label: `${watch.url} is green and mergeable`,
+					green: readiness?.green === true,
+					mergeable: readiness?.head === watch.head && readiness.mergeable === true,
+					armed: requests.some(
+						(request) =>
+							isApproval(request) &&
+							request.kind === "merge" &&
+							["armed", "running"].includes(request.state) &&
+							request.owner === watch.owner &&
+							request.name === watch.name &&
+							request.number === watch.number,
+					),
+				});
+			}
+		}
+		const items = waitingItems({
+			asks: records.flatMap(({ id, record }) =>
+				[record.question, record.replyQuestion, record.standing?.messageId]
+					.filter((message): message is number => typeof message === "number")
+					.map((message) => ({ id: `${id}-${message}`, label: `${badgeOf(record)} has an open question` })),
+			),
+			approvals: requests.map((request) => ({
+				id: request.id,
+				state: request.state,
+				label: `${titleOf(request.requester)} · ${request.kind}`,
+			})),
+			prs: watches,
+			statuses: records.map(({ id, record }) => ({
+				id: `${id}-${record.pinned}`,
+				label: `${badgeOf(record)} · ${record.summary}`,
+				red: record.pinned !== null,
+				answered: record.pinned === null,
+			})),
+		});
+		const fingerprint = waitingFingerprint(items);
+		writePrivateJson(STATE_DIR, "waiting-list.json", { items, fingerprint });
+		return fingerprint;
+	}
+
 	/** Renders the pinned fleet board without clock-dependent text. */
 	function dashboardReport(): DashboardContent {
+		liveWaitingFingerprint();
+		const waiting = readJsonFile(join(STATE_DIR, "waiting-list.json")) as { items: { id: string; label?: string }[] };
+		const waitingLines = [
+			...new Set(waiting.items.filter((item) => !item.id.startsWith("approval:")).map((item) => item.label ?? item.id)),
+		];
 		const live = liveByFocus();
 		const inbox = approvalInbox();
+		if (waitingLines.length > 0) inbox.text += `\n\n**Waiting on Luca**\n${waitingLines.join("\n")}`;
 		if (live.length === 0)
 			return { text: fitToTelegram(`${inbox.text}\n\n\u{1F39B} No live omp sessions.`, ""), inbox };
 		const lines = live.map(({ record }) => {
@@ -5843,8 +5909,18 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		});
 		// Fitted here rather than at the send, so the text compared, recorded and sent are one
 		// string: a board past the limit would otherwise differ every tick and never stop editing.
+		const findings = listTasks(TASKS_DIR)
+			.filter((task) => task.state === "live")
+			.flatMap((task) =>
+				task.findings
+					.filter((finding) => finding.state === "told")
+					.map((finding) => `${task.slug} · ${finding.kind} · ${clip(finding.text.replace(/\s+/gu, " "), 160)}`),
+			);
 		return {
-			text: fitToTelegram(`${inbox.text}\n\n\u{1F39B} Fleet\n${lines.join("\n")}`, ""),
+			text: fitToTelegram(
+				`${inbox.text}\n\n\u{1F39B} Fleet\n${lines.join("\n")}${findings.length ? `\n${findings.join("\n")}` : ""}`,
+				"",
+			),
 			inbox,
 		};
 	}
@@ -8575,6 +8651,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					deliverAgentMessage(message);
 					continue;
 				}
+				if (entry.kind === "text" || entry.kind === "file" || entry.kind === "redo" || entry.kind === "callback") {
+					queuedTrigger = "user";
+					turnTrigger = "user";
+				}
 				if (entry.kind !== "redo") rmSync(processing, { force: true });
 				// New work voids the close offer, so a tap queued behind it cannot close a session about to start a turn.
 				if (
@@ -9536,6 +9616,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	/** Another session wrote this, so it answers no question and fires no `input`. */
 	function deliverAgentMessage(message: AgentMessage): void {
+		if (!turnActive && queuedTrigger !== "user") queuedTrigger = "agent";
 		chainHop = Math.max(chainHop ?? 0, message.hop);
 		pi.sendMessage(
 			{
@@ -9685,6 +9766,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		if (pendingWaits().length > 0) return;
 		const ended = parkedWaits;
 		parkedWaits = [];
+		if (!turnActive && queuedTrigger === null) queuedTrigger = "automatic";
 		pi.sendMessage(
 			{
 				customType: DEPENDENCY_MESSAGE_TYPE,
@@ -9804,6 +9886,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (item.kind === "launch") {
 				const request = readRequest(item.requestId);
 				const delivery = request !== null && isApproval(request) ? wake : news;
+				if (delivery.triggerTurn && !turnActive && queuedTrigger === null) queuedTrigger = "automatic";
 				pi.sendMessage(
 					{ customType: DEPENDENCY_MESSAGE_TYPE, content: launchText(item), display: true, details: item },
 					delivery,
@@ -9814,6 +9897,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (item.kind === "lease") {
 				const reserveMs = config.leases.reserveMs;
 				if (Date.now() - item.at > reserveMs) continue;
+				if (!turnActive && queuedTrigger === null) queuedTrigger = "automatic";
 				pi.sendMessage(
 					{
 						customType: DEPENDENCY_MESSAGE_TYPE,
@@ -9832,6 +9916,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// A PR-watch event is a status update, so it is written by no one and answers to no one. The watcher acts on
 			// every one of them, a green check included, so each starts a turn.
 			if (item.kind === "pr") {
+				if (!turnActive && queuedTrigger === null) queuedTrigger = "automatic";
 				pi.sendMessage(
 					{ customType: DEPENDENCY_MESSAGE_TYPE, content: prText(item), display: true, details: item },
 					wake,
@@ -9840,6 +9925,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			}
 			// A subscription is the session's own wait, so its one report starts a turn.
 			if (item.kind === "release" || item.kind === "opened") {
+				if (!turnActive && queuedTrigger === null) queuedTrigger = "automatic";
 				pi.sendMessage(
 					{ customType: DEPENDENCY_MESSAGE_TYPE, content: subscriptionText(item), display: true, details: item },
 					wake,
@@ -9849,6 +9935,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// An upstream parent waits for its child's fix to end, so the push and the opened pull request on the way
 			// are news to it. A waits-on dependent acts on every outcome.
 			const progress = item.edge === "upstream" && (item.outcome === "pushed" || item.outcome === "pr-opened");
+			if ((!progress || news.triggerTurn) && !turnActive && queuedTrigger === null) queuedTrigger = "automatic";
 			pi.sendMessage(
 				{ customType: DEPENDENCY_MESSAGE_TYPE, content: outcomeText(item), display: true, details: item },
 				progress ? news : wake,
@@ -9872,6 +9959,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		groups.sort((x, y) => Number(x.about !== "") - Number(y.about !== "") || focus(x.about, y.about));
 		for (const { about, group } of groups) {
 			const { task } = group[0] as (typeof leads)[number];
+			if (!turnActive && queuedTrigger === null) queuedTrigger = "automatic";
 			pi.sendMessage(
 				{
 					customType: DEPENDENCY_MESSAGE_TYPE,
@@ -10549,6 +10637,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					? `The user settled the subject ${subject} as ${prior}, so it is not raised again. Name a new subject if the situation changed.`
 					: `The subject ${subject} is already raised and its card is open.`,
 			);
+		}
+		if (finding.state === "told" && kind !== "completed") {
+			const from = { session: sessionId, emoji: badgeEmoji, label: taskName(ctx), cwd: ctx.cwd, tag: sessionTag };
+			sendAsConductor(from, sessions, suggested);
+			return {
+				content: [
+					{ type: "text", text: `Recorded finding ${finding.id} and sent the suggested message to the sessions.` },
+				],
+				details: { raised: true, finding: finding.id },
+			};
 		}
 		const body = [
 			`**${kind}** in the task **${conducted.name}**, about:`,
@@ -12528,6 +12626,21 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			verdictOf(data) === "green" &&
 			!patchGreen &&
 			(await readCoverageTarget(`${watch.owner}/${watch.name}`.toLowerCase(), data.baseOid)).reported;
+		if (data !== null)
+			writePrivateJson(
+				join(STATE_DIR, "merge-readiness"),
+				`${prWatchName(watch.owner, watch.name, watch.number)}.json`,
+				{
+					head: data.headRefOid,
+					mergeable: data.mergeable === "MERGEABLE",
+					green:
+						data.state === "OPEN" &&
+						!data.isDraft &&
+						verdictOf(data) === "green" &&
+						data.checksHaveNextPage === false &&
+						!coveragePending,
+				},
+			);
 		for (const request of requests) {
 			if (
 				!isApproval(request) ||
@@ -17770,6 +17883,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	pi.on("input", async (event, ctx) => {
+		queuedTrigger = "user";
+		turnTrigger = "user";
 		// What the user typed at the terminal is what the turn answers now, and it has no Telegram message.
 		if (event.source !== "extension") answering = null;
 		clearPaneState();
@@ -17787,6 +17902,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		clearPaneState();
 		parkedWaits = [];
 		if (sessionCtx !== null) await followSession(ctx);
+		turnTrigger = queuedTrigger ?? (waitingOnJob ? "job" : "user");
+		queuedTrigger = null;
+		writePrivateJson(join(STATE_DIR, "turn-triggers"), `${sessionId}.json`, { trigger: turnTrigger, at: Date.now() });
 		turnActive = true;
 		waitingOnJob = false;
 		statusBlockUsed = false;
@@ -17994,6 +18112,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	 * for a branch whose push printed GitHub's link to open it.
 	 */
 	pi.on("tool_result", async (event) => {
+		if (!turnActive && waitingOnJob && queuedTrigger === null) queuedTrigger = "job";
 		if (config === null || event.toolName !== "bash") return undefined;
 		const output = event.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
 		const command = String(event.input.command);
@@ -18208,6 +18327,34 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		const quiet = Date.now() - lastLocalInput < config.quietSeconds * 1000;
+		const conducts = listTasks(TASKS_DIR).some((task) => task.conductor === sessionId && task.state === "live");
+		const fingerprint = conducts ? liveWaitingFingerprint() : null;
+		const sentFingerprint = conducts ? readJsonFile(join(STATE_DIR, "conductor-status", `${sessionId}.json`)) : null;
+		if (
+			conducts &&
+			turnSummary !== null &&
+			!sendConductorStatus(
+				turnTrigger,
+				fingerprint !== sentFingerprint,
+				turnSummary.urgency === "red" || turnSummary.question !== undefined || turnSummary.options !== undefined,
+			)
+		) {
+			lastSummary = clip(turnSummary.text.split("\n")[0]?.trim() ?? "", STATUS_SUMMARY_MAX);
+			lastSummaryAt = Date.now();
+			writePrivateJson(join(STATE_DIR, "conductor-turns"), `${sessionId}.json`, {
+				...turnSummary,
+				trigger: turnTrigger,
+				fingerprint,
+				at: lastSummaryAt,
+			});
+			const state = endTurnPaneState(turnSummary.urgency, false, open, waitsOnJob, waits.length > 0);
+			setPaneState(state);
+			park(state, waits);
+			turnSummary = null;
+			answering = null;
+			writeSessionRecord(ctx);
+			return;
+		}
 
 		if (turnSummary !== null) {
 			const replyThread = takeThread();
@@ -18280,6 +18427,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				).then((sent) => {
 					sendEnded();
 					const messageId = isTelegramMessageId(sent?.message_id) ? sent.message_id : null;
+					if (messageId !== null && fingerprint !== null)
+						writePrivateJson(join(STATE_DIR, "conductor-status"), `${sessionId}.json`, fingerprint);
 					if (offersClose) {
 						if (closeGeneration === closeOfferGeneration && !turnActive && !closing) {
 							closeOfferMessageId = messageId;
@@ -18307,15 +18456,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			}
 			detachTurnEnd(
 				() =>
-					sendStandingQuestion(
-						ctx,
-						heads[recorded.urgency],
-						recorded,
-						quiet,
-						pinGeneration,
-						replyThread,
-						usageFooter(),
-					).finally(sendEnded),
+					sendStandingQuestion(ctx, heads[recorded.urgency], recorded, quiet, pinGeneration, replyThread, usageFooter())
+						.then(() => {
+							if (
+								standingQuestion?.messageId !== null &&
+								standingQuestion?.messageId !== undefined &&
+								fingerprint !== null
+							)
+								writePrivateJson(join(STATE_DIR, "conductor-status"), `${sessionId}.json`, fingerprint);
+						})
+						.finally(sendEnded),
 				"turn-end question",
 			);
 			return;
