@@ -26,7 +26,18 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { type ApprovalEvent, type ApprovalKind, type ApprovalState, approvalTransition } from "./approval.ts";
+import {
+	type ApprovalEvent,
+	type ApprovalKind,
+	type ApprovalState,
+	approvalTransition,
+	INBOX_PAGE_BUDGET,
+	inboxLine,
+	inboxPage,
+	inboxTap,
+	nightHour,
+	nightWindow,
+} from "./approval.ts";
 import {
 	computePatchCoverage,
 	coverageLine,
@@ -202,6 +213,7 @@ const BOT_COMMANDS = [
 	{ command: "deps", description: "Draw the dependencies between sessions" },
 	{ command: "resume", description: "Resume an ended session that has updates waiting" },
 	{ command: "conduct", description: "Open or resume the conductor of a task" },
+	{ command: "night", description: "Request overnight conditional approvals from every task" },
 	{ command: "shutdown", description: "Wind sessions down for power off, optionally with a duration" },
 	{ command: "reboot", description: "Wind sessions down for reboot, optionally with a duration" },
 ];
@@ -1546,7 +1558,7 @@ interface ApprovalRequest extends RequestBase {
 type ActionRequest = PrRequest | PushRequest | SessionRequest;
 type RequestCard = LaunchRequest | ActionRequest | ApprovalRequest;
 
-/** Narrows approvals from executable proposal cards. */
+/** Narrows inbox approvals from executable proposal cards. */
 function isApproval(request: RequestCard): request is ApprovalRequest {
 	return request.kind === "commit" || request.kind === "merge" || request.kind === "decision";
 }
@@ -5647,14 +5659,177 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		return live.map(({ record }) => statusLine(record)).join("\n\n");
 	}
 
-	/**
-	 * One compact line per session for the pinned board. The board is rewritten only when its text
-	 * differs, so the stamp beside a summary is a client-rendered relative time rather than "4m ago"
-	 * in the text, which would differ every minute and edit forever.
-	 */
-	function dashboardReport(): string {
+	/** Renders the complete request Luca's inbox button covers. */
+	function approvalLine(request: RequestCard): string {
+		return inboxLine({
+			badge: titleOf(request.requester),
+			kind: request.kind,
+			repo: request.owner ? `${request.owner}/${request.name}` : request.name,
+			reference: `${"branch" in request ? request.branch : "url" in request ? request.url : ""} · ${request.state}`,
+			sha: "sha" in request ? request.sha : "",
+			summary: isApproval(request)
+				? `${request.summary || request.question}${request.kind === "commit" ? `\nCheckout \`${request.worktree}\`` : ""}`
+				: request.kind === "push"
+					? pushCardBody(request)
+					: "",
+			condition: isApproval(request) ? request.condition : "",
+			coverage:
+				request.kind === "push" || request.kind === "pr"
+					? readCoverageResult(STATE_DIR, `${request.owner}/${request.name}`, request.sha)
+					: null,
+		});
+	}
+
+	interface ApprovalInbox {
+		text: string;
+		buttons: InlineButton[][];
+		page: number;
+		pages: number;
+	}
+
+	interface DashboardContent {
+		text: string;
+		inbox: ApprovalInbox;
+	}
+
+	/** Lists durable requests without buttons for hidden approval details. */
+	function approvalInbox(selected = readDashboard()?.page ?? 0, listAll = false): ApprovalInbox {
+		const entries = allRequests()
+			.filter((request) => ["pending", "armed", "running", "launching", "failed"].includes(request.state))
+			.sort((left, right) => left.at - right.at || left.id.localeCompare(right.id))
+			.map((request) => {
+				const complete = approvalLine(request);
+				const fullCard =
+					complete.length > INBOX_PAGE_BUDGET ||
+					(request.kind === "push" &&
+						(request.count > request.commits.length || request.removedCount > request.removed.length));
+				const line =
+					fullCard && !listAll
+						? `${clip(titleOf(request.requester), 100)} · ${request.kind} · Read full request`
+						: complete;
+				return { request, line, fullCard };
+			});
+		const page = inboxPage(entries, selected);
+		const visible = listAll ? entries : page.entries;
+		const buttons: InlineButton[][] = visible.map(({ request, fullCard }) => [
+			{
+				text: buttonText(
+					`${titleOf(request.requester)} · ${request.kind} · ${fullCard ? "Read full request" : request.name || request.id.slice(0, 8)} · ${request.state}`,
+				),
+				callback_data: `u:${request.id}:${!fullCard && inboxTap(request.kind) === "approve" ? "l" : "v"}`,
+			},
+		]);
+		if (page.pages > 1)
+			buttons.push([
+				{ text: "‹", callback_data: `ib:${Math.max(0, page.page - 1)}` },
+				{ text: `${page.page + 1}/${page.pages}`, callback_data: `ib:${page.page}` },
+				{ text: "›", callback_data: `ib:${Math.min(page.pages - 1, page.page + 1)}` },
+			]);
+		const taps = readJsonFile(join(STATE_DIR, "user-taps.json"));
+		const hour = nightHour(
+			Array.isArray(taps) ? taps.filter((tap): tap is number => typeof tap === "number") : [],
+			Date.now(),
+		);
+		const night = nightWindow(hour, Date.now());
+		if (night) buttons.push([{ text: "Night batch", callback_data: "night" }]);
+		return {
+			text: [
+				`**Approval inbox${listAll ? "" : ` · ${page.page + 1}/${page.pages}`}**`,
+				...visible.map((entry) => entry.line),
+				...(night ? ["Night batch available"] : []),
+			].join("\n\n"),
+			buttons,
+			page: page.page,
+			pages: page.pages,
+		};
+	}
+
+	interface NightBatch {
+		id: string;
+		at: number;
+		sessions: string[];
+		state: "waiting" | "sending" | "sent";
+		sender: number;
+		sendingAt: number;
+	}
+	let nightDeadline: { id: string; until: number } | null = null;
+
+	/** Requests conditional overnight permissions from every live task. */
+	async function nightBatch(cfg: Config): Promise<void> {
+		await withFileLock(join(STATE_DIR, "night.lock"), 10_000, () => {
+			const previous = readJsonFile(join(STATE_DIR, "night.json")) as NightBatch | null;
+			if (previous !== null && previous.state !== "sent") return;
+			const tasks = listTasks(TASKS_DIR).filter((task) => task.state === "live");
+			const sessions = [
+				...new Set(
+					tasks.flatMap((task) => [task.conductor, ...task.members.map((member) => member.session)]).filter(Boolean),
+				),
+			];
+			const batch: NightBatch = {
+				id: randomUUID(),
+				at: Date.now(),
+				sessions,
+				state: "waiting",
+				sender: 0,
+				sendingAt: 0,
+			};
+			writePrivateJson(STATE_DIR, "night.json", batch);
+			for (const task of tasks) {
+				const text = `Luca requested overnight batch ${batch.id}. File conditional approval requests for the commits, pushes and merges expected before morning. End the turn within 15 minutes to include them in this batch.`;
+				sendLead(task, text);
+				for (const member of task.members)
+					if (member.session !== task.conductor) sendLead(task, text, { to: member.session });
+			}
+		});
+		await finishNightBatch(cfg);
+	}
+
+	/** Sends the collected inbox after members finish or the collection deadline expires. */
+	async function finishNightBatch(cfg: Config): Promise<void> {
+		const claimed = await withFileLock(join(STATE_DIR, "night.lock"), 10_000, () => {
+			const batch = readJsonFile(join(STATE_DIR, "night.json")) as NightBatch | null;
+			if (batch === null || batch.state === "sent") return null;
+			if (batch.state === "sending" && processRuns(batch.sender) && monotonicMs() - batch.sendingAt < 45_000)
+				return null;
+			if (nightDeadline?.id !== batch.id)
+				nightDeadline = { id: batch.id, until: monotonicMs() + Math.max(0, batch.at + 15 * 60_000 - Date.now()) };
+			const completed = batch.sessions.every(
+				(session) => readJsonFile(join(STATE_DIR, "night-turns", `${session}.json`)) === batch.id,
+			);
+			if (!completed && monotonicMs() < nightDeadline.until) return null;
+			const sending: NightBatch = { ...batch, state: "sending", sender: process.pid, sendingAt: monotonicMs() };
+			writePrivateJson(STATE_DIR, "night.json", sending);
+			return sending;
+		});
+		if (claimed === null) return;
+		const inbox = approvalInbox(0);
+		const sent = await callTelegram<TelegramMessage>(
+			cfg,
+			"sendMessage",
+			{
+				chat_id: cfg.chatId,
+				text: toTelegramHtml(fitToTelegram(inbox.text, "")),
+				parse_mode: "HTML",
+				reply_markup: { inline_keyboard: inbox.buttons },
+			},
+			15_000,
+		);
+		await withFileLock(join(STATE_DIR, "night.lock"), 10_000, () => {
+			const current = readJsonFile(join(STATE_DIR, "night.json")) as NightBatch | null;
+			if (current?.id === claimed.id && current.state === "sending" && current.sendingAt === claimed.sendingAt)
+				writePrivateJson(STATE_DIR, "night.json", {
+					...current,
+					state: isTelegramMessageId(sent?.message_id) ? "sent" : "waiting",
+				});
+		});
+	}
+
+	/** Renders the pinned fleet board without clock-dependent text. */
+	function dashboardReport(): DashboardContent {
 		const live = liveByFocus();
-		if (live.length === 0) return "\u{1F39B} No live omp sessions.";
+		const inbox = approvalInbox();
+		if (live.length === 0)
+			return { text: fitToTelegram(`${inbox.text}\n\n\u{1F39B} No live omp sessions.`, ""), inbox };
 		const lines = live.map(({ record }) => {
 			const state = record.state.length > 0 ? record.state : "unknown";
 			const flags = [
@@ -5668,18 +5843,26 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		});
 		// Fitted here rather than at the send, so the text compared, recorded and sent are one
 		// string: a board past the limit would otherwise differ every tick and never stop editing.
-		return fitToTelegram(`\u{1F39B} Fleet\n${lines.join("\n")}`, "");
+		return {
+			text: fitToTelegram(`${inbox.text}\n\n\u{1F39B} Fleet\n${lines.join("\n")}`, ""),
+			inbox,
+		};
 	}
 
-	function readDashboard(): { messageId: number; text: string; pinned: boolean } | null {
+	function readDashboard(): { messageId: number; text: string; pinned: boolean; page: number } | null {
 		if (!existsSync(DASHBOARD_FILE)) return null;
 		try {
 			const parsed: unknown = JSON.parse(readFileSync(DASHBOARD_FILE, "utf8"));
 			if (parsed === null || typeof parsed !== "object") return null;
-			const shown = parsed as { messageId?: unknown; text?: unknown; pinned?: unknown };
+			const shown = parsed as { messageId?: unknown; text?: unknown; pinned?: unknown; page?: unknown };
 			if (typeof shown.messageId !== "number" || typeof shown.text !== "string") return null;
 			// A record written before the field existed may owe a pin, so only an explicit true reads as confirmed.
-			return { messageId: shown.messageId, text: shown.text, pinned: shown.pinned === true };
+			return {
+				messageId: shown.messageId,
+				text: shown.text,
+				pinned: shown.pinned === true,
+				page: typeof shown.page === "number" && Number.isSafeInteger(shown.page) ? Math.max(0, shown.page) : 0,
+			};
 		} catch {
 			return null;
 		}
@@ -5703,10 +5886,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	function maybeDashboard(): void {
 		if (config === null || !config.pinnedDashboard || dashboardInFlight || !claimsBoard()) return;
 		if (Date.now() - dashboardPublishedAt < config.dashboardSeconds * 1000) return;
-		let text: string;
-		let shown: { messageId: number; text: string; pinned: boolean } | null;
+		let content: DashboardContent;
+		let shown: { messageId: number; text: string; pinned: boolean; page: number } | null;
 		try {
-			text = dashboardReport();
+			content = dashboardReport();
 			shown = readDashboard();
 		} catch (error) {
 			// Keeping a claim we cannot draw strands the board for every other session, which is the
@@ -5718,11 +5901,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		// Nothing is owed while the board already shows this text with its pin confirmed.
-		if (shown !== null && shown.text === text && shown.pinned) return;
+		if (shown !== null && shown.text === content.text && shown.pinned) return;
 		dashboardInFlight = true;
 		dashboardPublishedAt = Date.now();
 		const cfg = config;
-		detachBackground(() => publishDashboard(cfg, text, shown), "fleet dashboard");
+		detachBackground(() => publishDashboard(cfg, content, shown), "fleet dashboard");
 	}
 
 	/**
@@ -5741,17 +5924,28 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	async function publishDashboard(
 		cfg: Config,
-		text: string,
-		shown: { messageId: number; text: string; pinned: boolean } | null,
+		content: DashboardContent,
+		shown: { messageId: number; text: string; pinned: boolean; page: number } | null,
 	): Promise<void> {
 		try {
+			const { text, inbox } = content;
 			const rendered = {
 				text: toTelegramHtml(text),
 				parse_mode: "HTML",
 				link_preview_options: { is_disabled: true },
+				reply_markup: { inline_keyboard: inbox.buttons },
 			};
 			const remember = (messageId: number, pinned: boolean): void =>
-				writeFileAtomic(DASHBOARD_FILE, JSON.stringify({ messageId, text, pinned }), 0o600);
+				writeFileAtomic(
+					DASHBOARD_FILE,
+					JSON.stringify({
+						messageId,
+						text,
+						pinned,
+						page: Math.min(readDashboard()?.page ?? inbox.page, inbox.pages - 1),
+					}),
+					0o600,
+				);
 			// A refused pin leaves the message owed; only a missing message earns a replacement.
 			const tryPin = async (messageId: number): Promise<"confirmed" | "owed" | "gone"> => {
 				let refusal = "";
@@ -7243,6 +7437,51 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				return;
 			}
 			learnUserName(cfg, callback.from?.first_name);
+			const taps = readJsonFile(join(STATE_DIR, "user-taps.json"));
+			writePrivateJson(STATE_DIR, "user-taps.json", [
+				...(Array.isArray(taps)
+					? taps.filter((tap) => typeof tap === "number" && Date.now() - tap < 7 * 86400000)
+					: []),
+				Date.now(),
+			]);
+			if (callback.data === "night") {
+				await nightBatch(cfg);
+				await callTelegram(
+					cfg,
+					"answerCallbackQuery",
+					{ callback_query_id: callback.id, text: "Overnight requests sent." },
+					10_000,
+				);
+				return;
+			}
+			if (/^ib:\d+$/u.test(callback.data)) {
+				const shown = readDashboard();
+				const inbox = approvalInbox(Number(callback.data.slice(3)));
+				if (shown !== null) {
+					writeFileAtomic(DASHBOARD_FILE, JSON.stringify({ ...shown, page: inbox.page }), 0o600);
+					await publishDashboard(cfg, dashboardReport(), readDashboard());
+				}
+				if (callback.message.message_id !== shown?.messageId)
+					await callTelegram(
+						cfg,
+						"editMessageText",
+						{
+							chat_id: cfg.chatId,
+							message_id: callback.message.message_id,
+							text: toTelegramHtml(inbox.text),
+							parse_mode: "HTML",
+							reply_markup: { inline_keyboard: inbox.buttons },
+						},
+						15_000,
+					);
+				await callTelegram(
+					cfg,
+					"answerCallbackQuery",
+					{ callback_query_id: callback.id, text: `Page ${inbox.page + 1} of ${inbox.pages}.` },
+					10_000,
+				);
+				return;
+			}
 			if (callback.data.startsWith("m:")) {
 				await deliverHeldMessage(cfg, callback);
 				return;
@@ -7369,9 +7608,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		};
 
 		const typed = typeof text === "string" ? text : "";
-		const command = /^\/(hidequestions|status|fleet|stop|listen|voice|deps|resume|conduct|shutdown|reboot)\b/u.exec(
-			typed.trim(),
-		)?.[1];
+		const command =
+			/^\/(hidequestions|status|fleet|stop|listen|voice|deps|resume|conduct|night|shutdown|reboot)\b/u.exec(
+				typed.trim(),
+			)?.[1];
 		if (command === "listen") {
 			let target = replyTo ?? null;
 			if (target === null) {
@@ -7426,6 +7666,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 		if (command === "conduct") {
 			detach(() => conduct(cfg, typed), "conduct");
+			return;
+		}
+		if (command === "night") {
+			detach(() => nightBatch(cfg), "night batch");
 			return;
 		}
 		if (command === "fleet") {
@@ -13629,7 +13873,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		});
 	}
 
-	/** Persists an approval request before publishing its card. */
+	/** Persists an inbox request before publishing its card. */
 	async function createApproval(
 		input: Partial<ApprovalRequest> & Pick<ApprovalRequest, "kind" | "requester">,
 	): Promise<ApprovalRequest> {
@@ -13765,9 +14009,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	registerTool({
 		name: "approval",
-		label: "Approval",
+		label: "Approval Inbox",
 		description:
-			"Request non-blocking permission for a commit, a head-pinned merge, or a decision through a Telegram card. The member checks commit conditions and the poller checks merge conditions. Use `retract` before permission is spent, or `list` to read pending requests.",
+			"Request non-blocking permission for a commit, a head-pinned merge, or a decision. Luca approves the exact request from the fleet inbox. Commit conditions are checked by the member. Merge conditions are checked by the poller. Use `retract` before permission is spent, or `list` to read the live inbox.",
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -13796,21 +14040,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				options?: string[];
 			};
 			const fail = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
-			if (input.action === "list") {
-				const requests = allRequests()
-					.filter((request) => ["pending", "armed", "running", "launching", "failed"].includes(request.state))
-					.sort((left, right) => left.at - right.at || left.id.localeCompare(right.id));
-				return {
-					content: [
-						{
-							type: "text",
-							text: requests.length
-								? requests.map((request) => `${request.id}\n${requestText(request)}`).join("\n\n")
-								: "No pending requests.",
-						},
-					],
-				};
-			}
+			if (input.action === "list") return { content: [{ type: "text", text: approvalInbox(undefined, true).text }] };
 			if (input.action === "retract") {
 				const request = readRequest(input.id ?? "");
 				if (request === null || !isApproval(request) || request.requester !== sessionId)
@@ -14189,6 +14419,43 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			);
 			return;
 		}
+		if (action === "v") {
+			let documentSent = true;
+			if ((request.kind === "pr" || request.kind === "session") && request.document) {
+				documentSent =
+					(await uploadTelegram(cfg, "sendDocument", { chat_id: cfg.chatId }, [
+						{
+							field: "document",
+							name: `${request.kind}-${request.id}.md`,
+							data: Buffer.from(request.kind === "pr" ? request.body : request.prompt),
+						},
+					])) !== null;
+			}
+			const sent = documentSent
+				? await callTelegram<TelegramMessage>(
+						cfg,
+						"sendMessage",
+						{
+							chat_id: cfg.chatId,
+							text: toTelegramHtml(requestText(request)),
+							parse_mode: "HTML",
+							reply_markup: { inline_keyboard: requestButtons(request) },
+						},
+						15_000,
+					)
+				: null;
+			if (isTelegramMessageId(sent?.message_id)) await changeRequest(request, { messageId: sent.message_id });
+			await callTelegram(
+				cfg,
+				"answerCallbackQuery",
+				{
+					callback_query_id: callback.id,
+					text: sent === null ? "The request card could not be sent." : "Request card opened.",
+				},
+				10_000,
+			);
+			return;
+		}
 		if (isApproval(request)) {
 			await answerApprovalCallback(cfg, callback, request, action);
 			return;
@@ -14258,7 +14525,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	/** The poller's sweep of the request files, covering interrupted launches and the seven-day expiry. */
 	function requestTick(): void {
 		const now = Date.now();
-		const commitHeads = new Map<string, Promise<RunResult>>();
+		const commitHeads = new Map<string, ReturnType<typeof run>>();
+		if (config !== null) {
+			const cfg = config;
+			detach(() => finishNightBatch(cfg), "night batch");
+		}
 		for (const request of allRequests()) {
 			if (
 				request.kind === "pr" &&
@@ -17883,6 +18154,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	 * so a session paused on a job, a session, a pull request, a launch card or a question keeps running.
 	 */
 	async function reportTurn(ctx: ExtensionContext, waitsOnJob: boolean) {
+		const night = readJsonFile(join(STATE_DIR, "night.json")) as NightBatch | null;
+		if (night?.state === "waiting" && night.sessions.includes(sessionId)) {
+			writePrivateJson(join(STATE_DIR, "night-turns"), `${sessionId}.json`, night.id);
+			if (config !== null) {
+				const cfg = config;
+				detach(() => finishNightBatch(cfg), "night turn end");
+			}
+		}
 		waitingOnJob = waitsOnJob;
 		parkedWaits = [];
 		turnActive = false;

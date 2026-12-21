@@ -577,10 +577,10 @@ const singleQuestion = {
 	],
 };
 
-heading("approval lifecycle and merge");
+heading("approval inbox");
 {
 	const fixtureClock = clockSkew;
-	writeConfig();
+	writeConfig({ pinnedDashboard: true, dashboardSeconds: 0 });
 	const worktree = join(root, "approval-worktree");
 	mkdirSync(worktree);
 	execFileSync("git", ["init", "-q", worktree]);
@@ -615,7 +615,7 @@ heading("approval lifecycle and merge");
 		const identifier = requested.details?.id;
 		const listed = await tool.execute("list", { action: "list" }, undefined, undefined, member.ctx);
 		check("live list shows the commit condition", listed.content[0].text.includes("After tests pass"));
-		check("commit listing names its worktree", listed.content[0].text.includes(worktree));
+		check("commit inbox names its worktree", listed.content[0].text.includes(worktree));
 		const retracted = await tool.execute(
 			"retract",
 			{ action: "retract", id: identifier },
@@ -660,7 +660,7 @@ heading("approval lifecycle and merge");
 			member.ctx,
 		);
 		await tap(commit.details.id, "l");
-		check("commit card tap grants exactly one approval", requestOf(commit.details.id).state === "approved");
+		check("commit inbox tap grants exactly one approval", requestOf(commit.details.id).state === "approved");
 		await tap(commit.details.id, "l");
 		check(
 			"approved commit cannot be retracted",
@@ -702,6 +702,14 @@ heading("approval lifecycle and merge");
 			"decision waits name the approval and question",
 			called("sendMessage").some((call) => call.body.text.includes("decision approval for Which storage?")),
 		);
+		const beforeCard = called("sendMessage").length;
+		await tap(decision.details.id, "v");
+		check(
+			"decision list tap opens a fresh full card without spending consent",
+			called("sendMessage").length > beforeCard &&
+				requestOf(decision.details.id).state === "pending" &&
+				!lastCall("sendMessage").body.reply_parameters,
+		);
 		await tap(decision.details.id, "o1");
 		check(
 			"decision choice reaches durable approval",
@@ -740,6 +748,118 @@ heading("approval lifecycle and merge");
 				member.customs.filter((entry) => entry.message.content.includes(commit.details.id)).length ===
 					noticesBeforeExpiry,
 		);
+		const pushIdentifier = "inbox-push-details";
+		const pushFixture = {
+			...requestOf(commit.details.id),
+			id: pushIdentifier,
+			kind: "push",
+			state: "pending",
+			at: Date.now(),
+			owner: "shared",
+			name: "project",
+			remote: "origin",
+			remoteUrl: "https://github.com/shared/project.git",
+			destination: "https://github.com/shared/project.git",
+			branch: "feature",
+			remoteSha: "b".repeat(40),
+			currentSha: "",
+			commits: ["abcd Add reviewed behavior", "bcde Test reviewed behavior"],
+			count: 2,
+			removed: ["dead Remove previous behavior"],
+			removedCount: 1,
+			force: true,
+			shared: true,
+			next: "Agent opens the review",
+		};
+		writeFileSync(join(requests, `${pushIdentifier}.json`), JSON.stringify(pushFixture));
+		const pushList = await tool.execute("push-list", { action: "list" }, undefined, undefined, member.ctx);
+		check(
+			"push inbox displays the whole permission",
+			["SHARED REPO", worktree, ...pushFixture.commits, ...pushFixture.removed, pushFixture.next].every((detail) =>
+				pushList.content[0].text.includes(detail),
+			),
+		);
+		writeFileSync(
+			join(requests, `${pushIdentifier}.json`),
+			JSON.stringify({ ...pushFixture, commits: ["x".repeat(1900)], count: 1 }),
+		);
+		member.heartbeat();
+		await member.pump(150);
+		const largePushBoard = called("editMessageText").findLast((call) =>
+			call.body.reply_markup?.inline_keyboard.flat().some((button) => button.callback_data === `u:${pushIdentifier}:v`),
+		);
+		check(
+			"oversized push opens the full request without approval",
+			largePushBoard?.body.text.includes("Read full request"),
+		);
+		writeFileSync(join(requests, `${pushIdentifier}.json`), JSON.stringify({ ...pushFixture, count: 22 }));
+		member.heartbeat();
+		await member.pump(150);
+		const omittedPushBoard = called("editMessageText").findLast(
+			(call) =>
+				call.body.message_id ===
+				JSON.parse(readFileSync(join(root, "notify-telegram/dashboard.json"), "utf8")).messageId,
+		);
+		check(
+			"omitted push commits require the full card",
+			omittedPushBoard?.body.reply_markup.inline_keyboard
+				.flat()
+				.some((button) => button.callback_data === `u:${pushIdentifier}:v`),
+		);
+		unlinkSync(join(requests, `${pushIdentifier}.json`));
+		const pageIdentifiers = Array.from({ length: 50 }, (_, index) => `page-entry-${index}`);
+		for (const [index, identifier] of pageIdentifiers.entries())
+			writeFileSync(
+				join(requests, `${identifier}.json`),
+				JSON.stringify({
+					...requestOf(commit.details.id),
+					id: identifier,
+					state: "pending",
+					at: Date.now() + index,
+					summary: `Page item [${index}]`,
+					condition: "Run the scoped checks before committing these changes.",
+				}),
+			);
+		member.heartbeat();
+		await member.pump(150);
+		const boardPath = join(root, "notify-telegram/dashboard.json");
+		const boardState = () => JSON.parse(readFileSync(boardPath, "utf8"));
+		const boardMessage = () =>
+			called("editMessageText").findLast((call) => call.body.message_id === boardState().messageId)?.body;
+		const firstPage = boardMessage();
+		check(
+			"inbox pages preserve fleet room and cap buttons",
+			firstPage.reply_markup.inline_keyboard.flat().length <= 40 && firstPage.text.split("🎛")[0].length < 2048,
+		);
+		check(
+			"each displayed approval button has its complete request line",
+			firstPage.reply_markup.inline_keyboard
+				.flat()
+				.filter((button) => button.callback_data.startsWith("u:page-entry-"))
+				.every((button) => firstPage.text.includes(requestOf(button.callback_data.split(":")[1]).summary)),
+		);
+		api.queued.push({
+			update_id: ++update,
+			callback_query: {
+				id: "inbox-page",
+				data: "ib:1",
+				from: { id: CHAT },
+				message: { message_id: boardState().messageId, chat: { id: CHAT } },
+			},
+		});
+		await member.pump(150);
+		check(
+			"inbox navigation persists the selected page",
+			boardState().page === 1 && boardMessage().text.includes("Approval inbox · 2/"),
+		);
+		member.heartbeat();
+		await member.pump(100);
+		check("board refresh retains Luca's selected page", boardState().page === 1);
+		for (const identifier of pageIdentifiers) unlinkSync(join(requests, `${identifier}.json`));
+		member.heartbeat();
+		await member.pump(100);
+		check("removing entries clamps the selected page", boardState().page === 0);
+
 		const binary = join(root, "approval-bin");
 		mkdirSync(binary);
 		const remote = join(binary, "remote.json");
@@ -949,6 +1069,153 @@ else if (args[0] === "api" && args[1] === "graphql") {
 		rmSync(join(root, "notify-telegram/graph/watches", member.id), { recursive: true, force: true });
 	}
 	await member.fire("session_shutdown");
+	writeConfig();
+	clockSkew = fixtureClock;
+}
+
+heading("night batch");
+{
+	const fixtureClock = clockSkew;
+	writeConfig({ pinnedDashboard: true, dashboardSeconds: 0 });
+	const conductor = spawn("night-conductor", "/tmp");
+	await conductor.fire("session_start");
+	const tasks = join(root, "notify-telegram/tasks");
+	mkdirSync(tasks, { recursive: true });
+	writeFileSync(
+		join(tasks, "night.json"),
+		JSON.stringify({
+			name: "Night",
+			slug: "night",
+			brief: "Night batch test",
+			conductor: conductor.id,
+			state: "live",
+			launchedAt: Date.now(),
+			members: [],
+			candidates: [],
+			led: [],
+			closing: false,
+			findings: [],
+			register: [],
+			silenceHours: 24,
+			followed: "",
+			overlaps: [],
+			deadWaits: [],
+			finished: [],
+		}),
+	);
+	const status = async (question, urgency = "green") => {
+		const result = await conductor.tools.get("notify_status").execute(
+			"status",
+			{
+				summary: "Review continues.",
+				urgency,
+				...(urgency === "green" ? { effect: "none" } : {}),
+				remaining: [],
+				...(question ? { question: "Should Luca continue?" } : {}),
+			},
+			undefined,
+			undefined,
+			conductor.ctx,
+		);
+		check("conductor records the turn status", !result.isError);
+		await conductor.fire("session_stop");
+		await settle(100);
+	};
+	const nightMember = spawn("night-member", "/tmp");
+	await nightMember.fire("session_start");
+	const taskPath = join(tasks, "night.json");
+	const task = JSON.parse(readFileSync(taskPath, "utf8"));
+	writeFileSync(taskPath, JSON.stringify({ ...task, members: [{ session: nightMember.id, joinedAt: Date.now() }] }));
+	const evening = new Date(Date.now());
+	evening.setHours(23, 0, 0, 0);
+	jump(evening.getTime() - Date.now());
+	const yesterday = new Date(Date.now() - 86400000);
+	yesterday.setHours(22, 0, 0, 0);
+	writeFileSync(join(root, "notify-telegram/user-taps.json"), JSON.stringify([yesterday.getTime()]));
+	const inbox = await conductor.tools
+		.get("approval")
+		.execute("night-list", { action: "list" }, undefined, undefined, conductor.ctx);
+	check("the learned offline hour exposes the night batch", inbox.content[0].text.includes("Night batch available"));
+	const nightCardsBefore = called("sendMessage").filter((call) => call.body.text.includes("Approval inbox")).length;
+	api.queued.push({
+		update_id: 430001,
+		message: { message_id: 430001, chat: { id: CHAT }, from: { id: CHAT }, text: "/night" },
+	});
+	await conductor.pump(150);
+	await conductor.pump(100);
+	await nightMember.pump(100);
+	check(
+		"night command leads both conductor and members",
+		[conductor, nightMember].every((session) =>
+			session.customs.some((entry) => entry.message.content.includes("overnight batch")),
+		),
+	);
+	check(
+		"night card waits for the led members",
+		called("sendMessage").filter((call) => call.body.text.includes("Approval inbox")).length === nightCardsBefore,
+	);
+	await conductor.fire("agent_start");
+	await status();
+	await nightMember.fire("agent_start");
+	await nightMember.tools
+		.get("notify_status")
+		.execute(
+			"night-status",
+			{ summary: "Overnight requests filed.", urgency: "green", effect: "none", remaining: [] },
+			undefined,
+			undefined,
+			nightMember.ctx,
+		);
+	await nightMember.fire("session_stop");
+	conductor.heartbeat();
+	await conductor.pump(150);
+	const nightCard = called("sendMessage").findLast((call) => call.body.text.includes("Approval inbox"));
+	check(
+		"night batch resends the inbox without a reply thread",
+		nightCard !== undefined &&
+			!nightCard.body.reply_parameters &&
+			nightCard.body.text.includes("Approval inbox · 1/") &&
+			nightCard.body.reply_markup.inline_keyboard.flat().some((button) => button.text === "Night batch"),
+	);
+	api.queued.push({
+		update_id: 430002,
+		callback_query: {
+			id: "night-button",
+			data: "night",
+			from: { id: CHAT },
+			message: { message_id: 430001, chat: { id: CHAT } },
+		},
+	});
+	const callbackDeadline = performance.now() + 4000;
+	while (
+		!called("answerCallbackQuery").some((call) => call.body.callback_query_id === "night-button") &&
+		performance.now() < callbackDeadline
+	) {
+		await conductor.pump(20);
+		await nightMember.pump(20);
+	}
+	check(
+		"night button acknowledges the same batch request",
+		called("answerCallbackQuery").some(
+			(call) => call.body.callback_query_id === "night-button" && call.body.text === "Overnight requests sent.",
+		),
+	);
+	const timeoutCards = called("sendMessage").filter((call) => call.body.text.includes("Approval inbox")).length;
+	jump(15 * 60_000 + 1);
+	conductor.heartbeat();
+	nightMember.heartbeat();
+	await conductor.pump(150);
+	await nightMember.pump(150);
+	check(
+		"night collection deadline releases the card without member turns",
+		called("sendMessage").filter((call) => call.body.text.includes("Approval inbox")).length === timeoutCards + 1,
+	);
+	rmSync(join(root, "notify-telegram/night.json"), { force: true });
+	rmSync(join(root, "notify-telegram/night-turns"), { recursive: true, force: true });
+	rmSync(taskPath, { force: true });
+	await nightMember.fire("session_shutdown");
+	await conductor.fire("session_shutdown");
+	rmSync(join(root, "notify-telegram/user-taps.json"), { force: true });
 	writeConfig();
 	clockSkew = fixtureClock;
 }

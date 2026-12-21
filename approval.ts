@@ -1,4 +1,5 @@
 export type ApprovalKind = "commit" | "merge" | "decision";
+export type InboxKind = ApprovalKind | "push" | "pr" | "launch" | "session";
 export type ApprovalState =
 	| "pending"
 	| "approved"
@@ -24,14 +25,11 @@ export type ApprovalEvent =
 	| "failure"
 	| "expire"
 	| "end"
-	| "restart";
+	| "restart"
+	| "night";
 
 /** Applies one approval event without spending permission twice. */
-export function approvalTransition(
-	kind: ApprovalKind | "push" | "pr" | "launch" | "session",
-	state: ApprovalState,
-	event: ApprovalEvent,
-): ApprovalState {
+export function approvalTransition(kind: InboxKind, state: ApprovalState, event: ApprovalEvent): ApprovalState {
 	if (event === "retract" && ["pending", "armed", "failed", "stale"].includes(state)) return "retracted";
 	if (["done", "declined", "retracted", "expired", "stale"].includes(state)) return state;
 	switch (event) {
@@ -58,4 +56,85 @@ export function approvalTransition(
 		default:
 			return state;
 	}
+}
+
+/** Chooses whether the list tap spends approval or shows the full card. */
+export function inboxTap(kind: InboxKind): "approve" | "card" {
+	return kind === "commit" || kind === "push" || kind === "merge" ? "approve" : "card";
+}
+
+export const INBOX_PAGE_BUDGET = 1800;
+
+/** Packs complete entry lines while reserving buttons for navigation. */
+export function inboxPage<Entry extends { line: string }>(
+	entries: readonly Entry[],
+	selected: number,
+	budget = INBOX_PAGE_BUDGET,
+	maximum = 36,
+): { entries: Entry[]; page: number; pages: number } {
+	const pages: Entry[][] = [[]];
+	let length = 0;
+	for (const entry of entries) {
+		let page = pages[pages.length - 1] as Entry[];
+		if (page.length > 0 && (page.length >= maximum || length + 2 + entry.line.length > budget)) {
+			page = [];
+			pages.push(page);
+			length = 0;
+		}
+		page.push(entry);
+		length += entry.line.length + (page.length > 1 ? 2 : 0);
+	}
+	const page = Math.max(0, Math.min(Math.trunc(selected) || 0, pages.length - 1));
+	return { entries: pages[page] as Entry[], page, pages: pages.length };
+}
+
+/** Renders the reviewed head and any recorded patch coverage. */
+export function inboxLine(entry: {
+	badge: string;
+	kind: InboxKind;
+	repo: string;
+	reference: string;
+	sha: string;
+	summary?: string;
+	condition?: string;
+	coverage?: { patch: number | null; target: number | null; uncovered: readonly string[] } | null;
+}): string {
+	const coverage = entry.coverage;
+	const gap =
+		coverage?.patch !== null && coverage?.patch !== undefined && coverage.target !== null
+			? Math.max(0, coverage.target - coverage.patch)
+			: null;
+	const lines = [`${entry.badge} · ${entry.kind} · ${entry.repo} ${entry.reference} ${entry.sha.slice(0, 7)}`.trim()];
+	if (entry.summary) lines.push(entry.summary);
+	if (coverage)
+		lines.push(
+			`Patch ${coverage.patch === null ? "unknown" : `${coverage.patch}%`} · target ${coverage.target === null ? "unknown" : `${coverage.target}%`}${gap !== null && gap > 0 ? ` · gap ${gap.toFixed(2)} points` : ""} · ${coverage.uncovered.length} uncovered lines`,
+		);
+	if (entry.condition) lines.push(entry.condition);
+	return lines.join("\n");
+}
+
+/** Estimates the offline hour from recent evening and overnight taps. */
+export function nightHour(taps: readonly number[], now: number): number | null {
+	let horizontal = 0;
+	let vertical = 0;
+	let count = 0;
+	for (const tap of taps) {
+		if (tap >= now || now - tap > 7 * 86400000) continue;
+		const date = new Date(tap);
+		const hour = date.getHours() + date.getMinutes() / 60;
+		if (hour >= 6 && hour < 18) continue;
+		const angle = (hour * Math.PI) / 12;
+		horizontal += Math.cos(angle);
+		vertical += Math.sin(angle);
+		count++;
+	}
+	return count === 0 ? null : (Math.round((Math.atan2(vertical, horizontal) * 12) / Math.PI) + 24) % 24;
+}
+
+/** Limits the night button to the learned evening through six in the morning. */
+export function nightWindow(hour: number | null, now: number): boolean {
+	if (hour === null) return false;
+	const current = new Date(now).getHours();
+	return hour >= 18 ? current >= hour || current < 6 : current >= hour && current < 6;
 }
