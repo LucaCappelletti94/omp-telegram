@@ -162,6 +162,7 @@ export interface WatchPrData {
 	reviews: WatchReview[];
 	comments: WatchComment[];
 	contexts: WatchContext[];
+	checksHaveNextPage?: boolean;
 	/** The branch the pull request merges into, and the commit that branch points at. */
 	base: string;
 	baseOid: string;
@@ -287,7 +288,7 @@ export function buildWatchQuery(entries: readonly WatchQueryEntry[]): string {
 		"mergeable",
 		"reviews(last: 50) { nodes { id author { login } state body submittedAt } }",
 		"comments(last: 50) { nodes { id author { login } authorAssociation body url createdAt viewerDidAuthor } }",
-		"statusCheckRollup { commit { oid } contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
+		"statusCheckRollup { commit { oid } contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
 	].join("\n");
 	const aliases = entries.map((entry) => {
 		const parent = entry.base
@@ -344,7 +345,10 @@ interface GqlPullRequest {
 			viewerDidAuthor: boolean;
 		} | null)[];
 	} | null;
-	statusCheckRollup: { commit: { oid: string }; contexts: { nodes: (WatchContext | null)[] } | null } | null;
+	statusCheckRollup: {
+		commit: { oid: string };
+		contexts: { nodes: (WatchContext | null)[]; pageInfo?: { hasNextPage: boolean } } | null;
+	} | null;
 }
 
 /** A GraphQL error. A query-level one, such as a rate limit, carries no path. */
@@ -427,6 +431,7 @@ function watchPrOf(pr: GqlPullRequest): WatchPrData | null {
 		isDraft: pr.isDraft,
 		headRefOid: pr.headRefOid,
 		commitOid: pr.statusCheckRollup?.commit.oid ?? null,
+		checksHaveNextPage: pr.statusCheckRollup?.contexts?.pageInfo?.hasNextPage,
 		reviews,
 		comments: commentNodes.map((comment) => ({
 			id: comment.id,
