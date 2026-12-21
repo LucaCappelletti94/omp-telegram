@@ -27,6 +27,7 @@ export type ApprovalEvent =
 	| "end"
 	| "restart"
 	| "night";
+export type TurnTrigger = "user" | "automatic" | "agent" | "job";
 
 /** Applies one approval event without spending permission twice. */
 export function approvalTransition(kind: InboxKind, state: ApprovalState, event: ApprovalEvent): ApprovalState {
@@ -112,6 +113,41 @@ export function inboxLine(entry: {
 		);
 	if (entry.condition) lines.push(entry.condition);
 	return lines.join("\n");
+}
+
+export interface WaitingItem {
+	id: string;
+	label?: string;
+}
+/** Collects only items requiring Luca's attention. */
+export function waitingItems(input: {
+	asks: readonly WaitingItem[];
+	approvals: readonly (WaitingItem & { state: string })[];
+	prs: readonly (WaitingItem & { green: boolean; mergeable: boolean; armed: boolean })[];
+	statuses: readonly (WaitingItem & { red: boolean; answered: boolean })[];
+}): WaitingItem[] {
+	return [
+		...input.asks.map((item) => ({ id: `ask:${item.id}`, label: item.label })),
+		...input.approvals
+			.filter((item) => item.state === "pending" || item.state === "failed")
+			.map((item) => ({ id: `approval:${item.id}`, label: item.label })),
+		...input.prs
+			.filter((item) => item.green && item.mergeable && !item.armed)
+			.map((item) => ({ id: `pr:${item.id}`, label: item.label })),
+		...input.statuses
+			.filter((item) => item.red && !item.answered)
+			.map((item) => ({ id: `status:${item.id}`, label: item.label })),
+	];
+}
+
+/** Fingerprints identities independently of presentation order. */
+export function waitingFingerprint(items: readonly WaitingItem[]): string {
+	return JSON.stringify([...new Set(items.map((item) => item.id))].sort());
+}
+
+/** Selects conductor notifications from the turn's cause and waiting list. */
+export function sendConductorStatus(trigger: TurnTrigger, changed: boolean, question: boolean): boolean {
+	return changed || trigger === "user" || question;
 }
 
 /** Estimates the offline hour from recent evening and overnight taps. */

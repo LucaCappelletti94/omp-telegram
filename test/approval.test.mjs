@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { approvalTransition, inboxLine, inboxPage, inboxTap, nightHour, nightWindow } from "../approval.ts";
+import {
+	approvalTransition,
+	inboxLine,
+	inboxPage,
+	inboxTap,
+	nightHour,
+	nightWindow,
+	sendConductorStatus,
+	waitingFingerprint,
+	waitingItems,
+} from "../approval.ts";
 
 const states = [
 	"pending",
@@ -68,6 +78,13 @@ for (const kind of ["commit", "decision", "push", "pr"])
 	});
 test("spent commit approval survives a moved head", () =>
 	assert.equal(approvalTransition("commit", "approved", "moved"), "approved"));
+for (const trigger of ["user", "automatic", "agent", "job"]) {
+	for (const changed of [false, true])
+		for (const question of [false, true])
+			test(`conductor ${trigger} changed ${changed} question ${question}`, () => {
+				assert.equal(sendConductorStatus(trigger, changed, question), changed || trigger === "user" || question);
+			});
+}
 test("inbox tap keeps full-context requests behind their cards", () => {
 	for (const kind of ["commit", "push", "merge"]) assert.equal(inboxTap(kind), "approve");
 	for (const kind of ["decision", "pr", "launch", "session"]) assert.equal(inboxTap(kind), "card");
@@ -91,6 +108,33 @@ test("inbox pages reserve room for navigation buttons", () => {
 	const entries = Array.from({ length: 80 }, (_, index) => ({ id: index, line: "x" }));
 	assert.equal(inboxPage(entries, 0, 1800, 36).entries.length, 36);
 	assert.equal(inboxPage(entries, 0, 1800, 36).pages, 3);
+});
+test("waiting fingerprint ignores ordering and duplicates", () => {
+	assert.equal(
+		waitingFingerprint([{ id: "b" }, { id: "a" }, { id: "a" }]),
+		waitingFingerprint([{ id: "a" }, { id: "b" }]),
+	);
+});
+test("waiting items exclude armed merges and already answered statuses", () => {
+	const result = waitingItems({
+		asks: [{ id: "ask" }],
+		approvals: [
+			{ id: "pending", state: "pending" },
+			{ id: "armed", state: "armed" },
+		],
+		prs: [
+			{ id: "green", green: true, mergeable: true, armed: false },
+			{ id: "armed", green: true, mergeable: true, armed: true },
+		],
+		statuses: [
+			{ id: "red", red: true, answered: false },
+			{ id: "answered", red: true, answered: true },
+		],
+	});
+	assert.deepEqual(
+		result.map((item) => item.id),
+		["ask:ask", "approval:pending", "pr:green", "status:red"],
+	);
 });
 test("inbox line includes condition and pinned coverage", () => {
 	assert.match(

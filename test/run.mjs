@@ -686,22 +686,6 @@ heading("approval inbox");
 			undefined,
 			member.ctx,
 		);
-		await member.fire("agent_start");
-		await member.tools
-			.get("notify_status")
-			.execute(
-				"decision-wait",
-				{ summary: "Waiting for storage choice.", urgency: "green", effect: "none", remaining: [] },
-				undefined,
-				undefined,
-				member.ctx,
-			);
-		await member.fire("session_stop");
-		await settle(100);
-		check(
-			"decision waits name the approval and question",
-			called("sendMessage").some((call) => call.body.text.includes("decision approval for Which storage?")),
-		);
 		const beforeCard = called("sendMessage").length;
 		await tap(decision.details.id, "v");
 		check(
@@ -1067,26 +1051,37 @@ else if (args[0] === "api" && args[1] === "graphql") {
 				unlinkSync(join(requests, file));
 		}
 		rmSync(join(root, "notify-telegram/graph/watches", member.id), { recursive: true, force: true });
+		check(
+			"merge readiness uses the unambiguous watch identity",
+			existsSync(join(root, "notify-telegram/merge-readiness/owner+repo+7.json")),
+		);
+		rmSync(join(root, "notify-telegram/merge-readiness/owner+repo+7.json"), { force: true });
 	}
 	await member.fire("session_shutdown");
 	writeConfig();
 	clockSkew = fixtureClock;
 }
 
-heading("night batch");
+heading("quiet conductor");
 {
 	const fixtureClock = clockSkew;
 	writeConfig({ pinnedDashboard: true, dashboardSeconds: 0 });
-	const conductor = spawn("night-conductor", "/tmp");
+	const conductor = spawn("quiet-conductor", "/tmp");
 	await conductor.fire("session_start");
+	await conductor.fire("agent_start");
+	const blocked = await conductor.fire("session_stop");
+	check(
+		"conductor changes preserve the missing-status stop block",
+		blocked.some((result) => result?.decision === "block"),
+	);
 	const tasks = join(root, "notify-telegram/tasks");
 	mkdirSync(tasks, { recursive: true });
 	writeFileSync(
-		join(tasks, "night.json"),
+		join(tasks, "quiet.json"),
 		JSON.stringify({
-			name: "Night",
-			slug: "night",
-			brief: "Night batch test",
+			name: "Quiet",
+			slug: "quiet",
+			brief: "Quiet conductor test",
 			conductor: conductor.id,
 			state: "live",
 			launchedAt: Date.now(),
@@ -1121,9 +1116,114 @@ heading("night batch");
 		await conductor.fire("session_stop");
 		await settle(100);
 	};
+	await conductor.fire("input", { source: "terminal" });
+	await conductor.fire("agent_start");
+	await status();
+	const sent = called("sendMessage").length;
+	const pending = join(root, "notify-telegram/graph/pending", conductor.id);
+	mkdirSync(pending, { recursive: true });
+	writeFileSync(
+		join(pending, "lead-test.json"),
+		JSON.stringify({ kind: "lead", at: Date.now(), task: "Quiet", text: "Automatic review lead." }),
+	);
+	await conductor.pump(100);
+	await conductor.fire("agent_start");
+	await status();
+	check(
+		"unchanged automatic conductor status stays on the board",
+		called("sendMessage").length === sent && record(conductor.id).summary === "Review continues.",
+	);
+	writeFileSync(
+		join(pending, "lead-question.json"),
+		JSON.stringify({ kind: "lead", at: Date.now(), task: "Quiet", text: "Automatic question lead." }),
+	);
+	await conductor.pump(100);
+	await conductor.fire("agent_start");
+	await status(true);
+	check("automatic conductor question still reaches Telegram", called("sendMessage").length > sent);
+	for (const trigger of ["agent", "job"]) {
+		for (const question of [false, true]) {
+			await conductor.fire("input", { source: "terminal" });
+			await conductor.fire("agent_start");
+			await status();
+			if (trigger === "agent") {
+				writeFileSync(
+					join(pending, "agent-trigger.json"),
+					JSON.stringify({
+						kind: "message",
+						at: Date.now(),
+						message: {
+							id: "abcdef012345",
+							text: "Peer review update.",
+							hop: 1,
+							from: { session: "peer-trigger", emoji: "", label: "Peer", cwd: "/tmp", tag: "peer" },
+						},
+					}),
+				);
+				await conductor.pump(100);
+			} else {
+				await conductor.fire("agent_end", { awaitingAsyncWork: true });
+				await settle(100);
+			}
+			const beforeTrigger = called("sendMessage").length;
+			await conductor.fire("agent_start");
+			await status(question);
+			const triggerRecord = JSON.parse(
+				readFileSync(join(root, "notify-telegram/turn-triggers", `${conductor.id}.json`), "utf8"),
+			);
+			check(`${trigger} delivery records its turn trigger`, triggerRecord.trigger === trigger);
+			check(
+				`${trigger} conductor ${question ? "question reaches Telegram" : "plain status stays quiet"}`,
+				question ? called("sendMessage").length > beforeTrigger : called("sendMessage").length === beforeTrigger,
+			);
+		}
+	}
+	await conductor.fire("input", { source: "terminal" });
+	const quietDecision = await conductor.tools.get("approval").execute(
+		"quiet-wait",
+		{
+			kind: "decision",
+			question: "Choose the review order",
+			context: "The next review waits for this choice.",
+			options: ["Luca chooses parser", "Luca chooses coverage"],
+		},
+		undefined,
+		undefined,
+		conductor.ctx,
+	);
+	await conductor.fire("agent_start");
+	await status();
+	check(
+		"decision waits name the approval and question",
+		called("sendMessage").some((call) => call.body.text.includes("decision approval for Choose the review order")),
+	);
+	writeFileSync(
+		join(pending, "lead-quiet-wait.json"),
+		JSON.stringify({ kind: "lead", at: Date.now(), task: "Quiet", text: "Recheck the parked review." }),
+	);
+	await conductor.pump(100);
+	await conductor.fire("agent_start");
+	await status();
+	unlinkSync(join(root, "notify-telegram/graph/requests", `${quietDecision.details.id}.json`));
+	const wakesBefore = conductor.customs.length;
+	jump(31000);
+	conductor.heartbeat();
+	await conductor.pump(100);
+	check(
+		"quiet conductor wakes after a parked wait ends silently",
+		conductor.customs
+			.slice(wakesBefore)
+			.some((entry) => entry.message.content.includes("nothing this session waited on")),
+	);
+	await conductor.fire("agent_end", { awaitingAsyncWork: true });
+	await settle(100);
+	const beforeRed = called("sendMessage").length;
+	await conductor.fire("agent_start");
+	await status(false, "red");
+	check("red conductor job status reaches Telegram", called("sendMessage").length > beforeRed);
 	const nightMember = spawn("night-member", "/tmp");
 	await nightMember.fire("session_start");
-	const taskPath = join(tasks, "night.json");
+	const taskPath = join(tasks, "quiet.json");
 	const task = JSON.parse(readFileSync(taskPath, "utf8"));
 	writeFileSync(taskPath, JSON.stringify({ ...task, members: [{ session: nightMember.id, joinedAt: Date.now() }] }));
 	const evening = new Date(Date.now());
@@ -1212,6 +1312,35 @@ heading("night batch");
 	);
 	rmSync(join(root, "notify-telegram/night.json"), { force: true });
 	rmSync(join(root, "notify-telegram/night-turns"), { recursive: true, force: true });
+	const finding = {
+		id: "board-finding",
+		kind: "lesson",
+		sessions: [],
+		subject: "board fixture",
+		text: "Fixture line\ncontinued",
+		suggested: "Review the fixture",
+		messageId: null,
+		state: "told",
+	};
+	writeFileSync(taskPath, JSON.stringify({ ...task, findings: [finding] }));
+	const closedTaskPath = join(tasks, "quiet-closed.json");
+	writeFileSync(
+		closedTaskPath,
+		JSON.stringify({
+			...task,
+			slug: "quiet-closed",
+			state: "dormant",
+			findings: [{ ...finding, text: "Closed task finding" }],
+		}),
+	);
+	conductor.heartbeat();
+	await conductor.pump(150);
+	const findingBoard = JSON.parse(readFileSync(join(root, "notify-telegram/dashboard.json"), "utf8")).text;
+	check(
+		"told findings occupy one tagged line for live tasks only",
+		findingBoard.includes("quiet · lesson · Fixture line continued") && !findingBoard.includes("Closed task finding"),
+	);
+	rmSync(closedTaskPath, { force: true });
 	rmSync(taskPath, { force: true });
 	await nightMember.fire("session_shutdown");
 	await conductor.fire("session_shutdown");
@@ -29363,12 +29492,11 @@ heading("conductor findings reach Luca as cards");
 	});
 	await m1.pump(150);
 	check(
-		"a finding told at once reaches the sessions without a Tell button",
+		"a told finding reaches the members without a Telegram finding card",
 		task().findings.at(-1).state === "told" &&
+			task().findings.at(-1).messageId === null &&
 			fromConductor(m1).some((c) => String(c.message.content).includes("Pin it.")) &&
-			!lastCall("sendMessage")
-				.body.reply_markup.inline_keyboard.flat()
-				.some((b) => b.text === "Tell the sessions"),
+			!called("sendMessage").some((call) => call.body.text.includes("Pin the toolchain.")),
 	);
 	check(
 		"a member that has ended gets the message held for its resume",
