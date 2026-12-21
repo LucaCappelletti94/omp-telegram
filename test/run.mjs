@@ -13237,6 +13237,290 @@ check(
 	existsSync(freshTmp) && existsSync(join(sessionsDir, `${sweeper.id}.json`)),
 );
 
+heading("coverage_check");
+{
+	writeConfig({ github: { ownOwners: ["account"] } });
+	const directory = join(root, "coverage-worktree");
+	const bare = join(root, "coverage-remote.git");
+	const git = (...arguments_) =>
+		execFileSync("git", arguments_, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+	git("init", "--bare", "--initial-branch=main", bare);
+	git("init", "--initial-branch=main", directory);
+	git("-C", directory, "config", "user.email", "test@example.com");
+	git("-C", directory, "config", "user.name", "Test");
+	writeFileSync(join(directory, ".gitignore"), "target/\ncoverage/\n");
+	writeFileSync(join(directory, "Cargo.toml"), '[package]\nname = "fixture"\nversion = "0.1.0"\n');
+	writeFileSync(join(directory, "lib.rs"), "base\n");
+	git("-C", directory, "add", ".");
+	git("-C", directory, "commit", "-m", "Base");
+	const base = git("-C", directory, "rev-parse", "HEAD");
+	git("-C", directory, "remote", "add", "origin", bare);
+	git("-C", directory, "push", "origin", "main");
+	git("-C", directory, "config", "remote.origin.url", "https://github.com/account/coverage.git");
+	git("-C", directory, "config", `url.${bare}.insteadOf`, "https://github.com/account/coverage.git");
+	git("-C", directory, "checkout", "-b", "feature");
+	writeFileSync(join(directory, "lib.rs"), "base\ncovered\nmissed\n");
+	git("-C", directory, "add", ".");
+	git("-C", directory, "commit", "-m", "Change");
+	const sha = git("-C", directory, "rev-parse", "HEAD");
+	const binary = join(root, "coverage-bin");
+	mkdirSync(binary);
+	const commandLog = join(root, "coverage-command.json");
+	writeFileSync(
+		join(binary, "cargo"),
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const leases = JSON.parse(fs.readFileSync(${JSON.stringify(join(root, "notify-telegram/leases.json"))}, "utf8"));
+fs.writeFileSync(${JSON.stringify(commandLog)}, JSON.stringify({ args, cwd: process.cwd(), target: process.env.CARGO_TARGET_DIR, leased: leases.granted.some(grant => grant.bound) }));
+if (args.includes("--fail-fixture")) process.exit(1);
+if (args.includes("--mutate-fixture")) fs.writeFileSync("dirty", "changed");
+fs.writeFileSync(args[args.indexOf("--output-path") + 1], "SF:" + process.cwd() + "/lib.rs\\nDA:1,1\\nDA:2,1\\nDA:3,0\\nend_of_record\\n");
+`,
+		{ mode: 0o755 },
+	);
+	writeFileSync(
+		join(binary, "gh"),
+		`#!/usr/bin/env node
+const args = process.argv.slice(2);
+const send = value => console.log(JSON.stringify(value));
+if (args[0] === "api" && args[1].includes("/compare/")) send({ merge_base_commit: { sha: ${JSON.stringify(base)} } });
+else if (args[0] === "api" && args[1].includes("/commits/")) send({ parents: [] });
+else if (args[0] === "api" && args[1].includes("/branches/")) send({ commit: { sha: require("node:child_process").execFileSync("git", ["-C", ${JSON.stringify(directory)}, "rev-parse", "HEAD"], { encoding: "utf8" }).trim() } });
+else if (args[0] === "api" && args[1].includes("/forks")) send([[{ full_name: "fork/renamed", owner: { login: "fork" } }]]);
+else if (args[0] === "api" && args[1].startsWith("repos/ACCOUNT/UPSTREAM/contents")) send([]);
+else if (args[0] === "api" && args[1].startsWith("repos/fork/renamed/contents/package.json")) send({ encoding: "base64", content: Buffer.from('{"scripts":{"coverage":"fixture"}}').toString("base64") });
+else if (args[0] === "api" && args[1].startsWith("repos/fork/renamed/contents?")) send([{ name: "package.json", type: "file" }]);
+else if (args[0] === "api" && args[1].includes("/contents") && !args[1].includes(".github")) send(args[1].includes("unsupported") ? [] : [{ name: "Cargo.toml", type: "file" }]);
+else if (args[0] === "api" && args[1].includes("/contents")) send([]);
+else if (args[0] === "api" && args[1].startsWith("repos/")) send({ fork: false, default_branch: "main" });
+else if (args[0] === "label" || args[0] === "pr") send([]);
+else if (args[1] === "user") console.log("account");
+else process.exit(2);
+`,
+		{ mode: 0o755 },
+	);
+	const previousPath = process.env.PATH;
+	const previousFetch = globalThis.fetch;
+	process.env.PATH = `${binary}:${previousPath}`;
+	globalThis.fetch = async (url, init) =>
+		String(url).startsWith("https://api.codecov.io/")
+			? { ok: true, json: async () => ({ totals: { coverage: 95 } }) }
+			: previousFetch(url, init);
+	const requester = spawn("01a070c0-0000-0000-0000-000000000001", directory);
+	await requester.fire("session_start");
+	const invoke = (tool, params) =>
+		requester.tools.get(tool).execute("coverage-case", params, undefined, undefined, requester.ctx);
+	const push = { worktree: directory, branch: "feature", next: "Review the change" };
+	const pull = {
+		repo: "account/coverage",
+		base: "main",
+		head: "feature",
+		title: "Change",
+		body: "Coverage fixture.",
+		labels: [],
+	};
+	try {
+		const refusedPush = await invoke("notify_push", push);
+		check(
+			"push requires a recorded coverage estimate",
+			refusedPush.isError && refusedPush.content[0].text.includes("coverage_check"),
+		);
+		const refusedPr = await invoke("notify_pr", pull);
+		check(
+			"PR requires a recorded coverage estimate",
+			refusedPr.isError && refusedPr.content[0].text.includes("coverage_check"),
+		);
+		check("coverage_check registers", requester.tools.has("coverage_check"));
+		if (requester.tools.has("coverage_check")) {
+			writeFileSync(join(directory, "dirty"), "changed");
+			const dirty = await invoke("coverage_check", { worktree: directory });
+			check("dirty worktree refuses coverage without running cargo", dirty.isError && !existsSync(commandLog));
+			unlinkSync(join(directory, "dirty"));
+			const failed = await invoke("coverage_check", { worktree: directory, args: ["--fail-fixture"] });
+			check(
+				"cargo failure records no coverage",
+				failed.isError && !existsSync(join(root, "notify-telegram/coverage/account/coverage", `${sha}.json`)),
+			);
+			const changed = await invoke("coverage_check", { worktree: directory, args: ["--mutate-fixture"] });
+			check(
+				"changes during cargo invalidate the estimate",
+				changed.isError && !existsSync(join(root, "notify-telegram/coverage/account/coverage", `${sha}.json`)),
+			);
+			unlinkSync(join(directory, "dirty"));
+			const result = await invoke("coverage_check", { worktree: directory, args: ["--lib"] });
+			check(
+				"coverage tool records an estimate below target",
+				!result.isError &&
+					result.details?.patch === 50 &&
+					result.details?.target === 95 &&
+					result.details?.uncovered?.[0] === "lib.rs:3",
+			);
+			const command = JSON.parse(readFileSync(commandLog, "utf8"));
+			check(
+				"coverage uses release and the worktree target directory",
+				command.cwd === directory &&
+					command.leased &&
+					command.target === join(directory, "target/llvm-cov-target") &&
+					command.args.includes("--release") &&
+					command.args.at(-1) === "--lib",
+			);
+			const proposedPush = await invoke("notify_push", push);
+			check(
+				"below-target push is proposed with its gap",
+				!proposedPush.isError &&
+					lastCall("sendMessage").body.text.includes("gap 45.00") &&
+					lastCall("sendMessage").body.text.includes("1 uncovered changed lines"),
+			);
+			const proposedPr = await invoke("notify_pr", pull);
+			check(
+				"below-target PR is proposed with its estimate",
+				!proposedPr.isError && lastCall("sendMessage").body.text.includes("Estimated patch coverage 50.00%"),
+			);
+			git("-C", directory, "commit", "--allow-empty", "-m", "New head");
+			const moved = await invoke("notify_push", push);
+			check(
+				"a moved head requires its own coverage result",
+				moved.isError && moved.content[0].text.includes("coverage_check"),
+			);
+			globalThis.fetch = async (url, init) =>
+				String(url).startsWith("https://api.codecov.io/") ? { ok: false } : previousFetch(url, init);
+			const withoutCodecov = await invoke("notify_push", push);
+			check("repositories without Codecov allow proposals without a result", !withoutCodecov.isError);
+			writeFileSync(
+				join(directory, ".codecov.yml"),
+				"coverage:\n  status:\n    patch:\n      default:\n        target: 80%\n",
+			);
+			git("-C", directory, "add", ".codecov.yml");
+			git("-C", directory, "commit", "-m", "Coverage target");
+			const fallback = await invoke("coverage_check", { worktree: directory, base: "main" });
+			check(
+				"explicit base and dotted yaml target work offline",
+				!fallback.isError && fallback.details?.target === 80 && fallback.details?.base === base,
+			);
+			git("-C", directory, "push", "origin", "feature");
+			git("-C", directory, "commit", "--allow-empty", "-m", "Unmeasured head");
+			const editor = join(root, "coverage-editor");
+			git("clone", bare, editor);
+			git("-C", editor, "config", "user.email", "test@example.com");
+			git("-C", editor, "config", "user.name", "Test");
+			writeFileSync(join(editor, "upstream.rs"), "upstream\n");
+			git("-C", editor, "add", ".");
+			git("-C", editor, "commit", "-m", "Remote main moved");
+			git("-C", editor, "push", "origin", "main");
+			const remoteMain = git("-C", editor, "rev-parse", "HEAD");
+			const gitLog = join(root, "coverage-git.jsonl");
+			const fetchFailure = join(root, "coverage-fetch-failure");
+			const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+			writeFileSync(
+				join(binary, "git"),
+				`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(gitLog)}, JSON.stringify(args) + "\\n");
+if (args.includes("fetch") && fs.existsSync(${JSON.stringify(fetchFailure)})) { console.error("fixture fetch refused"); process.exit(1); }
+const result = require("node:child_process").spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
+process.exit(result.status ?? 1);
+`,
+				{ mode: 0o755 },
+			);
+			const unfetched = await invoke("notify_push", push);
+			const gitCalls = readFileSync(gitLog, "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line));
+			check(
+				"no-report push does not fetch or merge an unfetched default",
+				!unfetched.isError &&
+					!gitCalls.some(
+						(args) => args.includes("fetch") || (args.includes("merge-base") && args.includes(remoteMain)),
+					),
+			);
+			globalThis.fetch = async (url, init) =>
+				String(url).startsWith("https://api.codecov.io/")
+					? { ok: true, json: async () => ({ totals: { coverage: 95 } }) }
+					: previousFetch(url, init);
+			writeFileSync(fetchFailure, "");
+			const failedFetch = await invoke("notify_push", push);
+			check(
+				"coverage gate reports fetch failure",
+				failedFetch.isError && failedFetch.content[0].text.includes("fixture fetch refused"),
+			);
+			unlinkSync(fetchFailure);
+			const fetched = await invoke("notify_push", push);
+			check(
+				"coverage gate fetches the missing default before computing its base",
+				fetched.isError &&
+					fetched.content[0].text.includes("coverage_check") &&
+					git("-C", directory, "cat-file", "-t", remoteMain) === "commit",
+			);
+			git("-C", directory, "remote", "add", "upstream", "https://github.com/Account/Upstream.git");
+			git("-C", directory, "config", `url.${bare}.insteadOf`, "https://github.com/Account/Upstream.git");
+			git("-C", directory, "config", "branch.feature.pushRemote", "upstream");
+			const upstream = await invoke("coverage_check", { worktree: directory });
+			check(
+				"coverage uses the branch push remote and canonical target repository",
+				!upstream.isError && upstream.details?.repo === "account/upstream",
+			);
+			const upstreamPr = await invoke("notify_pr", { ...pull, repo: "ACCOUNT/UPSTREAM", head: "fork:feature" });
+			check(
+				"mixed-case upstream PR finds the target repository result",
+				!upstreamPr.isError && lastCall("sendMessage").body.text.includes("Estimated patch coverage"),
+			);
+			git("-C", directory, "merge", "--no-edit", remoteMain);
+			unlinkSync(join(directory, "Cargo.toml"));
+			writeFileSync(join(directory, "package.json"), JSON.stringify({ scripts: { coverage: "fixture-coverage" } }));
+			git("-C", directory, "add", ".");
+			git("-C", directory, "commit", "-m", "Node coverage runner");
+			writeFileSync(
+				join(binary, "npm"),
+				`#!/usr/bin/env node
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(commandLog)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }));
+fs.mkdirSync("coverage", { recursive: true });
+fs.writeFileSync("coverage/lcov.info", "SF:lib.rs\\nDA:2,1\\nDA:3,0\\nend_of_record\\n");
+`,
+				{ mode: 0o755 },
+			);
+			const missingNode = await invoke("notify_pr", { ...pull, repo: "account/upstream", head: "fork:feature" });
+			check(
+				"package coverage runner in the fork requires a target repository result",
+				missingNode.isError && missingNode.content[0].text.includes("coverage_check"),
+			);
+			const nodeResult = await invoke("coverage_check", {
+				worktree: directory,
+				remote: "upstream",
+				args: ["--fixture"],
+			});
+			const nodeCommand = JSON.parse(readFileSync(commandLog, "utf8"));
+			check(
+				"package coverage script produces the target-remote estimate",
+				!nodeResult.isError &&
+					nodeResult.details?.base === remoteMain &&
+					nodeResult.details?.patch === 50 &&
+					nodeCommand.args.join(" ") === "run coverage -- --fixture",
+			);
+			unlinkSync(join(directory, "package.json"));
+			git("-C", directory, "add", ".");
+			git("-C", directory, "commit", "-m", "Unsupported coverage runner");
+			const unsupportedPush = await invoke("notify_push", { ...push, remote: "upstream" });
+			check(
+				"unsupported coverage repository can propose and explains applicability",
+				!unsupportedPush.isError && lastCall("sendMessage").body.text.includes("does not apply"),
+			);
+			const unsupportedPr = await invoke("notify_pr", { ...pull, repo: "account/unsupported" });
+			check(
+				"unsupported PR can propose and explains applicability",
+				!unsupportedPr.isError && lastCall("sendMessage").body.text.includes("does not apply"),
+			);
+		}
+	} finally {
+		await requester.fire("session_shutdown");
+		process.env.PATH = previousPath;
+		globalThis.fetch = previousFetch;
+	}
+}
+
 heading("notify_push");
 {
 	writeConfig({ github: { ownOwners: ["account"] } });

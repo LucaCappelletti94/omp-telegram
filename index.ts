@@ -26,6 +26,18 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import {
+	computePatchCoverage,
+	coverageLine,
+	coveragePath,
+	coverageRunner,
+	parseChangedLines,
+	parseLcov,
+	readCoverageResult,
+	readCoverageRunner,
+	readCoverageTarget,
+	writeCoverageResult,
+} from "./coverage.ts";
 import { judgePane, monotonicMs, type PaneProbe, RENDER_STATUS_KEY, renderToken, TYPED_TEXT } from "./freeze.ts";
 import {
 	AGENT_STATUSES,
@@ -1462,6 +1474,7 @@ const ACTION_REQUEST_TIMEOUT_MS = 60_000;
 
 interface PrRequest extends RequestBase {
 	kind: "pr";
+	coverageApplicable?: boolean;
 	state: ActionRequestState;
 	base: string;
 	branch: string;
@@ -1479,6 +1492,7 @@ interface PrRequest extends RequestBase {
 
 interface PushRequest extends RequestBase {
 	kind: "push";
+	coverageApplicable?: boolean;
 	state: ActionRequestState;
 	worktree: string;
 	remote: string;
@@ -2773,7 +2787,8 @@ async function issueTemplateText(repo: string, template: string): Promise<string
 	return Buffer.from(file.content, "base64").toString("utf8");
 }
 
-async function prHeadSha(repo: string, head: string): Promise<string> {
+/** Resolves the repository owning a PR's branch within its fork network. */
+async function prHeadRepository(repo: string, head: string): Promise<string> {
 	const separator = head.indexOf(":");
 	let headRepo = repo;
 	if (separator >= 0 && head.slice(0, separator).toLowerCase() !== repo.split("/")[0]?.toLowerCase()) {
@@ -2797,6 +2812,12 @@ async function prHeadSha(repo: string, head: string): Promise<string> {
 			headRepo = fork.full_name;
 		}
 	}
+	return headRepo;
+}
+
+async function prHeadSha(repo: string, head: string): Promise<string> {
+	const headRepo = await prHeadRepository(repo, head);
+	const separator = head.indexOf(":");
 	const branch = separator < 0 ? head : head.slice(separator + 1);
 	const remote = await githubJson<{ commit?: { sha?: string } }>([
 		"api",
@@ -12990,6 +13011,69 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		return result.stdout.trim();
 	}
 
+	/** Fetches the default branch before resolving a coverage comparison. */
+	async function fetchCoverageBase(worktree: string, remote: string, branch: string): Promise<string> {
+		const reference = `refs/remotes/${remote}/${branch}`;
+		const fetched = await run(
+			"git",
+			[
+				"-C",
+				worktree,
+				"fetch",
+				"--no-tags",
+				"--no-recurse-submodules",
+				"--",
+				remote,
+				`+refs/heads/${branch}:${reference}`,
+			],
+			60_000,
+		);
+		if (!fetched.ok) throw new Error(fetched.stderr);
+		return pushGit(worktree, ["rev-parse", reference]);
+	}
+
+	/** Looks for reports without requiring local copies of remote commits. */
+	async function remoteCoverageTarget(repo: string, sha: string) {
+		return readCoverageTarget(repo.toLowerCase(), sha, {
+			parent: async (commit, signal) => {
+				const response = await execFileAsync("gh", ["api", `repos/${repo}/commits/${commit}`], {
+					timeout: 5_000,
+					signal,
+					encoding: "utf8",
+					cwd: homedir(),
+				});
+				const record = JSON.parse(response.stdout) as { parents?: { sha: string }[] };
+				return record.parents?.[0]?.sha ?? null;
+			},
+		});
+	}
+
+	/** Selects the runner in the pushed commit rather than the checked-out branch. */
+	async function pushCoverageRunner(worktree: string, sha: string) {
+		const files = (await pushGit(worktree, ["ls-tree", "--name-only", sha])).split("\n");
+		return coverageRunner(
+			files.includes("Cargo.toml"),
+			!files.includes("Cargo.toml") && files.includes("package.json")
+				? await pushGit(worktree, ["show", `${sha}:package.json`])
+				: undefined,
+		);
+	}
+
+	/** Selects the coverage runner at a proposed PR's head. */
+	async function prCoverageRunner(target: string, head: string, sha: string) {
+		const repo = await prHeadRepository(target, head);
+		const files = await githubJson<{ name: string; type: string }[]>(["api", `repos/${repo}/contents?ref=${sha}`]);
+		if (!Array.isArray(files)) throw new Error("GitHub did not return repository contents");
+		if (files.some((file) => file.name === "Cargo.toml" && file.type === "file")) return "cargo";
+		if (!files.some((file) => file.name === "package.json" && file.type === "file")) return null;
+		const manifest = await githubJson<{ content: string; encoding: string }>([
+			"api",
+			`repos/${repo}/contents/package.json?ref=${sha}`,
+		]);
+		if (manifest.encoding !== "base64") throw new Error("GitHub did not return the package manifest");
+		return coverageRunner(false, Buffer.from(manifest.content, "base64").toString("utf8"));
+	}
+
 	interface PushRemoteState {
 		defaultBranch: string;
 		defaultSha: string;
@@ -13449,7 +13533,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	/** The card's full text, the requester's head on top and the state body below. */
 	function requestText(request: RequestCard): string {
-		const body =
+		let body =
 			request.kind === "pr"
 				? prCardBody(request)
 				: request.kind === "push"
@@ -13457,6 +13541,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					: request.kind === "session"
 						? sessionCardBody(request)
 						: launchCardBody(request);
+		if (request.kind === "push" || request.kind === "pr") {
+			const coverage = readCoverageResult(STATE_DIR, `${request.owner}/${request.name}`, request.sha);
+			if (request.coverageApplicable === false)
+				body += "\nThe coverage check does not apply because this repository has no supported coverage runner.";
+			else if (coverage !== null) body += `\n${coverageLine(coverage)}`;
+		}
 		return request.head.length > 0 ? `${request.head}\n\n${body}` : body;
 	}
 
@@ -15382,6 +15472,164 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	});
 
 	registerTool({
+		name: "coverage_check",
+		label: "Patch Coverage",
+		description:
+			"Estimate patch coverage for a clean `worktree` before proposing its push or PR. `remote` defaults to the current branch's push remote, then `origin`. Fetches that remote's default branch, which supplies the comparison unless `base` is given. A root `Cargo.toml` selects `cargo llvm-cov --release`, otherwise a `package.json` coverage script selects `npm run coverage` and `coverage/lcov.info`. Optional `args` are appended to the runner under a resource lease. Codecov counts partial lines as misses and stable `lcov` has no branch data.",
+		approval: "read",
+		strict: true,
+		parameters: z.object({
+			worktree: z.string(),
+			base: z.string().optional(),
+			remote: z.string().optional(),
+			args: z.array(z.string()).optional(),
+		}),
+		async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
+			const input = params as { worktree: string; base?: string; remote?: string; args?: string[] };
+			const fail = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
+			if (!isAbsolute(input.worktree)) return fail("Supply an absolute `worktree` path.");
+			try {
+				const worktree = await pushGit(input.worktree, ["rev-parse", "--show-toplevel"]);
+				if (await pushGit(worktree, ["status", "--porcelain"]))
+					return fail("Commit or remove worktree changes before running `coverage_check`.");
+				const runner = readCoverageRunner(worktree);
+				if (runner === null)
+					return fail("The coverage check does not apply because this repository has no supported coverage runner.");
+				const branch = await pushGit(worktree, ["branch", "--show-current"]);
+				let remote = input.remote;
+				if (!remote) {
+					const configured = await run(
+						"git",
+						["-C", worktree, "config", "--get", `branch.${branch}.pushRemote`],
+						ACTION_REQUEST_TIMEOUT_MS,
+					);
+					const defaultPush = configured.ok
+						? configured
+						: await run("git", ["-C", worktree, "config", "--get", "remote.pushDefault"], ACTION_REQUEST_TIMEOUT_MS);
+					const tracking = defaultPush.ok
+						? defaultPush
+						: await run(
+								"git",
+								["-C", worktree, "config", "--get", `branch.${branch}.remote`],
+								ACTION_REQUEST_TIMEOUT_MS,
+							);
+					remote = tracking.ok && tracking.stdout ? tracking.stdout : "origin";
+				}
+				if (!/^[\w.-]+$/u.test(remote) || remote.startsWith("-")) return fail("Supply a configured `remote` name.");
+				const remoteUrl = await pushGit(worktree, ["config", "--get", `remote.${remote}.url`]);
+				const repository =
+					/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/u.exec(
+						remoteUrl,
+					);
+				if (!repository?.[1]) return fail("Use a GitHub remote.");
+				const repo = repository[1].toLowerCase();
+				const sha = await pushGit(worktree, ["rev-parse", "HEAD"]);
+				const remoteState = await pushRemoteState({ worktree, remote, branch });
+				const fetchedBase = await fetchCoverageBase(worktree, remote, remoteState.defaultBranch);
+				const reference = input.base || fetchedBase;
+				if (reference.startsWith("-")) return fail("Supply a valid `base`.");
+				const base = await pushGit(worktree, ["merge-base", reference, sha]);
+				const output =
+					runner === "cargo"
+						? coveragePath(STATE_DIR, repo, sha).replace(/\.json$/u, ".lcov")
+						: join(worktree, "coverage/lcov.info");
+				mkdirSync(dirname(output), { recursive: true, mode: 0o700 });
+				const arguments_ =
+					runner === "cargo"
+						? ["llvm-cov", "--release", "--lcov", "--output-path", output, ...(input.args ?? [])]
+						: ["run", "coverage", ...(input.args?.length ? ["--", ...input.args] : [])];
+				const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+				let command = `cd ${quote(worktree)} && ${runner === "cargo" ? `CARGO_TARGET_DIR=${quote(join(worktree, "target/llvm-cov-target"))} cargo` : "npm"} ${arguments_.map(quote).join(" ")}`;
+				if (config !== null) {
+					const { points, marked } = readTally("resources");
+					const context = {
+						rank: byPriority(points, marked, () => 0),
+						machine: readMachine(),
+						policy: config.leases,
+						now: Date.now(),
+					};
+					const request = {
+						session: sessionId,
+						id: `l-${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+						command,
+						cwd: worktree,
+					};
+					const outcome = await changeLeases(STATE_DIR, (state) => {
+						const admitted = admitLease(state, request, context);
+						return { state: admitted.state, result: admitted.outcome };
+					});
+					if (outcome.kind !== "grant")
+						return fail(
+							`Queued as resource lease ${outcome.id}. No coverage command ran. Retry \`coverage_check\` when the grant arrives.`,
+						);
+					command = wrapLeased(command, outcome.id, LEASE_MODULE, STATE_DIR);
+				}
+				rmSync(output, { force: true });
+				await execFileAsync("bash", ["-c", command], {
+					cwd: worktree,
+					encoding: "utf8",
+					timeout: 3_600_000,
+					maxBuffer: 64 * 1024 * 1024,
+					signal,
+				});
+				if (
+					sha !== (await pushGit(worktree, ["rev-parse", "HEAD"])) ||
+					(await pushGit(worktree, ["status", "--porcelain"]))
+				)
+					return fail("The worktree changed during coverage. Commit its changes and rerun `coverage_check`.");
+				const diff = await pushGit(worktree, [
+					"diff",
+					"--no-ext-diff",
+					"--no-textconv",
+					"-U0",
+					"--find-renames",
+					base,
+					sha,
+					"--",
+				]);
+				let yaml = "";
+				for (const filename of ["codecov.yml", ".codecov.yml"]) {
+					try {
+						yaml = readFileSync(join(worktree, filename), "utf8");
+						break;
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+					}
+				}
+				const target = await readCoverageTarget(repo, base, {
+					yaml,
+					parent: async (commit) =>
+						(await pushGit(worktree, ["rev-list", "--parents", "-n", "1", commit])).split(" ")[1] ?? null,
+				});
+				const result = {
+					repo,
+					sha,
+					base,
+					...computePatchCoverage(parseLcov(readFileSync(output, "utf8"), worktree), parseChangedLines(diff)),
+					target: target.target,
+					at: Date.now(),
+				};
+				writeCoverageResult(STATE_DIR, result);
+				return {
+					content: [
+						{
+							type: "text",
+							text: [
+								coverageLine(result),
+								"This is an estimate. Codecov counts partial lines as misses and stable `lcov` has no branch data.",
+								...result.uncovered,
+							].join("\n"),
+						},
+					],
+					details: result,
+				};
+			} catch (error) {
+				return fail(`Coverage check failed. ${String(error)}`);
+			}
+		},
+	});
+
+	registerTool({
 		name: "notify_push",
 		label: "Push Proposal",
 		description:
@@ -15447,6 +15695,19 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const remoteSha = remoteState.sha;
 				const base = remoteSha || remoteState.defaultSha;
 				await pushGit(worktree, ["cat-file", "-e", `${base}^{commit}`]);
+				const coverageApplicable = (await pushCoverageRunner(worktree, sha)) !== null;
+				if (coverageApplicable && readCoverageResult(STATE_DIR, `${owner}/${name}`, sha) === null) {
+					const reported = await remoteCoverageTarget(`${owner}/${name}`, remoteState.defaultSha);
+					if (reported.reported) {
+						const fetchedBase = await fetchCoverageBase(worktree, remote, remoteState.defaultBranch);
+						const mergeBase = await pushGit(worktree, ["merge-base", fetchedBase, sha]);
+						const target = await readCoverageTarget(`${owner}/${name}`.toLowerCase(), mergeBase, {
+							parent: async (commit) =>
+								(await pushGit(worktree, ["rev-list", "--parents", "-n", "1", commit])).split(" ")[1] ?? null,
+						});
+						if (target.reported) return fail("Run `coverage_check` for this commit before proposing its push.");
+					}
+				}
 				const count = Number(await pushGit(worktree, ["rev-list", "--count", `${base}..${sha}`]));
 				if (count === 0)
 					return fail(
@@ -15470,6 +15731,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const now = Date.now();
 				request = {
 					kind: "push",
+					coverageApplicable,
 					id: randomUUID(),
 					requester: sessionId,
 					owner,
@@ -15962,6 +16224,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (typeof repository.fork !== "boolean")
 					return fail("GitHub did not find that repository. Check repo and gh authentication.");
 				const sha = await prHeadSha(repo, branch);
+				const coverageApplicable = (await prCoverageRunner(repo, branch, sha)) !== null;
+				if (coverageApplicable && readCoverageResult(STATE_DIR, repo.toLowerCase(), sha) === null) {
+					const comparison = await githubJson<{ merge_base_commit?: { sha: string } }>([
+						"api",
+						`repos/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(branch)}`,
+					]);
+					if (comparison.merge_base_commit?.sha) {
+						const target = await remoteCoverageTarget(repo, comparison.merge_base_commit.sha);
+						if (target.reported) return fail("Run `coverage_check` for this commit before proposing its PR.");
+					}
+				}
 				const existing = await openPrForHead(repo, branch);
 				if (existing) return fail(`A PR from this head is already open at ${existing}. Use that PR instead.`);
 				const labelError = await invalidGithubLabels(repo, labels);
@@ -15971,6 +16244,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const now = Date.now();
 				request = {
 					kind: "pr",
+					coverageApplicable,
 					id: randomUUID(),
 					requester: sessionId,
 					owner,
