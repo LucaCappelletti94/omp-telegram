@@ -577,6 +577,382 @@ const singleQuestion = {
 	],
 };
 
+heading("approval lifecycle and merge");
+{
+	const fixtureClock = clockSkew;
+	writeConfig();
+	const worktree = join(root, "approval-worktree");
+	mkdirSync(worktree);
+	execFileSync("git", ["init", "-q", worktree]);
+	const commitFixture = () =>
+		execFileSync("git", [
+			"-C",
+			worktree,
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.invalid",
+			"commit",
+			"-q",
+			"--allow-empty",
+			"-m",
+			"Fixture",
+		]);
+	commitFixture();
+	const member = spawn("approval-member", worktree);
+	await member.fire("session_start");
+	const tool = member.tools.get("approval");
+	check("approval requests are available without blocking ask", tool !== undefined);
+	if (tool !== undefined) {
+		const requested = await tool.execute(
+			"commit",
+			{ kind: "commit", worktree, summary: "Commit reviewed changes", condition: "After tests pass" },
+			undefined,
+			undefined,
+			member.ctx,
+		);
+		check("commit request returns its persistent identity", requested.details?.id !== undefined && !requested.isError);
+		const identifier = requested.details?.id;
+		const listed = await tool.execute("list", { action: "list" }, undefined, undefined, member.ctx);
+		check("live list shows the commit condition", listed.content[0].text.includes("After tests pass"));
+		check("commit listing names its worktree", listed.content[0].text.includes(worktree));
+		const retracted = await tool.execute(
+			"retract",
+			{ action: "retract", id: identifier },
+			undefined,
+			undefined,
+			member.ctx,
+		);
+		check("requester retracts unspent approval", !retracted.isError);
+		const requests = join(root, "notify-telegram/graph/requests");
+		const requestOf = (identifier) => JSON.parse(readFileSync(join(requests, `${identifier}.json`), "utf8"));
+		let update = 420000;
+		const tap = async (identifier, action) => {
+			api.queued.push({
+				update_id: ++update,
+				callback_query: {
+					id: `approval-${update}`,
+					data: `u:${identifier}:${action}`,
+					from: { id: CHAT },
+					message: { message_id: requestOf(identifier).messageId ?? 1, chat: { id: CHAT } },
+				},
+			});
+			await member.pump(150);
+		};
+		const staleCommit = await tool.execute(
+			"commit-moved",
+			{ kind: "commit", worktree, summary: "Commit reviewed changes" },
+			undefined,
+			undefined,
+			member.ctx,
+		);
+		commitFixture();
+		member.heartbeat();
+		await member.pump(150);
+		check("pending commit becomes stale before a tap", requestOf(staleCommit.details.id).state === "stale");
+		await tap(staleCommit.details.id, "l");
+		check("commit approval refuses a moved worktree head", requestOf(staleCommit.details.id).state === "stale");
+		const commit = await tool.execute(
+			"commit-approve",
+			{ kind: "commit", worktree, summary: "Commit reviewed changes" },
+			undefined,
+			undefined,
+			member.ctx,
+		);
+		await tap(commit.details.id, "l");
+		check("commit card tap grants exactly one approval", requestOf(commit.details.id).state === "approved");
+		await tap(commit.details.id, "l");
+		check(
+			"approved commit cannot be retracted",
+			(await tool.execute("spent", { action: "retract", id: commit.details.id }, undefined, undefined, member.ctx))
+				.isError === true,
+		);
+		await member.pump(100);
+		check(
+			"approval wakes the requester without blocking ask",
+			member.customs.some(
+				(entry) => entry.options.triggerTurn === true && entry.message.content.includes(commit.details.id),
+			),
+		);
+		const decision = await tool.execute(
+			"decision",
+			{
+				kind: "decision",
+				question: "Which storage?",
+				context: "The result is persisted locally.",
+				options: ["Luca chooses SQLite", "Luca chooses files"],
+			},
+			undefined,
+			undefined,
+			member.ctx,
+		);
+		await member.fire("agent_start");
+		await member.tools
+			.get("notify_status")
+			.execute(
+				"decision-wait",
+				{ summary: "Waiting for storage choice.", urgency: "green", effect: "none", remaining: [] },
+				undefined,
+				undefined,
+				member.ctx,
+			);
+		await member.fire("session_stop");
+		await settle(100);
+		check(
+			"decision waits name the approval and question",
+			called("sendMessage").some((call) => call.body.text.includes("decision approval for Which storage?")),
+		);
+		await tap(decision.details.id, "o1");
+		check(
+			"decision choice reaches durable approval",
+			requestOf(decision.details.id).choice === 1 && requestOf(decision.details.id).state === "approved",
+		);
+
+		const oversized = await tool.execute(
+			"too-long",
+			{ kind: "commit", worktree, summary: "x".repeat(2000) },
+			undefined,
+			undefined,
+			member.ctx,
+		);
+		check("oversized approvals remain available through their full card", !oversized.isError);
+		const spentList = await tool.execute("spent-list", { action: "list" }, undefined, undefined, member.ctx);
+		check("approved decisions leave the live list", !spentList.content[0].text.includes("Which storage?"));
+		await tool.execute(
+			"remove-large",
+			{ action: "retract", id: oversized.details?.id },
+			undefined,
+			undefined,
+			member.ctx,
+		);
+		const noticesBeforeExpiry = member.customs.filter((entry) =>
+			entry.message.content.includes(commit.details.id),
+		).length;
+		writeFileSync(
+			join(requests, `${commit.details.id}.json`),
+			JSON.stringify({ ...requestOf(commit.details.id), at: Date.now() - 8 * 86400000 }),
+		);
+		member.heartbeat();
+		await member.pump(150);
+		check(
+			"spent commit expires without waking its member",
+			requestOf(commit.details.id).state === "expired" &&
+				member.customs.filter((entry) => entry.message.content.includes(commit.details.id)).length ===
+					noticesBeforeExpiry,
+		);
+		const binary = join(root, "approval-bin");
+		mkdirSync(binary);
+		const remote = join(binary, "remote.json");
+		const commands = join(binary, "commands.log");
+		const sha = "a".repeat(40);
+		const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(commands)}, args.join(" ") + "\\n");
+const pull = JSON.parse(fs.readFileSync(${JSON.stringify(remote)}, "utf8"));
+if (args[0] === "pr" && args[1] === "view") console.log(JSON.stringify({headRefOid:pull.headRefOid,state:pull.state}));
+else if (args[0] === "api" && args[1] === "graphql") {
+ const aliases = [...args.join(" ").matchAll(/(w\\d+): repository/g)];
+ console.log(JSON.stringify({data:Object.fromEntries(aliases.map(match => [match[1],{pullRequest:pull}]))}));
+} else if (args[0] === "pr" && args[1] === "merge") {
+ if (pull.failMerge) process.exit(1);
+} else process.exit(1);
+`;
+		writeFileSync(join(binary, "gh"), script, { mode: 0o755 });
+		const previousPath = process.env.PATH;
+		process.env.PATH = `${binary}:${previousPath}`;
+		const writePull = (extra = {}) =>
+			writeFileSync(
+				remote,
+				JSON.stringify({
+					number: 7,
+					state: "OPEN",
+					isDraft: false,
+					headRefOid: sha,
+					baseRefName: "main",
+					baseRefOid: "b".repeat(40),
+					baseRepository: { nameWithOwner: "owner/repo", defaultBranchRef: { name: "main" } },
+					reviews: { nodes: [] },
+					comments: { nodes: [] },
+					mergeable: "MERGEABLE",
+					statusCheckRollup: {
+						commit: { oid: sha },
+						contexts: {
+							pageInfo: { hasNextPage: false },
+							nodes: [{ __typename: "StatusContext", context: "codecov/patch", state: "SUCCESS" }],
+						},
+					},
+					...extra,
+				}),
+			);
+		const tick = async (holder = member) => {
+			const watchFile = join(root, "notify-telegram/graph/watches", member.id, "owner+repo+7.json");
+			const before = statSync(watchFile).mtimeMs;
+			jump(61000);
+			const deadline = performance.now() + 4000;
+			holder.heartbeat();
+			await holder.pump(20);
+			while (statSync(watchFile).mtimeMs === before && performance.now() < deadline) await settle(20);
+			if (statSync(watchFile).mtimeMs === before)
+				throw new Error("The owner/repo/7 watch poll did not finish within four seconds");
+			await holder.pump(100);
+		};
+		const merge = async () => {
+			writePull();
+			const proposal = await tool.execute(
+				"merge",
+				{ kind: "merge", pr: "https://github.com/owner/repo/pull/7" },
+				undefined,
+				undefined,
+				member.ctx,
+			);
+			await tap(proposal.details.id, "l");
+			return proposal.details.id;
+		};
+		const green = await merge();
+		check("merge tap arms the recorded head", requestOf(green).state === "armed");
+		await member.tools
+			.get("pr_watch")
+			.execute(
+				"unwatch-armed",
+				{ action: "remove", url: "https://github.com/owner/repo/pull/7" },
+				undefined,
+				undefined,
+				member.ctx,
+			);
+		check(
+			"armed merge retains a watch after subscription removal",
+			existsSync(join(root, "notify-telegram/graph/watches", member.id, "owner+repo+7.json")),
+		);
+		await tick();
+		check(
+			"green merge uses squash and the approved SHA",
+			requestOf(green).state === "done" &&
+				readFileSync(commands, "utf8").includes(`pr merge 7 --repo owner/repo --squash --match-head-commit ${sha}`),
+		);
+		const previousFetch = globalThis.fetch;
+		globalThis.fetch = (url, init) =>
+			String(url).startsWith("https://api.codecov.io/")
+				? Promise.resolve({ ok: true, json: async () => ({ totals: { coverage: 90 } }) })
+				: previousFetch(url, init);
+		const missingPatch = await merge();
+		writePull({
+			statusCheckRollup: {
+				commit: { oid: sha },
+				contexts: {
+					pageInfo: { hasNextPage: false },
+					nodes: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS" }],
+				},
+			},
+		});
+		await tick();
+		check("missing patch status cannot spend merge approval", requestOf(missingPatch).state === "armed");
+		writePull();
+		await tick();
+		check("late patch status releases the approved merge", requestOf(missingPatch).state === "done");
+		globalThis.fetch = previousFetch;
+		const moved = await merge();
+		writePull({ headRefOid: "c".repeat(40) });
+		await tick();
+		check("a moved merge head becomes stale", requestOf(moved).state === "stale");
+		const red = await merge();
+		writePull({
+			statusCheckRollup: {
+				commit: { oid: sha },
+				contexts: {
+					pageInfo: { hasNextPage: false },
+					nodes: [{ __typename: "StatusContext", context: "codecov/patch", state: "FAILURE" }],
+				},
+			},
+		});
+		await tick();
+		check(
+			"red codecov keeps permission armed and records one notice per head",
+			requestOf(red).state === "armed" && requestOf(red).redHead === sha,
+		);
+		await tick();
+		check("red polling leaves the same approved head armed", requestOf(red).state === "armed");
+		writePull({ mergeable: "CONFLICTING" });
+		await tick();
+		check("merge conflict stays armed", requestOf(red).state === "armed" && requestOf(red).conflictHead === sha);
+		writePull({
+			statusCheckRollup: {
+				commit: { oid: sha },
+				contexts: {
+					pageInfo: { hasNextPage: true },
+					nodes: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS" }],
+				},
+			},
+		});
+		await tick();
+		check("truncated check lists cannot spend merge approval", requestOf(red).state === "armed");
+		writePull({ state: "MERGED" });
+		await tick();
+		check("merged elsewhere settles an armed request", requestOf(red).state === "done");
+		const closed = await merge();
+		writePull({ state: "CLOSED" });
+		await tick();
+		check("closed unmerged request becomes stale", requestOf(closed).state === "stale");
+		const expired = await merge();
+		writeFileSync(
+			join(requests, `${expired}.json`),
+			JSON.stringify({ ...requestOf(expired), at: Date.now() - 8 * 86400000 }),
+		);
+		member.heartbeat();
+		await member.pump(100);
+		check("seven-day expiry disarms merge permission", requestOf(expired).state === "expired");
+		const cancelled = await merge();
+		await tool.execute("disarm", { action: "retract", id: cancelled }, undefined, undefined, member.ctx);
+		check("retract disarms merge permission", requestOf(cancelled).state === "retracted");
+		const failed = await merge();
+		writePull({ failMerge: true });
+		await tick();
+		check("merge command failure leaves a retryable request", requestOf(failed).state === "failed");
+		writePull();
+		await tap(failed, "l");
+		check(
+			"retry redraws the armed merge decline button",
+			called("editMessageText")
+				.findLast((call) => call.body.message_id === requestOf(failed).messageId)
+				?.body.reply_markup.inline_keyboard.flat()
+				.some((button) => button.callback_data === `u:${failed}:c`),
+		);
+		await tick();
+		check("retry rechecks the approved head before merging", requestOf(failed).state === "done");
+		const interrupted = await merge();
+		writeFileSync(
+			join(requests, `${interrupted}.json`),
+			JSON.stringify({ ...requestOf(interrupted), state: "running", stateAt: Date.now() - 240000, launchPid: deadPid }),
+		);
+		member.heartbeat();
+		await member.pump(100);
+		check("interrupted merge command recovers to armed", requestOf(interrupted).state === "armed");
+		await tick();
+		check("recovered merge completes against the same SHA", requestOf(interrupted).state === "done");
+		const restart = await merge();
+		const restoredWatch = join(root, "notify-telegram/graph/watches", member.id, "owner+repo+7.json");
+		unlinkSync(restoredWatch);
+		member.heartbeat();
+		await member.pump(150);
+		check("armed merge restores its missing watch", existsSync(restoredWatch));
+		rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+		const replacement = spawn("approval-replacement", "/tmp");
+		await replacement.fire("session_start");
+		await tick(replacement);
+		check("a replacement poller resumes armed merge permission", requestOf(restart).state === "done");
+		await replacement.fire("session_shutdown");
+		process.env.PATH = previousPath;
+		for (const file of readdirSync(requests).filter((file) => file.endsWith(".json"))) {
+			if (JSON.parse(readFileSync(join(requests, file), "utf8")).requester === member.id)
+				unlinkSync(join(requests, file));
+		}
+		rmSync(join(root, "notify-telegram/graph/watches", member.id), { recursive: true, force: true });
+	}
+	await member.fire("session_shutdown");
+	writeConfig();
+	clockSkew = fixtureClock;
+}
+
 heading("review documents");
 {
 	const directory = join(root, "review-worktree");
@@ -15195,7 +15571,7 @@ else if (args[0] === "pr" && args[1] === "create") {
 			.filter((call) => call.body.message_id === requestOf(id).messageId)
 			.at(-1)?.body;
 	check("notify_pr registers a strict proposal tool", requester.tools.get("notify_pr")?.strict === true);
-	const proposed = await invoke(fields);
+	const proposed = await invoke({ ...fields, mergeWhenGreen: true });
 	const validProposal = requestOf(proposed.details.id);
 	writeFileSync(join(requests, `${proposed.details.id}.json`), JSON.stringify({ ...validProposal, state: "invented" }));
 	const damagedProposal = await invoke({ action: "retract", id: proposed.details.id });
@@ -15245,6 +15621,16 @@ else if (args[0] === "pr" && args[1] === "create") {
 		"PR success adds a requester watch and shows its link",
 		readdirSync(join(root, "notify-telegram/graph/watches", requester.id)).length > 0 &&
 			lastEdit(id)?.text.includes("/pull/42"),
+	);
+	const mergeApproval = readdirSync(requests)
+		.filter((file) => file.endsWith(".json"))
+		.map((file) => JSON.parse(readFileSync(join(requests, file), "utf8")))
+		.find((request) => request.kind === "merge" && request.url.endsWith("/pull/42"));
+	check(
+		"mergeWhenGreen files separate permission for the opened head",
+		mergeApproval?.state === "pending" &&
+			mergeApproval.sha === validProposal.sha &&
+			mergeApproval.requester === requester.id,
 	);
 	await tap(id, "l");
 	check("closed PR card answers with its state", lastCall("answerCallbackQuery").body.text.includes("done"));

@@ -26,6 +26,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { type ApprovalEvent, type ApprovalKind, type ApprovalState, approvalTransition } from "./approval.ts";
 import {
 	computePatchCoverage,
 	coverageLine,
@@ -1371,7 +1372,7 @@ const LAUNCH_REQUEST_STATES: readonly LaunchRequestState[] = [
 const WAITED_LAUNCH_STATES: readonly LaunchRequestState[] = ["pending", "launching", "failed"];
 
 interface RequestBase {
-	kind: "launch" | "pr" | "push" | "session";
+	kind: "launch" | "pr" | "push" | "session" | ApprovalKind;
 	id: string;
 	requester: string;
 	owner: string;
@@ -1467,14 +1468,15 @@ const ACTION_REQUEST_STATES: readonly ActionRequestState[] = [
 	"expired",
 ];
 
-type RequestState = LaunchRequestState | ActionRequestState;
-const REQUEST_STATES = new Set<RequestState>([...LAUNCH_REQUEST_STATES, ...ACTION_REQUEST_STATES]);
+type RequestState = LaunchRequestState | ActionRequestState | ApprovalState;
+const REQUEST_STATES = new Set<RequestState>([...LAUNCH_REQUEST_STATES, ...ACTION_REQUEST_STATES, "approved", "armed"]);
 
 const ACTION_REQUEST_TIMEOUT_MS = 60_000;
 
 interface PrRequest extends RequestBase {
 	kind: "pr";
 	coverageApplicable?: boolean;
+	mergeWhenGreen?: boolean;
 	state: ActionRequestState;
 	base: string;
 	branch: string;
@@ -1524,14 +1526,65 @@ interface SessionRequest extends RequestBase, ModelChoice {
 	created: boolean;
 }
 
+interface ApprovalRequest extends RequestBase {
+	kind: ApprovalKind;
+	state: ApprovalState;
+	worktree: string;
+	summary: string;
+	condition: string;
+	url: string;
+	number: number;
+	sha: string;
+	question: string;
+	context: string;
+	options: string[];
+	choice: number | null;
+	redHead: string;
+	conflictHead: string;
+}
+
 type ActionRequest = PrRequest | PushRequest | SessionRequest;
-type RequestCard = LaunchRequest | ActionRequest;
+type RequestCard = LaunchRequest | ActionRequest | ApprovalRequest;
+
+/** Narrows approvals from executable proposal cards. */
+function isApproval(request: RequestCard): request is ApprovalRequest {
+	return request.kind === "commit" || request.kind === "merge" || request.kind === "decision";
+}
+
+/** Reads the durable permission and its notification markers. */
+function parseApprovalRequest(raw: unknown): ApprovalRequest | null {
+	const request = parseRequestBase(raw);
+	if (request === null || !["commit", "merge", "decision"].includes(request.kind)) return null;
+	if (
+		(!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState) &&
+			request.state !== "approved" &&
+			request.state !== "armed") ||
+		request.state === "superseded"
+	)
+		return null;
+	for (const key of [
+		"worktree",
+		"summary",
+		"condition",
+		"url",
+		"sha",
+		"question",
+		"context",
+		"redHead",
+		"conflictHead",
+	])
+		if (typeof request[key] !== "string") return null;
+	if (typeof request.number !== "number" || (request.choice !== null && typeof request.choice !== "number"))
+		return null;
+	if (!Array.isArray(request.options) || !request.options.every((option) => typeof option === "string")) return null;
+	return request as unknown as ApprovalRequest;
+}
 
 function parseRequestBase(raw: unknown): (RequestBase & Record<string, unknown>) | null {
 	if (raw === null || typeof raw !== "object") return null;
 	const request = raw as Record<string, unknown>;
 	const kind = request.kind === undefined ? "launch" : request.kind;
-	if (kind !== "launch" && kind !== "pr" && kind !== "push" && kind !== "session") return null;
+	if (!["launch", "pr", "push", "session", "commit", "merge", "decision"].includes(String(kind))) return null;
 	if (!isStateToken(request.id) || !isStateToken(request.requester)) return null;
 	for (const key of ["owner", "name", "error"]) {
 		if (typeof request[key] !== "string") return null;
@@ -1602,6 +1655,7 @@ function parseSessionRequest(raw: unknown): SessionRequest | null {
 function parseRequest(raw: unknown): RequestCard | null {
 	if (raw === null || typeof raw !== "object") return null;
 	const kind = (raw as Record<string, unknown>).kind;
+	if (kind === "commit" || kind === "merge" || kind === "decision") return parseApprovalRequest(raw);
 	if (kind === "push") return parsePushRequest(raw);
 	if (kind === "session") return parseSessionRequest(raw);
 	return kind === "pr" ? parsePrRequest(raw) : parseLaunchRequest(raw);
@@ -9355,13 +9409,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		for (const request of allRequests()) {
 			const waiting =
 				request.kind !== "launch"
-					? ["pending", "running", "failed"].includes(request.state)
+					? ["pending", "armed", "running", "failed"].includes(request.state)
 					: WAITED_LAUNCH_STATES.includes(request.state);
 			if (request.requester === sessionId && waiting) {
 				waits.push(
 					request.kind === "session"
 						? `the fresh session card for ${request.title}`
-						: `the ${request.kind === "pr" ? "PR" : request.kind === "push" ? "push" : "launch"} card for ${request.owner}/${request.name}`,
+						: isApproval(request)
+							? `${request.kind} approval for ${request.kind === "decision" ? request.question : request.kind === "commit" ? request.worktree : request.url}`
+							: `the ${request.kind === "pr" ? "PR" : request.kind === "push" ? "push" : "launch"} card for ${request.owner}/${request.name}`,
 				);
 			}
 		}
@@ -9502,9 +9558,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			}
 			// A launch outcome is a status update, so it is written by no one and answers to no one.
 			if (item.kind === "launch") {
+				const request = readRequest(item.requestId);
+				const delivery = request !== null && isApproval(request) ? wake : news;
 				pi.sendMessage(
 					{ customType: DEPENDENCY_MESSAGE_TYPE, content: launchText(item), display: true, details: item },
-					news,
+					delivery,
 				);
 				continue;
 			}
@@ -12202,7 +12260,101 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
-	/** Reads every watch, fetches the watched pull requests in batched queries and sends each new event once. */
+	/** Rechecks each approved head against the complete watch verdict before spending permission. */
+	async function pollMergeRequests(watch: PrWatch, data: WatchFetch["data"]): Promise<void> {
+		const patchGreen =
+			data?.contexts.some((context) =>
+				context.__typename === "StatusContext"
+					? context.context === "codecov/patch" && context.state === "SUCCESS"
+					: context.name === "codecov/patch" && context.status === "COMPLETED" && context.conclusion === "SUCCESS",
+			) ?? false;
+		const requests = allRequests();
+		const armed = requests.some(
+			(request) =>
+				isApproval(request) &&
+				request.kind === "merge" &&
+				request.state === "armed" &&
+				request.owner === watch.owner &&
+				request.name === watch.name &&
+				request.number === watch.number,
+		);
+		const coveragePending =
+			armed &&
+			data !== null &&
+			verdictOf(data) === "green" &&
+			!patchGreen &&
+			(await readCoverageTarget(`${watch.owner}/${watch.name}`.toLowerCase(), data.baseOid)).reported;
+		for (const request of requests) {
+			if (
+				!isApproval(request) ||
+				request.kind !== "merge" ||
+				request.owner !== watch.owner ||
+				request.name !== watch.name ||
+				request.number !== watch.number
+			)
+				continue;
+			if (data?.state === "MERGED") {
+				await advanceApproval(request, "merged");
+				continue;
+			}
+			if (data === null || data.state === "CLOSED") {
+				await advanceApproval(request, "closed");
+				continue;
+			}
+			if (data.headRefOid !== request.sha) {
+				await advanceApproval(request, "moved");
+				continue;
+			}
+			if (request.state !== "armed") continue;
+			if (verdictOf(data) === "red") {
+				if (request.redHead !== data.headRefOid) {
+					const updated = await changeRequest(request, { redHead: data.headRefOid });
+					if (updated !== null)
+						tellRequester(updated, `Merge remains armed for ${request.url}. Checks are red for ${request.sha}.`);
+				}
+				continue;
+			}
+			if (data.mergeable === "CONFLICTING") {
+				if (request.conflictHead !== data.headRefOid) {
+					const updated = await changeRequest(request, { conflictHead: data.headRefOid });
+					if (updated !== null)
+						tellRequester(updated, `Merge remains armed for ${request.url}. The approved head has a merge conflict.`);
+				}
+				continue;
+			}
+			if (
+				verdictOf(data) !== "green" ||
+				coveragePending ||
+				data.checksHaveNextPage !== false ||
+				data.mergeable !== "MERGEABLE" ||
+				data.isDraft
+			)
+				continue;
+			const running = await advanceApproval(request, "green", { launchPid: process.pid, error: "" });
+			if (running === null) continue;
+			const result = await run(
+				"gh",
+				[
+					"pr",
+					"merge",
+					String(request.number),
+					"--repo",
+					`${request.owner}/${request.name}`,
+					"--squash",
+					"--match-head-commit",
+					request.sha,
+				],
+				ACTION_REQUEST_TIMEOUT_MS,
+			);
+			await advanceApproval(
+				running,
+				result.ok ? "success" : "failure",
+				result.ok ? {} : { error: clip(result.stderr, 400) },
+			);
+		}
+	}
+
+	/** Fetches watched pull requests and sends each new event once. */
 	async function pollWatches(): Promise<void> {
 		if (watchPollInFlight) return;
 		watchPollInFlight = true;
@@ -12274,6 +12426,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const got = byKey.get(keyOf(watch));
 				// A failed batch, or a per-PR error that is not a disappearance, keeps this watch's state.
 				if (got === undefined || (got.data === null && !got.gone)) continue;
+				await pollMergeRequests(watch, got.data);
 				const { events, next } = diffWatch(watch, got.data);
 				const parent = parentChange(watch, got.data);
 				const live = isLiveSession(session);
@@ -13203,7 +13356,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	): Promise<void> {
 		const settled = await changeRequest(request, { ...changes, state, stateAt: Date.now() } as Partial<Request>);
 		if (settled === null) return;
-		if (state === "done" && settled.kind === "pr") ensureWatch(request.requester, settled.url);
+		if (state === "done" && settled.kind === "pr") {
+			ensureWatch(request.requester, settled.url);
+			if (settled.mergeWhenGreen) await ensureMergeApproval(settled);
+		}
 		tellRequester(settled, text);
 		detach(() => redrawRequestCard(cfg, settled), "action card");
 	}
@@ -13457,9 +13613,316 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		await settleActionRequest(cfg, request, "failed", error, { error });
 	}
 
+	/** Recovers the merge permission paired with an opened PR exactly once. */
+	async function ensureMergeApproval(request: PrRequest): Promise<void> {
+		const key = prWatchKeyOf(request.url);
+		if (key === null) return;
+		await createApproval({
+			id: `${request.id}-merge`,
+			kind: "merge",
+			requester: request.requester,
+			...key,
+			sha: request.sha,
+			url: request.url,
+			head: request.head,
+			summary: `Squash ${request.url} when every check is green and it merges cleanly.`,
+		});
+	}
+
+	/** Persists an approval request before publishing its card. */
+	async function createApproval(
+		input: Partial<ApprovalRequest> & Pick<ApprovalRequest, "kind" | "requester">,
+	): Promise<ApprovalRequest> {
+		const now = Date.now();
+		const request: ApprovalRequest = {
+			id: randomUUID(),
+			owner: "",
+			name: "",
+			messageId: null,
+			at: now,
+			stateAt: now,
+			state: "pending",
+			error: "",
+			head: "",
+			launchPid: 0,
+			worktree: "",
+			summary: "",
+			condition: "",
+			url: "",
+			number: 0,
+			sha: "",
+			question: "",
+			context: "",
+			options: [],
+			choice: null,
+			redHead: "",
+			conflictHead: "",
+			...input,
+		};
+		if (parsedLength(toTelegramHtml(requestText(request))) > TELEGRAM_TEXT_MAX)
+			throw new Error("The approval card exceeds Telegram's message limit. Shorten its text.");
+		mkdirSync(REQUESTS_DIR, { recursive: true, mode: 0o700 });
+		const existing = await withFileLock(join(REQUESTS_DIR, "proposals.lock"), 10_000, () => {
+			const stored = readRequest(request.id);
+			if (stored !== null && isApproval(stored)) return stored;
+			writePrivateJson(REQUESTS_DIR, `${request.id}.json`, request);
+			return null;
+		});
+		if (existing !== null) return existing;
+		if (request.kind === "merge") {
+			ensureWatch(request.requester, request.url);
+			const directory = join(WATCH_DIR, request.requester);
+			const filename = `${prWatchName(request.owner, request.name, request.number)}.json`;
+			const watch = prWatchOf(readJsonFile(join(directory, filename)));
+			if (watch?.ended) writePrivateJson(directory, filename, { ...watch, ended: false, seeded: false });
+		}
+		if (config !== null) {
+			const sent = await callTelegram<TelegramMessage>(
+				config,
+				"sendMessage",
+				{
+					chat_id: config.chatId,
+					text: toTelegramHtml(requestText(request)),
+					parse_mode: "HTML",
+					reply_markup: { inline_keyboard: requestButtons(request) },
+				},
+				15_000,
+			);
+			if (isTelegramMessageId(sent?.message_id)) {
+				const updated = await changeRequest(request, { messageId: sent.message_id });
+				if (updated !== null) return updated;
+			}
+		}
+		return request;
+	}
+
+	/** Applies one durable event and reports its outcome to the requesting member. */
+	async function advanceApproval(
+		request: ApprovalRequest,
+		event: ApprovalEvent,
+		changes: Partial<ApprovalRequest> = {},
+	): Promise<ApprovalRequest | null> {
+		const state = approvalTransition(request.kind, request.state, event);
+		if (state === request.state) return null;
+		const updated = await changeRequest(request, { ...changes, state, stateAt: Date.now() });
+		if (updated === null) return null;
+		if (!(event === "expire" && request.state === "approved"))
+			tellRequester(
+				updated,
+				`${updated.kind} request ${updated.id} ${state}.${updated.choice === null ? "" : ` Luca chose ${updated.options[updated.choice]}.`}${updated.error ? ` ${updated.error}` : ""}`,
+			);
+		if (config !== null && !(updated.kind === "merge" && event === "approve" && state === "running")) {
+			const cfg = config;
+			detach(() => redrawRequestCard(cfg, updated), "approval card");
+		}
+		return updated;
+	}
+
+	/** Handles the exact request approved by Luca's tap. */
+	async function answerApprovalCallback(
+		cfg: Config,
+		callback: TelegramCallbackQuery,
+		request: ApprovalRequest,
+		action: string,
+	): Promise<void> {
+		const choice = /^o[0-5]$/u.test(action) ? Number(action.slice(1)) : null;
+		let toast = `That request is ${request.state}.`;
+		if (request.kind === "commit" && action === "l" && request.state === "pending") {
+			const [tree, head] = await Promise.all([
+				run("git", ["-C", request.worktree, "rev-parse", "--is-inside-work-tree"], 10_000),
+				run("git", ["-C", request.worktree, "rev-parse", "--verify", "HEAD"], 10_000),
+			]);
+			if (!tree.ok || tree.stdout !== "true" || (head.ok ? head.stdout : "") !== request.sha) {
+				await advanceApproval(request, "moved", {
+					error: "The worktree head moved or is unavailable. Request approval again.",
+				});
+				await callTelegram(
+					cfg,
+					"answerCallbackQuery",
+					{ callback_query_id: callback.id, text: "The worktree head changed." },
+					10_000,
+				);
+				return;
+			}
+		}
+		if (action === "c" || action === "l" || choice !== null) {
+			if (request.kind !== "decision" || action === "c" || (choice !== null && choice < request.options.length)) {
+				const updated = await advanceApproval(request, action === "c" ? "decline" : "approve", { choice });
+				if (updated !== null) {
+					toast = `Request ${updated.state}.`;
+					if (updated.state === "running" && updated.kind === "merge") {
+						const armed = await changeRequest(updated, { state: "armed", stateAt: Date.now() });
+						if (armed !== null) {
+							ensureWatch(armed.requester, armed.url);
+							await redrawRequestCard(cfg, armed);
+						}
+					}
+				}
+			}
+		}
+		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text: toast }, 10_000);
+	}
+
+	registerTool({
+		name: "approval",
+		label: "Approval",
+		description:
+			"Request non-blocking permission for a commit, a head-pinned merge, or a decision through a Telegram card. The member checks commit conditions and the poller checks merge conditions. Use `retract` before permission is spent, or `list` to read pending requests.",
+		approval: "read",
+		strict: true,
+		parameters: z.object({
+			action: z.enum(["request", "retract", "list"]).optional(),
+			kind: z.enum(["commit", "merge", "decision"]).optional(),
+			id: z.string().optional(),
+			worktree: z.string().optional(),
+			summary: z.string().optional(),
+			condition: z.string().optional(),
+			pr: z.string().optional(),
+			question: z.string().optional(),
+			context: z.string().optional(),
+			options: z.array(z.string()).optional(),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const input = params as {
+				action?: string;
+				kind?: ApprovalKind;
+				id?: string;
+				worktree?: string;
+				summary?: string;
+				condition?: string;
+				pr?: string;
+				question?: string;
+				context?: string;
+				options?: string[];
+			};
+			const fail = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
+			if (input.action === "list") {
+				const requests = allRequests()
+					.filter((request) => ["pending", "armed", "running", "launching", "failed"].includes(request.state))
+					.sort((left, right) => left.at - right.at || left.id.localeCompare(right.id));
+				return {
+					content: [
+						{
+							type: "text",
+							text: requests.length
+								? requests.map((request) => `${request.id}\n${requestText(request)}`).join("\n\n")
+								: "No pending requests.",
+						},
+					],
+				};
+			}
+			if (input.action === "retract") {
+				const request = readRequest(input.id ?? "");
+				if (request === null || !isApproval(request) || request.requester !== sessionId)
+					return fail("Name an approval requested by this session.");
+				const updated = await advanceApproval(request, "retract");
+				if (updated === null) return fail(`Permission is ${request.state} and cannot retract.`);
+				return { content: [{ type: "text", text: `Retracted ${request.id}.` }], details: { id: request.id } };
+			}
+			if (config === null) return fail("Pair Telegram before requesting approval.");
+			if (input.kind !== "commit" && input.kind !== "merge" && input.kind !== "decision")
+				return fail("Choose commit, merge or decision.");
+			const proposal: Partial<ApprovalRequest> & Pick<ApprovalRequest, "kind" | "requester"> = {
+				kind: input.kind,
+				requester: sessionId,
+				head: messageHead(ctx),
+			};
+			if (input.kind === "commit") {
+				if (!input.worktree || !isAbsolute(input.worktree) || !existsSync(input.worktree) || !input.summary?.trim())
+					return fail("Supply an existing absolute worktree and a summary.");
+				const [tree, head, remote] = await Promise.all([
+					run("git", ["-C", input.worktree, "rev-parse", "--is-inside-work-tree"], 10_000),
+					run("git", ["-C", input.worktree, "rev-parse", "--verify", "HEAD"], 10_000),
+					run("git", ["-C", input.worktree, "remote", "get-url", "origin"], 10_000),
+				]);
+				if (!tree.ok || tree.stdout !== "true") return fail("The worktree must be a Git checkout.");
+				Object.assign(proposal, {
+					worktree: input.worktree,
+					summary: input.summary.trim(),
+					condition: input.condition?.trim() ?? "",
+					name: basename(input.worktree),
+					...githubRepoOf(
+						remote.stdout
+							.replace(/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)/u, "")
+							.replace(/\.git\/?$/u, ""),
+					),
+					sha: head.ok ? head.stdout : "",
+				});
+			} else if (input.kind === "decision") {
+				if (
+					!input.question?.trim() ||
+					!input.context?.trim() ||
+					!input.options ||
+					input.options.length < 2 ||
+					input.options.length > 6 ||
+					input.options.some((option) => !option.trim())
+				)
+					return fail("Supply a question, context and two to six nonempty options.");
+				Object.assign(proposal, {
+					question: input.question.trim(),
+					context: input.context.trim(),
+					options: input.options,
+				});
+			} else {
+				const key = prWatchKeyOf(input.pr ?? "");
+				if (key === null) return fail("Supply a GitHub pull request URL.");
+				try {
+					const pull = await githubJson<{ headRefOid: string; state: string }>([
+						"pr",
+						"view",
+						String(key.number),
+						"--repo",
+						`${key.owner}/${key.name}`,
+						"--json",
+						"headRefOid,state",
+					]);
+					if (pull.state !== "OPEN" || !/^[a-f0-9]{40,64}$/u.test(pull.headRefOid))
+						return fail("The pull request must be open with a readable head.");
+					Object.assign(proposal, key, {
+						url: input.pr,
+						sha: pull.headRefOid,
+						summary: `Squash ${input.pr} when every check is green and it merges cleanly.`,
+					});
+				} catch (error) {
+					return fail(`Could not read the pull request. ${String(error)}`);
+				}
+			}
+			try {
+				const request = await createApproval(proposal);
+				return {
+					content: [
+						{ type: "text", text: `Approval ${request.id} is pending. Keep working until its outcome arrives.` },
+					],
+					details: { id: request.id },
+				};
+			} catch (error) {
+				return fail(String(error));
+			}
+		},
+	});
+
 	/** The card's buttons while its request waits on a tap. A running launch shows none until it settles. */
 	function requestButtons(request: RequestCard): InlineButton[][] {
 		const open = request.state === "pending" || request.state === "failed";
+		if (isApproval(request)) {
+			if (!open && request.state !== "armed") return [];
+			const decline = { text: "Not yet", callback_data: `u:${request.id}:c` };
+			if (request.state === "armed") return [[decline]];
+			if (request.kind === "decision")
+				return [
+					...request.options.map((option, index) => [{ text: option, callback_data: `u:${request.id}:o${index}` }]),
+					[decline],
+				];
+			return [
+				[
+					{
+						text: request.kind === "merge" ? "Approve merge when green" : "Approve commit",
+						callback_data: `u:${request.id}:l`,
+					},
+					decline,
+				],
+			];
+		}
 		const proposed = request.kind === "launch" || request.kind === "session" ? request.model : null;
 		if (request.kind !== "launch") {
 			const closed = !open ? { disabled: {} } : {};
@@ -13533,6 +13996,21 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	/** The card's full text, the requester's head on top and the state body below. */
 	function requestText(request: RequestCard): string {
+		if (isApproval(request))
+			return [
+				request.head,
+				`**${request.kind} approval** · ${request.state}`,
+				request.summary,
+				request.url,
+				request.sha,
+				request.worktree,
+				request.condition,
+				request.question,
+				request.context,
+				...request.options.map((option, index) => `${index + 1}. ${option}`),
+			]
+				.filter(Boolean)
+				.join("\n");
 		let body =
 			request.kind === "pr"
 				? prCardBody(request)
@@ -13584,8 +14062,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			requestId: request.id,
 			state: request.state,
 			text,
-			summary:
-				request.kind === "session"
+			summary: isApproval(request)
+				? `${request.kind} approval ${request.id} ${request.state}`
+				: request.kind === "session"
 					? `Fresh session proposal for ${request.title} ${request.state}`
 					: request.kind !== "launch"
 						? `${request.kind === "push" ? "Push" : "PR"} proposal for ${request.owner}/${request.name} ${request.state}`
@@ -13710,6 +14189,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			);
 			return;
 		}
+		if (isApproval(request)) {
+			await answerApprovalCallback(cfg, callback, request, action);
+			return;
+		}
 		if (request.kind !== "launch") {
 			await answerActionCallback(cfg, callback, request, action);
 			return;
@@ -13775,7 +14258,48 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	/** The poller's sweep of the request files, covering interrupted launches and the seven-day expiry. */
 	function requestTick(): void {
 		const now = Date.now();
+		const commitHeads = new Map<string, Promise<RunResult>>();
 		for (const request of allRequests()) {
+			if (
+				request.kind === "pr" &&
+				request.state === "done" &&
+				request.mergeWhenGreen &&
+				!readRequest(`${request.id}-merge`)
+			)
+				detach(() => ensureMergeApproval(request), "merge permission recovery");
+			if (isApproval(request)) {
+				if (request.kind === "merge" && request.state === "armed") ensureWatch(request.requester, request.url);
+				if (request.kind === "commit" && request.state === "pending" && now - request.at <= REQUEST_EXPIRY_MS) {
+					let head = commitHeads.get(request.worktree);
+					if (head === undefined) {
+						head = run("git", ["-C", request.worktree, "rev-parse", "--verify", "HEAD"], 10_000);
+						commitHeads.set(request.worktree, head);
+					}
+					const checking = head;
+					detach(async () => {
+						const result = await checking;
+						if (!result.ok || result.stdout !== request.sha)
+							await advanceApproval(request, "moved", {
+								error: "The worktree head moved or is unavailable. Request approval again.",
+							});
+					}, "commit head check");
+				}
+				if (["pending", "approved", "armed", "failed"].includes(request.state) && now - request.at > REQUEST_EXPIRY_MS)
+					detach(async () => {
+						await advanceApproval(request, "expire");
+					}, "approval expiry");
+				else if (
+					request.kind === "merge" &&
+					request.state === "running" &&
+					now - request.stateAt > ACTION_REQUEST_TIMEOUT_MS * 3 &&
+					!processRuns(request.launchPid)
+				)
+					detach(async () => {
+						const recovered = await changeRequest(request, { state: "armed", stateAt: Date.now(), launchPid: 0 });
+						if (recovered !== null) ensureWatch(recovered.requester, recovered.url);
+					}, "merge recovery");
+				continue;
+			}
 			if (request.kind !== "launch") {
 				const cfg = config;
 				if (cfg !== null) {
@@ -14172,6 +14696,21 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (watched === null || watched.ended) {
 					return refuse(`This session does not watch ${key.owner}/${key.name}#${key.number}.`);
 				}
+				const armed = allRequests().some(
+					(request) =>
+						isApproval(request) &&
+						request.kind === "merge" &&
+						request.requester === sessionId &&
+						request.owner === key.owner &&
+						request.name === key.name &&
+						request.number === key.number &&
+						["armed", "running"].includes(request.state),
+				);
+				if (armed)
+					return reply(
+						`Merge approval retains the watch for ${key.owner}/${key.name}#${key.number}. Retract the merge approval to stop it.`,
+						{ url },
+					);
 				removeStatePath(dir, `${name}.json`);
 				return reply(`Stopped watching ${key.owner}/${key.name}#${key.number}.`, { url });
 			}
@@ -16158,6 +16697,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			title: z.string().optional(),
 			body: z.string().optional(),
 			labels: z.array(z.string()).optional(),
+			mergeWhenGreen: z.boolean().optional(),
 			id: z.string().optional(),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -16245,6 +16785,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				request = {
 					kind: "pr",
 					coverageApplicable,
+					mergeWhenGreen: input.mergeWhenGreen === true,
 					id: randomUUID(),
 					requester: sessionId,
 					owner,
