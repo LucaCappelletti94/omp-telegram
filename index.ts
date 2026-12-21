@@ -9885,7 +9885,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// A launch outcome is a status update, so it is written by no one and answers to no one.
 			if (item.kind === "launch") {
 				const request = readRequest(item.requestId);
-				const delivery = request !== null && isApproval(request) ? wake : news;
+				const delivery =
+					request !== null && (isApproval(request) || request.kind === "push" || request.kind === "pr") ? wake : news;
 				if (delivery.triggerTurn && !turnActive && queuedTrigger === null) queuedTrigger = "automatic";
 				pi.sendMessage(
 					{ customType: DEPENDENCY_MESSAGE_TYPE, content: launchText(item), display: true, details: item },

@@ -15503,6 +15503,14 @@ heading("notify_push");
 		requestOf(proposed.details.id).state === "done" &&
 			git("--git-dir", bare, "rev-parse", "feature") === requestOf(proposed.details.id).sha,
 	);
+	await requester.pump(300);
+	const pushNews = requester.customs.find((entry) =>
+		String(entry.message.content).includes(`Pushed ${requestOf(proposed.details.id).sha}`),
+	);
+	check(
+		"a landed push starts a turn of its idle requester",
+		pushNews?.options.deliverAs === "aside" && pushNews?.options.triggerTurn === true,
+	);
 	const nothing = await invoke();
 	check("nothing to push is refused", nothing.isError && nothing.content[0].text.includes("nothing to push"));
 	git("-C", directory, "commit", "--allow-empty", "-m", "Second feature");
@@ -17091,6 +17099,14 @@ else if (args[0] === "pr" && args[1] === "create") {
 			),
 	);
 	await settle(150);
+	await requester.pump(300);
+	const openedNews = requester.customs.find(
+		(entry) => entry.message.details?.requestId === id && entry.message.details?.state === "done",
+	);
+	check(
+		"an opened PR starts a turn of its idle requester",
+		openedNews?.options.deliverAs === "aside" && openedNews?.options.triggerTurn === true,
+	);
 	check(
 		"PR success adds a requester watch and shows its link",
 		readdirSync(join(root, "notify-telegram/graph/watches", requester.id)).length > 0 &&
