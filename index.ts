@@ -6610,13 +6610,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	/**
 	 * The restart wave of the current-code poller: every record that still names other code and a live
-	 * process gets its tab reopened on the current code. Runs only while the poller's own stamp matches
-	 * the disk, so a stale poller that won a lock hand cannot restart sessions.
+	 * process gets its tab reopened on the current code. A poller on older code restarts one session at most,
+	 * and only while no session on the disk's code is live, so a current-code poller appears and drives the rest.
 	 */
 	async function runRestartWave(stampNow: string): Promise<void> {
 		try {
-			if (codeStamp !== stampNow || activeShutdownPlan() !== null) return;
+			if (activeShutdownPlan() !== null) return;
 			for (const [id, entry] of restartEntries) if (entry.outcome !== "") restartEntries.delete(id);
+			const older = codeStamp !== stampNow;
+			if (older && restartEntries.size > 0) return;
 			const candidates: Array<{ id: string; record: SessionRecord }> = [];
 			for (const { id, record } of allRecords()) {
 				if (id === sessionId || !isStateToken(id)) continue;
@@ -6662,6 +6664,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (activeShutdownPlan() !== null) break;
 				restartEntries.set(id, entry);
 				await startRestart(entry);
+				if (older) break;
 			}
 			const freshFailures = failures.filter((f) => reportedRestartFailures.get(f.id) !== f.reason);
 			if (freshFailures.length > 0) {
@@ -17553,6 +17556,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						({ record }) => record.codeStamp === stampNow && Date.now() - record.heartbeat <= LOCK_STALE_MS,
 					)
 				) {
+					// A restart this poller started is settled before the lock goes, or no poller ever confirms it.
+					if (ownsLock()) restartConfirmations(stampNow);
 					releaseLock();
 					releaseLock(DASHBOARD_LOCK_FILE);
 				}
