@@ -3705,8 +3705,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	const answer = (messageId: number | undefined): void => {
 		if (isTelegramMessageId(messageId)) answering = messageId;
 	};
-	/** Highest hop of an agent message delivered here since the last user input, or null. */
-	let chainHop: number | null = null;
+	/** Highest hop of an agent message delivered here since the last user input, 0 before any. */
+	let chainHop = 0;
 	/** Hop of each agent message delivered here, newest last, so an answer continues the chain it answers. */
 	const deliveredHops = new Map<string, number>();
 	/** Session messages the user is waiting on right now, so typing is claimed only while one is out. */
@@ -9624,7 +9624,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	/** Another session wrote this, so it answers no question and fires no `input`. */
 	function deliverAgentMessage(message: AgentMessage): void {
 		if (!turnActive && queuedTrigger !== "user") queuedTrigger = "agent";
-		chainHop = Math.max(chainHop ?? 0, message.hop);
+		chainHop = Math.max(chainHop, message.hop);
 		deliveredHops.set(message.id, message.hop);
 		if (deliveredHops.size > AGENT_HOPS_KEPT) deliveredHops.delete(deliveredHops.keys().next().value as string);
 		pi.sendMessage(
@@ -15426,9 +15426,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// A turn the user started answers to the user, so only an answer continues a chain. A turn an agent
 			// message started continues the highest hop it read, which bounds a loop with no human in it.
 			const hop =
-				turnTrigger === "user"
-					? (replyTo === undefined ? 0 : (deliveredHops.get(replyTo) ?? 0)) + 1
-					: (chainHop ?? 0) + 1;
+				turnTrigger === "user" ? (replyTo === undefined ? 0 : (deliveredHops.get(replyTo) ?? 0)) + 1 : chainHop + 1;
 			if (hop > AGENT_MAX_HOPS) {
 				return refuse(
 					`This message would be hop ${hop} of a chain limited to ${AGENT_MAX_HOPS} without a user prompt, so it was not sent. Report to your user instead.`,
@@ -17907,7 +17905,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		clearPaneState();
 		parkedWaits = [];
 		turnSummary = null;
-		chainHop = null;
+		chainHop = 0;
 		statusBlockUsed = false;
 		recoveryTurn = false;
 		retireQuestions(ctx, "Answered at the terminal.");

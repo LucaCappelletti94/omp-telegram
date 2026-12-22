@@ -19885,6 +19885,37 @@ heading("session_message between live sessions");
 		"in a turn the user started, an answer to hop 20 is still refused",
 		answer.isError === true && answer.details.sent === false,
 	);
+	const flood = Array.from({ length: 513 }, (_, index) => index.toString(16).padStart(12, "0"));
+	const floodDir = join(root, "notify-telegram/graph/pending", a.id);
+	mkdirSync(floodDir, { recursive: true });
+	for (const [index, id] of flood.entries())
+		writeFileSync(
+			join(floodDir, `m-${Date.now() + index}-${id}.json`),
+			JSON.stringify({
+				kind: "message",
+				at: Date.now() + index,
+				message: {
+					id,
+					text: `flood ${index}`,
+					hop: 19,
+					from: {
+						session: b.id,
+						emoji: hedgehog,
+						label: "beta work",
+						cwd: "/home/dev/work/beta",
+						tag: record(b.id).tag,
+					},
+				},
+			}),
+		);
+	await a.pump(300);
+	const recent = await exchange(a, b, { to: hedgehog, text: "about the last one", reply_to: flood.at(-1) });
+	check("an answer to a remembered message continues its chain", recent.details?.hop === 20);
+	const forgotten = await exchange(a, b, { to: hedgehog, text: "about the first one", reply_to: flood[0] });
+	check(
+		"an answer to a message past the remembered window starts a new chain in a turn the user started",
+		forgotten.details?.delivered === true && forgotten.details.hop === 1,
+	);
 
 	const unknown = await message(a, { to: "\u{1F996}", text: "hello?" });
 	check(
