@@ -19825,11 +19825,17 @@ heading("session_message between live sessions");
 	await settle(150);
 	jump(41 * 60_000);
 	for (const s of [a, b, c]) s.heartbeat();
+	writeFileSync(join(sessionsDir, `${c.id}.json`), JSON.stringify({ ...record(c.id), state: "", summary: "" }));
 	const agedLines = (await message(a, {})).content[0].text.split("\n");
 	const agedText = agedLines[agedLines.findIndex((line) => line.includes(hedgehog)) + 1] ?? "";
 	check(
 		"the listing shows a peer's last status with its age, so an outdated wait reads as outdated",
 		agedText.includes("Still waiting on the lock PR.") && agedText.includes("41 min ago"),
+	);
+	const quietLine = agedLines.findIndex((line) => line.includes(jelly));
+	check(
+		"a peer with no recorded state or status lists as idle with no status line",
+		agedLines[quietLine].includes("\u2014 idle \u2014") && !(agedLines[quietLine + 1] ?? "").includes("last status"),
 	);
 
 	const trafficBefore = telegramTraffic();
