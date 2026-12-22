@@ -19808,7 +19808,9 @@ heading("session_message between live sessions");
 	check("the listing names the caller's own badge", listText.includes(parrot));
 	check("the caller is not listed as its own peer", !listing.details.peers.some((peer) => peer.emoji === parrot));
 
+	// A whole turn, so no user trigger stays queued for the chain the hop checks build on this session.
 	await b.fire("input");
+	await b.fire("agent_start");
 	await b.tools.get("notify_status").execute(
 		"sm-status",
 		{
