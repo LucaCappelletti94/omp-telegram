@@ -15368,7 +15368,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					: `Live sessions:\n${live
 							.map(
 								({ record }) =>
-									`${badgeOf(record)} \u2014 tag ${record.tag} \u2014 ${record.state.length > 0 ? record.state : "idle"} \u2014 ${record.cwd}`,
+									`${badgeOf(record)} \u2014 tag ${record.tag} \u2014 ${record.state.length > 0 ? record.state : "idle"} \u2014 ${record.cwd}${
+										record.summary.length > 0
+											? `\n    last status ${Math.max(0, Math.round((Date.now() - record.summaryAt) / 60_000))} min ago: ${record.summary}`
+											: ""
+									}`,
 							)
 							.join("\n")}`;
 			const refuse = (reason: string) => ({
