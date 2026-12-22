@@ -19868,6 +19868,24 @@ heading("session_message between live sessions");
 	const fresh = await exchange(a, b, { to: hedgehog, text: "new question from the user" });
 	check("user input starts a fresh chain", fresh.details?.delivered === true && fresh.details.hop === 1);
 
+	// The chain left hedgehog's highest read hop at 19, and only parrot's user input reset parrot.
+	await b.fire("agent_start");
+	const relayed = await exchange(b, a, { to: parrot, text: "status after the chain" });
+	check(
+		"a turn an agent message started continues the highest hop it read, even without reply_to",
+		relayed.details?.delivered === true && relayed.details.hop === 20,
+	);
+	const instruction = await exchange(a, b, { to: hedgehog, text: "the user's next instruction" });
+	check(
+		"in a turn the user started, a message answering no agent message is hop 1 whatever hop it read",
+		instruction.details?.delivered === true && instruction.details.hop === 1,
+	);
+	const answer = await message(a, { to: hedgehog, text: "about that status", reply_to: relayed.details.id });
+	check(
+		"in a turn the user started, an answer to hop 20 is still refused",
+		answer.isError === true && answer.details.sent === false,
+	);
+
 	const unknown = await message(a, { to: "\u{1F996}", text: "hello?" });
 	check(
 		"an unknown badge is refused with the live peers listed",
