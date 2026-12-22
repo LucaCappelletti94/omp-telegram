@@ -22297,6 +22297,95 @@ check(
 	JSON.parse(readFileSync(join(root, "notify-telegram/poller.lock"), "utf8")).sessionId === vsPoller.id,
 );
 await vsFresh.fire("session_shutdown");
+
+// With no session on the disk's code, the older poller restarts one idle session so a current-code poller appears.
+{
+	mkdirSync(join(root, "sessions", "proj"), { recursive: true });
+	const bootFolder = join(root, "vs-folder-bootstrap");
+	mkdirSync(bootFolder, { recursive: true });
+	const bootIds = ["01a1f1b0-0000-7000-8000-0000000000b1", "01a1f1b0-0000-7000-8000-0000000000b2"];
+	const bootOld = [];
+	for (const id of bootIds) {
+		writeFileSync(join(root, "sessions", "proj", `2026-01-01T00-00-00Z_${id}.jsonl`), "{}\n");
+		const session = spawn(id, bootFolder, "Bootstrap candidate");
+		await session.fire("session_start");
+		const old = dummy(process.execPath, "-e", "setInterval(() => {}, 600000)");
+		bootOld.push(old);
+		writeFileSync(
+			join(sessionsDir, `${id}.json`),
+			JSON.stringify({
+				...record(id),
+				state: "idle",
+				tmux: "work",
+				tmuxWindow: 9,
+				tmuxPane: "%9",
+				lastInputAt: Date.now() - 3 * 60_000,
+				heartbeat: Date.now(),
+				codeStamp: "stale-stamp",
+				pid: old.pid,
+			}),
+		);
+	}
+	vsSet("pane_ok", "%9\n");
+	vsSet("pane_dead", "1");
+	vsSet("capture", "idle\n");
+	writeFileSync(stampFiles()[1], Buffer.concat([renderBytes, Buffer.from("\n// bootstrap stamp test\n")]));
+	const bootStamp = stampOf();
+	const bootHold = (id) => join(root, "notify-telegram/restart-held", `${id}.json`);
+	const bootNotices = () =>
+		called("sendMessage").filter((c) => String(c.body?.text ?? "").includes("could not be restarted")).length;
+	const noticesBefore = bootNotices();
+	const held = () => bootIds.filter((id) => existsSync(bootHold(id)));
+	vsSet("pane_pid", String(bootOld[0].pid));
+	// A wave from an earlier heartbeat may still be scanning, so heartbeats repeat until one starts on this disk.
+	for (let i = 0; i < 40 && held().length === 0; i++) {
+		vsPoller.heartbeat();
+		await settle(200);
+	}
+	await settle(300);
+	check(
+		"an older poller with no current-code session live restarts one idle session",
+		held().length === 1 &&
+			JSON.parse(readFileSync(join(root, "notify-telegram/poller.lock"), "utf8")).sessionId === vsPoller.id,
+		{ held: held(), lock: readFileSync(join(root, "notify-telegram/poller.lock"), "utf8") },
+	);
+	vsPoller.heartbeat();
+	await settle(300);
+	check("an older poller restarts no second session while its restart is in flight", held().length === 1);
+	const restarted = held()[0] ?? bootIds[0];
+	const back = spawn(restarted, bootFolder, "Bootstrap candidate");
+	await back.fire("session_start");
+	check("the restarted session comes back on the disk's code", record(restarted).codeStamp === bootStamp);
+	vsPoller.heartbeat();
+	await settle(100);
+	check(
+		"the older poller yields the locks once the restarted session is back",
+		!existsSync(join(root, "notify-telegram/poller.lock")),
+	);
+	await back.fire("session_shutdown");
+	for (const id of bootIds) {
+		writeFileSync(join(sessionsDir, `${id}.json`), JSON.stringify({ ...record(id), heartbeat: 0 }));
+	}
+	// The restart killed its candidate's stand-in already.
+	for (const old of bootOld) {
+		try {
+			process.kill(old.pid, "SIGKILL");
+		} catch {}
+	}
+	restoreStamp();
+	vsPoller.heartbeat();
+	await settle(50);
+	const skewBefore = clockSkew;
+	jump(2 * 60_000);
+	vsPoller.heartbeat();
+	await settle(100);
+	check(
+		"a bootstrap restart that came back is never reported as unconfirmed",
+		JSON.parse(readFileSync(join(root, "notify-telegram/poller.lock"), "utf8")).sessionId === vsPoller.id &&
+			bootNotices() === noticesBefore,
+	);
+	clockSkew = skewBefore;
+}
 process.kill(-vsHeldChild.pid, "SIGKILL");
 
 heading("the restart wave of the current-code poller");
