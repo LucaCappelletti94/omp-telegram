@@ -336,6 +336,8 @@ const WAKE_GAP_MS = 5_000;
 const PIN_SETTLE_MS = 60_000;
 /** A chain of agent messages ends here unless a user prompt starts a new one. */
 const AGENT_MAX_HOPS = 20;
+/** Delivered agent messages whose hop a session remembers for answers. */
+const AGENT_HOPS_KEPT = 512;
 /** How long a sender waits for the peer's drain, a few ticks of `DRAIN_MS`. */
 const AGENT_DELIVERY_WAIT_MS = 3_000;
 const AGENT_DELIVERY_POLL_MS = 100;
@@ -3703,8 +3705,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	const answer = (messageId: number | undefined): void => {
 		if (isTelegramMessageId(messageId)) answering = messageId;
 	};
-	/** Highest hop of an agent message delivered here since the last user input, or null. */
-	let chainHop: number | null = null;
+	/** Highest hop of an agent message delivered here since the last user input, 0 before any. */
+	let chainHop = 0;
+	/** Hop of each agent message delivered here, newest last, so an answer continues the chain it answers. */
+	const deliveredHops = new Map<string, number>();
 	/** Session messages the user is waiting on right now, so typing is claimed only while one is out. */
 	let sendsInFlight = 0;
 	let sendingTicks = 0;
@@ -5702,7 +5706,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	function approvalInbox(selected = readDashboard()?.page ?? 0, listAll = false): ApprovalInbox {
 		const entries = allRequests()
 			.filter((request) => ["pending", "armed", "running", "launching", "failed"].includes(request.state))
-			.sort((left, right) => left.at - right.at || left.id.localeCompare(right.id))
+			.sort((left, right) => right.at - left.at || left.id.localeCompare(right.id))
 			.map((request) => {
 				const complete = approvalLine(request);
 				const fullCard =
@@ -9620,7 +9624,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	/** Another session wrote this, so it answers no question and fires no `input`. */
 	function deliverAgentMessage(message: AgentMessage): void {
 		if (!turnActive && queuedTrigger !== "user") queuedTrigger = "agent";
-		chainHop = Math.max(chainHop ?? 0, message.hop);
+		chainHop = Math.max(chainHop, message.hop);
+		deliveredHops.set(message.id, message.hop);
+		if (deliveredHops.size > AGENT_HOPS_KEPT) deliveredHops.delete(deliveredHops.keys().next().value as string);
 		pi.sendMessage(
 			{
 				customType: AGENT_MESSAGE_TYPE,
@@ -15324,7 +15330,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "session_message",
 		label: "Session Message",
-		description: `Message another live omp session on this machine, addressed by the badge emoji it shows in Telegram, or by its tag when it has none. Call it with no \`to\` to list the live sessions with their badge, tag, state and folder. With \`to\` and \`text\`, the message reaches that session's agent at its next step without interrupting its tool calls, and wakes it when idle. Every message gets an \`id\`, and an answer passes it as \`reply_to\`. A chain of messages without a user prompt ends after ${AGENT_MAX_HOPS} hops and a send beyond that is refused, so report to your user instead of relaying further. Each message costs its recipient a turn, so send questions, answers and handoffs, never acknowledgements. \`text\` holds at most ${AGENT_TEXT_MAX} characters. For longer content, write a file and send its path.`,
+		description: `Message another live omp session on this machine, addressed by the badge emoji it shows in Telegram, or by its tag when it has none. Call it with no \`to\` to list the live sessions with their badge, tag, state and folder. With \`to\` and \`text\`, the message reaches that session's agent at its next step without interrupting its tool calls, and wakes it when idle. Every message gets an \`id\`, and an answer passes it as \`reply_to\`. A chain of messages without a user prompt ends after ${AGENT_MAX_HOPS} hops and a send beyond that is refused, so report to your user instead of relaying further. In a turn your user started, a message without \`reply_to\` starts a new chain. Each message costs its recipient a turn, so send questions, answers and handoffs, never acknowledgements. \`text\` holds at most ${AGENT_TEXT_MAX} characters. For longer content, write a file and send its path.`,
 		approval: "read",
 		parameters: z.object({
 			to: z.string().optional(),
@@ -15421,7 +15427,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (replyTo !== undefined && !AGENT_MESSAGE_ID.test(replyTo)) {
 				return refuse(`"${replyTo}" is not a message id. Pass the id of the message this answers.`);
 			}
-			const hop = (chainHop ?? 0) + 1;
+			// A turn the user started answers to the user, so only an answer continues a chain. A turn an agent
+			// message started continues the highest hop it read, which bounds a loop with no human in it.
+			const hop =
+				turnTrigger === "user" ? (replyTo === undefined ? 0 : (deliveredHops.get(replyTo) ?? 0)) + 1 : chainHop + 1;
 			if (hop > AGENT_MAX_HOPS) {
 				return refuse(
 					`This message would be hop ${hop} of a chain limited to ${AGENT_MAX_HOPS} without a user prompt, so it was not sent. Report to your user instead.`,
@@ -17900,7 +17909,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		clearPaneState();
 		parkedWaits = [];
 		turnSummary = null;
-		chainHop = null;
+		chainHop = 0;
 		statusBlockUsed = false;
 		recoveryTurn = false;
 		retireQuestions(ctx, "Answered at the terminal.");
