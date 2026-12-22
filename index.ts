@@ -5702,7 +5702,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	function approvalInbox(selected = readDashboard()?.page ?? 0, listAll = false): ApprovalInbox {
 		const entries = allRequests()
 			.filter((request) => ["pending", "armed", "running", "launching", "failed"].includes(request.state))
-			.sort((left, right) => left.at - right.at || left.id.localeCompare(right.id))
+			.sort((left, right) => right.at - left.at || left.id.localeCompare(right.id))
 			.map((request) => {
 				const complete = approvalLine(request);
 				const fullCard =
