@@ -1420,6 +1420,14 @@ heading("approval inbox");
 				.filter((button) => button.callback_data.startsWith("u:page-entry-"))
 				.every((button) => firstPage.text.includes(requestOf(button.callback_data.split(":")[1]).summary)),
 		);
+		const firstPageEntries = firstPage.reply_markup.inline_keyboard
+			.flat()
+			.filter((button) => button.callback_data.startsWith("u:page-entry-"))
+			.map((button) => button.callback_data.split(":")[1]);
+		check(
+			"the inbox lists the newest request first and pages back to older ones",
+			firstPageEntries[0] === "page-entry-49" && !firstPageEntries.includes("page-entry-0"),
+		);
 		api.queued.push({
 			update_id: ++update,
 			callback_query: {
