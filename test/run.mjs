@@ -12576,7 +12576,7 @@ heading("pinned fleet dashboard");
 	// drain and took polling with it. Only a partial record reproduces that.
 	writeFileSync(
 		join(root, "notify-telegram/sessions", "01a060df-0000-0000-0000-000000000000.json"),
-		JSON.stringify({ pid: 4242, tag: "ancient", cwd: "/home/dev/work/ancient", heartbeat: Date.now() }),
+		JSON.stringify({ pid: deadPid, tag: "ancient", cwd: "/home/dev/work/ancient", heartbeat: Date.now() }),
 	);
 	writeConfig({ pinnedDashboard: true, dashboardSeconds: 0 });
 	owner.heartbeat();
