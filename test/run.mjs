@@ -1460,21 +1460,42 @@ const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(commands)}, args.join(" ") + "\\n");
 const pull = JSON.parse(fs.readFileSync(${JSON.stringify(remote)}, "utf8"));
-if (args[0] === "pr" && args[1] === "view") console.log(JSON.stringify({headRefOid:pull.headRefOid,state:pull.state}));
-else if (args[0] === "api" && args[1] === "graphql") {
+if (args[0] === "pr" && args[1] === "view") { console.log(JSON.stringify({headRefOid:pull.headRefOid,state:pull.state})); process.exit(0); }
+if (args[0] === "api" && args[1] === "graphql" && args.join(" ").includes("object(oid:")) {
+ const texts = Object.values(pull.trees).flatMap(files => Object.values(files));
+ const wanted = [...args.join(" ").matchAll(/(b\\d+): object\\(oid: "(\\w+)"/g)];
+ const blobId = text => require("node:crypto").createHash("sha1").update(text).digest("hex");
+ console.log(JSON.stringify({data:{repository:Object.fromEntries(wanted.map(([, alias, oid]) => [alias, {text:pull.withheld ? null : texts.find(text => blobId(text) === oid)}]))}}));
+ process.exit(0);
+}
+if (args[0] === "api" && args[1] === "graphql") {
  const aliases = [...args.join(" ").matchAll(/(w\\d+): repository/g)];
  if (pull.queryFailure) { console.log("{}"); process.exit(0); }
  console.log(JSON.stringify({
   data:Object.fromEntries(aliases.map(match => [match[1],{pullRequest:pull.gone ? null : pull}])),
   errors:pull.gone ? aliases.map(match => ({type:"NOT_FOUND",path:[match[1]],message:"No pull request"})) : []
  }));
+ process.exit(0);
+}
+const blobOf = text => require("node:crypto").createHash("sha1").update(text).digest("hex");
+if (args[0] === "api" && args[1].includes("/git/trees/")) {
+ const files = (pull.trees ?? {})[args[1].split("/git/trees/")[1].split("?")[0]] ?? {};
+ console.log(JSON.stringify({truncated:pull.truncated === true,tree:Object.entries(files).map(([path,text]) => ({path,type:"blob",sha:blobOf(text)}))}));
+} else if (args[0] === "api" && args.includes(".default_branch")) {
+ if (pull.dependencyGone) { console.error("Not Found (HTTP 404)"); process.exit(1); }
+ console.log("main");
 } else if (args[0] === "api" && args.some(arg => arg.includes("/merge-async"))) {
  if (pull.failMerge) { console.error("Merge denied by repository policy"); process.exit(1); }
  console.log(JSON.stringify(pull.mergeAnswer ?? {status:"merged",details:{message:"Pull request was merged.",sha:"e".repeat(40)}}));
  if (pull.mergeExit) process.exit(pull.mergeExit);
 } else if (args[0] === "api" && args[1].startsWith("repos/owner/repo/compare/")) {
  if (pull.compareFailure) { console.error("compare unavailable"); process.exit(1); }
- console.log(JSON.stringify({status:(pull.ancestry ?? {})[args[1].slice("repos/owner/repo/compare/".length)] ?? "diverged"}));
+ const [from] = args[1].slice("repos/owner/repo/compare/".length).split("...");
+ console.log(JSON.stringify({
+  status:(pull.ancestry ?? {})[args[1].slice("repos/owner/repo/compare/".length)] ?? "diverged",
+  base_commit:{sha:from},
+  merge_base_commit:{sha:pull.mergeBase ?? from}
+ }));
 } else if (args[0] === "api" && args[2] === "PATCH") {
  if (pull.failMerge) { console.error("Update is not a fast forward"); process.exit(1); }
 } else process.exit(1);
@@ -1518,8 +1539,8 @@ else if (args[0] === "api" && args[1] === "graphql") {
 				throw new Error("The owner/repo/7 watch poll did not finish within four seconds");
 			await holder.pump(100);
 		};
-		const merge = async () => {
-			writePull();
+		const merge = async (extra = {}) => {
+			writePull(extra);
 			const proposal = await tool.execute(
 				"merge",
 				{ kind: "merge", pr: "https://github.com/owner/repo/pull/7" },
@@ -1688,8 +1709,145 @@ else if (args[0] === "api" && args[1] === "graphql") {
 		writePull({ state: "MERGED" });
 		await tick();
 		check("a late merge settles the timed-out request", requestOf(refused).state === "done");
+		const previousBun = globalThis.Bun;
+		globalThis.Bun = { TOML: { parse: parseManifestFixture } };
+		const baseSha = "b".repeat(40);
+		const manifestOf = (branch, extra = "") =>
+			`[workspace.dependencies]\ndiesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/pinned" }\nsql-traits = { git = "https://github.com/owner/sql-traits", branch = "${branch}" }\n${extra}`;
+		const treesOf = (head, base = manifestOf("main"), headSha = sha) => ({
+			trees: { [headSha]: { "Cargo.toml": head }, [baseSha]: { "Cargo.toml": base } },
+		});
+		const treeReads = () =>
+			readFileSync(commands, "utf8")
+				.split("\n")
+				.filter((command) => command.includes("/git/trees/")).length;
+		const featured = await merge();
+		const beforeFeatured = mergeCommands().length;
+		writePull(treesOf(manifestOf("feat/owner")));
+		await tick();
+		const heldCard = called("editMessageText").findLast(
+			(call) => call.body.message_id === requestOf(featured).messageId,
+		)?.body.text;
+		check(
+			"a head adding a git dependency on a feature branch is held",
+			requestOf(featured).state === "armed" && mergeCommands().length === beforeFeatured,
+		);
+		check(
+			"the held card names the dependency, its branch and the manifest line, and no branch the base carries",
+			["sql-traits", "feat/owner", "Cargo.toml:3"].every((part) => heldCard.includes(part)) &&
+				!heldCard.includes("upstream/pinned"),
+		);
+		check(
+			"the requester hears which dependency holds the merge",
+			JSON.stringify(member.customs).includes("Cargo.toml:3"),
+		);
+		const beforeRepeat = treeReads();
+		await tick();
+		check(
+			"a held head is compared once per base commit",
+			requestOf(featured).state === "armed" && treeReads() === beforeRepeat,
+		);
+		writePull({ ...treesOf(manifestOf("feat/owner")), headRefOid: "c".repeat(40) });
+		await tick();
+		check("a new head voids a held approval", requestOf(featured).state === "stale");
+		const returnedSha = "c".repeat(40);
+		const returnedPull = {
+			...treesOf(manifestOf("main", "# returned"), manifestOf("main"), returnedSha),
+			headRefOid: returnedSha,
+			statusCheckRollup: {
+				commit: { oid: returnedSha },
+				contexts: {
+					pageInfo: { hasNextPage: false },
+					nodes: [{ __typename: "StatusContext", context: "codecov/patch", state: "SUCCESS" }],
+				},
+			},
+		};
+		const returned = await merge(returnedPull);
+		await tick();
+		check(
+			"a head returning the dependency to the default branch merges",
+			requestOf(returned).state === "done" && mergeCommands().at(-1).includes(`sha=${returnedSha}`),
+		);
+		const kept = await merge(treesOf(manifestOf("main", 'serde = "1"'), manifestOf("main")));
+		await tick();
+		check("a branch the base already names does not hold the merge", requestOf(kept).state === "done");
+		const broken = await merge({
+			trees: {
+				[sha]: { "Cargo.toml": manifestOf("main"), "tests/broken/Cargo.toml": "[dependencies" },
+				[baseSha]: { "Cargo.toml": manifestOf("main") },
+			},
+		});
+		await tick();
+		check("a manifest Cargo cannot parse does not hold the merge", requestOf(broken).state === "done");
+		const behind = await merge({
+			trees: {
+				[sha]: { "Cargo.toml": manifestOf("feat/owner", "# head") },
+				[baseSha]: { "Cargo.toml": manifestOf("main") },
+				[returnedSha]: { "Cargo.toml": manifestOf("feat/owner") },
+			},
+			mergeBase: returnedSha,
+		});
+		await tick();
+		check("a branch only the base has since dropped does not hold the merge", requestOf(behind).state === "done");
+		const otherHost = join(root, "other-host");
+		execFileSync("git", ["init", "-q", "-b", "trunk", otherHost]);
+		execFileSync("git", [
+			"-C",
+			otherHost,
+			"-c",
+			"user.name=Test",
+			"-c",
+			"user.email=test@example.invalid",
+			"commit",
+			"-q",
+			"--allow-empty",
+			"-m",
+			"Start",
+		]);
+		const hosted = (branch) => manifestOf("main", `other = { git = "file://${otherHost}", branch = "${branch}" }`);
+		const elsewhere = await merge(treesOf(hosted("feature")));
+		await tick();
+		check(
+			"a feature branch on another git host holds the merge",
+			requestOf(elsewhere).state === "armed" && requestOf(elsewhere).dependencyHold.includes("`feature`"),
+		);
+		await tool.execute("retract-elsewhere", { action: "retract", id: elsewhere }, undefined, undefined, member.ctx);
+		const trunk = await merge(treesOf(hosted("trunk")));
+		await tick();
+		check("a default branch of another name does not hold the merge", requestOf(trunk).state === "done");
+		const unreadable = await merge({ ...treesOf(manifestOf("feat/owner")), dependencyGone: true });
+		await tick();
+		check(
+			"an unreadable default branch holds the merge and says so",
+			requestOf(unreadable).state === "armed" &&
+				requestOf(unreadable).dependencyHold.includes("https://github.com/owner/sql-traits could not be read"),
+		);
+		writePull({ ...treesOf(manifestOf("feat/owner")), withheld: true });
+		await tick();
+		check(
+			"a manifest GitHub does not return holds the merge",
+			requestOf(unreadable).state === "armed" &&
+				requestOf(unreadable).dependencyHold.includes("did not return Cargo.toml"),
+		);
+		writePull({ ...treesOf(manifestOf("main")), truncated: true });
+		await tick();
+		check(
+			"a partial file list holds the merge",
+			requestOf(unreadable).state === "armed" && requestOf(unreadable).dependencyHold.includes("only part"),
+		);
+		writePull(treesOf(manifestOf("main")));
+		await tick();
+		check("a failed comparison is asked again", requestOf(unreadable).state === "done");
+		if (previousBun === undefined) delete globalThis.Bun;
+		else globalThis.Bun = previousBun;
 		const upgraded = await merge();
-		const { mergeUuid: _uuid, stackHold: _stackHold, ...older } = requestOf(upgraded);
+		const {
+			mergeUuid: _uuid,
+			stackHold: _stackHold,
+			dependencyHold: _dependencyHold,
+			dependencyBase: _dependencyBase,
+			...older
+		} = requestOf(upgraded);
 		writeFileSync(join(requests, `${upgraded}.json`), JSON.stringify(older));
 		await tick();
 		check("an approval stored before async merges still merges", requestOf(upgraded).state === "done");
@@ -2083,6 +2241,17 @@ else if (args[0] === "api" && args[1] === "graphql") {
 	await member.fire("session_shutdown");
 	writeConfig();
 	clockSkew = fixtureClock;
+}
+
+/** Reads the one-line dependency tables of the manifests these tests write, since Node has no TOML parser. */
+function parseManifestFixture(source) {
+	if (/^\[[^\]]*$/mu.test(source)) throw new SyntaxError("Unterminated table header");
+	const dependencies = {};
+	for (const [, name, body] of source.matchAll(/^([\w-]+) = \{(.*)\}$/gmu))
+		dependencies[name] = Object.fromEntries(
+			Array.from(body.matchAll(/([\w-]+) = "([^"]*)"/gu), ([, key, value]) => [key, value]),
+		);
+	return { workspace: { dependencies } };
 }
 
 heading("quiet conductor");
@@ -17364,6 +17533,17 @@ else if (args[0] === "api" && args[1].includes("/branches/")) {
   const suffix = path.slice(folder ? folder.length + 1 : 0), name = suffix.split("/")[0];
   return { name, path: (folder ? folder + "/" : "") + name, type: suffix.includes("/") ? "dir" : "file" };
  }));
+} else if (args[0] === "api" && args[1].includes("/git/trees/")) {
+ const files = remote.trees?.[args[1].split("/git/trees/")[1].split("?")[0]] ?? {};
+ send({ truncated: false, tree: Object.keys(files).map(sha => ({ path: "Cargo.toml", type: "blob", sha })) });
+} else if (args[0] === "api" && args[1].includes("/compare/") && remote.trees) {
+ send({ base_commit: { sha: "base" }, merge_base_commit: { sha: "base" } });
+} else if (args[0] === "api" && args.includes(".default_branch")) {
+ console.log("main");
+} else if (args[0] === "api" && args[1] === "graphql" && args.join(" ").includes("object(oid:")) {
+ const texts = Object.assign({}, ...Object.values(remote.trees));
+ const wanted = [...args.join(" ").matchAll(/(b\\d+): object\\(oid: "(\\w+)"/g)];
+ send({ data: { repository: Object.fromEntries(wanted.map(([, alias, oid]) => [alias, { text: texts[oid] }])) } });
 } else if (args[0] === "api" && args[1] === "graphql") {
  send({ data: { w0: { pullRequest: { state: "OPEN", headRefOid: remote.sha, isDraft: false, mergeable: "MERGEABLE", reviews: { nodes: [] }, commits: { nodes: [] } } } } });
 } else if (args[0] === "api" && args[1].startsWith("repos/")) {
@@ -17541,6 +17721,27 @@ else if (args[0] === "pr" && args[1] === "create") {
 			lastEdit(superseding.details.id)?.text.includes("bbbbbbb"),
 	);
 	remote.sha = "a".repeat(40);
+	saveRemote();
+	const previousBun = globalThis.Bun;
+	globalThis.Bun = { TOML: { parse: parseManifestFixture } };
+	const traits = (branch) => `sql-traits = { git = "https://github.com/account/sql-traits", branch = "${branch}" }`;
+	remote.trees = { [remote.sha]: { aa: traits("feat/owner") }, base: { bb: traits("main") } };
+	saveRemote();
+	const branched = await invoke({ ...fields, head: "branched", mergeWhenGreen: true });
+	check(
+		"mergeWhenGreen warns at once about a git dependency on a feature branch",
+		[branched.content[0].text, cardOf(branched.details.id).text].every((text) =>
+			["sql-traits", "feat/owner", "Cargo.toml:1"].every((part) => text.includes(part)),
+		),
+	);
+	const unmerged = await invoke({ ...fields, head: "unmerged" });
+	check(
+		"a proposal without mergeWhenGreen gives no merge warning",
+		!unmerged.content[0].text.includes("feat/owner") && !cardOf(unmerged.details.id).text.includes("feat/owner"),
+	);
+	delete remote.trees;
+	if (previousBun === undefined) delete globalThis.Bun;
+	else globalThis.Bun = previousBun;
 	saveRemote();
 	const duplicate = await invoke({ ...fields, head: "existing" });
 	remote.open = [{ number: 7, url: "https://github.com/account/project/pull/7" }];
