@@ -1465,7 +1465,7 @@ if (args[0] === "api" && args[1] === "graphql" && args.join(" ").includes("objec
  const texts = Object.values(pull.trees).flatMap(files => Object.values(files));
  const wanted = [...args.join(" ").matchAll(/(b\\d+): object\\(oid: "(\\w+)"/g)];
  const blobId = text => require("node:crypto").createHash("sha1").update(text).digest("hex");
- console.log(JSON.stringify({data:{repository:Object.fromEntries(wanted.map(([, alias, oid]) => [alias, {text:texts.find(text => blobId(text) === oid)}]))}}));
+ console.log(JSON.stringify({data:{repository:Object.fromEntries(wanted.map(([, alias, oid]) => [alias, {text:pull.withheld ? null : texts.find(text => blobId(text) === oid)}]))}}));
  process.exit(0);
 }
 if (args[0] === "api" && args[1] === "graphql") {
@@ -1821,6 +1821,13 @@ if (args[0] === "api" && args[1].includes("/git/trees/")) {
 			"an unreadable default branch holds the merge and says so",
 			requestOf(unreadable).state === "armed" &&
 				requestOf(unreadable).dependencyHold.includes("https://github.com/owner/sql-traits could not be read"),
+		);
+		writePull({ ...treesOf(manifestOf("feat/owner")), withheld: true });
+		await tick();
+		check(
+			"a manifest GitHub does not return holds the merge",
+			requestOf(unreadable).state === "armed" &&
+				requestOf(unreadable).dependencyHold.includes("did not return Cargo.toml"),
 		);
 		writePull({ ...treesOf(manifestOf("main")), truncated: true });
 		await tick();
