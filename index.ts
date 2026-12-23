@@ -111,6 +111,7 @@ import {
 	wrapLeased,
 } from "./lease.ts";
 import { withFileLock, writeFileAtomic } from "./lock.ts";
+import { addedBranchDependencies, branchDependencies, describeHeldDependencies, gitRepositoryKey } from "./manifest.ts";
 import { bordaPoints, byPriority, cpuWeight } from "./priority.ts";
 import {
 	type AskOption,
@@ -1500,6 +1501,8 @@ interface PrRequest extends RequestBase {
 	kind: "pr";
 	coverageApplicable?: boolean;
 	mergeWhenGreen?: boolean;
+	/** Why the merge of this head would be held, empty when nothing holds it. */
+	dependencyHold?: string;
 	state: ActionRequestState;
 	base: string;
 	branch: string;
@@ -1566,6 +1569,10 @@ interface ApprovalRequest extends RequestBase {
 	conflictHead: string;
 	/** The last reported reason its stack holds the merge back, empty before one was reported. */
 	stackHold: string;
+	/** Why the head's git dependencies hold the merge back, empty when they do not. */
+	dependencyHold: string;
+	/** The base commit `dependencyHold` was decided against, empty before the manifests were compared. */
+	dependencyBase: string;
 	/** GitHub's id of the running asynchronous merge, empty before GitHub accepted one. */
 	mergeUuid: string;
 }
@@ -1582,7 +1589,7 @@ function isApproval(request: RequestCard): request is ApprovalRequest {
 function parseApprovalRequest(raw: unknown): ApprovalRequest | null {
 	const base = parseRequestBase(raw);
 	if (base === null || !["commit", "merge", "decision"].includes(base.kind)) return null;
-	const request: typeof base = { stackHold: "", mergeUuid: "", ...base };
+	const request: typeof base = { stackHold: "", dependencyHold: "", dependencyBase: "", mergeUuid: "", ...base };
 	if (
 		(!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState) &&
 			request.state !== "approved" &&
@@ -1601,6 +1608,8 @@ function parseApprovalRequest(raw: unknown): ApprovalRequest | null {
 		"redHead",
 		"conflictHead",
 		"stackHold",
+		"dependencyHold",
+		"dependencyBase",
 		"mergeUuid",
 	])
 		if (typeof request[key] !== "string") return null;
@@ -2897,6 +2906,115 @@ async function prHeadRepository(repo: string, head: string): Promise<string> {
 		}
 	}
 	return headRepo;
+}
+
+/** Lists the Cargo manifests of a commit as paths keyed by blob. */
+async function cargoManifests(repo: string, sha: string): Promise<Map<string, string>> {
+	const listing = await githubJson<{ truncated: boolean; tree: { path: string; type: string; sha: string }[] }>([
+		"api",
+		`repos/${repo}/git/trees/${sha}?recursive=1`,
+	]);
+	if (listing.truncated) throw new Error(`GitHub lists only part of the files of ${sha}.`);
+	return new Map(
+		listing.tree
+			.filter((entry) => entry.type === "blob" && /(?:^|\/)Cargo\.toml$/u.test(entry.path))
+			.map((entry) => [entry.sha, entry.path]),
+	);
+}
+
+/** Reads the branch dependencies of manifests in one query. */
+async function manifestDependencies(repo: string, manifests: ReadonlyMap<string, string>) {
+	if (manifests.size === 0) return [];
+	const { TOML } = (globalThis as typeof globalThis & { Bun: { TOML: { parse(text: string): unknown } } }).Bun;
+	const [owner, name] = repo.split("/");
+	const blobs = [...manifests.keys()].map((sha, index) => `b${index}: object(oid: "${sha}") { ... on Blob { text } }`);
+	const answer = await githubJson<{ data: { repository: Record<string, { text: string | null } | null> } }>([
+		"api",
+		"graphql",
+		"-f",
+		`query=query { repository(owner: "${owner}", name: "${name}") { ${blobs.join(" ")} } }`,
+	]);
+	return [...manifests.values()].flatMap((path, index) => {
+		const text = answer.data.repository[`b${index}`]?.text;
+		if (typeof text !== "string") throw new Error(`GitHub did not return ${path}.`);
+		try {
+			return branchDependencies(path, text, TOML.parse);
+		} catch {
+			// Cargo builds nothing from a manifest it cannot parse, such as a test fixture.
+			return [];
+		}
+	});
+}
+
+/** Reads the default branch of a dependency's repository on any git host. */
+async function dependencyDefaultBranch(url: string): Promise<string> {
+	const key = gitRepositoryKey(url);
+	const result = key.startsWith("github.com/")
+		? await run(
+				"gh",
+				["api", `repos/${key.slice("github.com/".length)}`, "--jq", ".default_branch"],
+				ACTION_REQUEST_TIMEOUT_MS,
+			)
+		: await run(
+				"env",
+				[
+					"GIT_TERMINAL_PROMPT=0",
+					"GIT_SSH_COMMAND=ssh -oBatchMode=yes",
+					"git",
+					"ls-remote",
+					"--symref",
+					"--",
+					url,
+					"HEAD",
+				],
+				ACTION_REQUEST_TIMEOUT_MS,
+			);
+	const branch = key.startsWith("github.com/")
+		? result.stdout
+		: /^ref: refs\/heads\/(.+)\tHEAD$/mu.exec(result.stdout)?.[1];
+	if (!result.ok || !branch)
+		throw new Error(`The default branch of ${url} could not be read. ${clip(result.stderr, 200)}`.trim());
+	return branch;
+}
+
+/**
+ * Says why the git dependencies a head adds hold its merge, empty when none does. `settled` is false when the
+ * manifests could not be compared, so the answer has to be asked for again.
+ */
+async function dependencyHoldOf(
+	repo: string,
+	base: string,
+	head: { repo: string; ref: string; sha: string },
+): Promise<{ hold: string; settled: boolean }> {
+	try {
+		const manifests = await cargoManifests(head.repo, head.sha);
+		if (manifests.size === 0) return { hold: "", settled: true };
+		const comparison = await githubJson<{ base_commit: { sha: string }; merge_base_commit: { sha: string } }>([
+			"api",
+			`repos/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head.ref)}`,
+		]);
+		const commits = [...new Set([comparison.base_commit.sha, comparison.merge_base_commit.sha])];
+		const carried = new Map(
+			(await Promise.all(commits.map((commit) => cargoManifests(repo, commit)))).flatMap((entries) => [...entries]),
+		);
+		const changed = new Map([...manifests].filter(([sha]) => !carried.has(sha)));
+		const candidates = await manifestDependencies(head.repo, changed);
+		if (candidates.length === 0) return { hold: "", settled: true };
+		const added = addedBranchDependencies(candidates, await manifestDependencies(repo, carried));
+		const repositories = new Map(added.map(({ git }) => [gitRepositoryKey(git), git]));
+		const defaults = new Map(
+			await Promise.all(
+				[...repositories].map(async ([key, url]) => [key, await dependencyDefaultBranch(url)] as const),
+			),
+		);
+		const held = added.filter(({ git, branch }) => defaults.get(gitRepositoryKey(git)) !== branch);
+		return { hold: describeHeldDependencies(held), settled: true };
+	} catch (error) {
+		return {
+			hold: `The Cargo manifests could not be compared with the base, which holds the merge until they are. ${clip(String(error), 400)}`,
+			settled: false,
+		};
+	}
 }
 
 async function prHeadSha(repo: string, head: string): Promise<string> {
@@ -12706,6 +12824,21 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			: `Only drafts are below it in its stack (${listed}), so it lands by fast-forwarding ${data.base}, which has moved on. Rebase the pull request and request approval again.`;
 	}
 
+	/** Compares the head's manifests with a base commit once, showing a changed answer on the card. */
+	async function refreshDependencyHold(request: ApprovalRequest, base: string): Promise<ApprovalRequest | null> {
+		if (request.dependencyBase === base) return request;
+		const repo = `${request.owner}/${request.name}`;
+		const { hold, settled } = await dependencyHoldOf(repo, base, { repo, ref: request.sha, sha: request.sha });
+		const updated = await changeRequest(request, { dependencyHold: hold, dependencyBase: settled ? base : "" });
+		if (updated === null || hold === request.dependencyHold) return updated;
+		if (hold !== "") tellRequester(updated, `Merge remains armed for ${request.url}. ${hold}`);
+		if (config !== null) {
+			const cfg = config;
+			detach(() => redrawRequestCard(cfg, updated), "approval card");
+		}
+		return updated;
+	}
+
 	/** Settles a running merge from GitHub's result, giving up on one that stays unknown. */
 	async function finishMerge(request: ApprovalRequest): Promise<void> {
 		const answer = mergeAnswer((await callMergeAsync(request, "GET")).stdout);
@@ -12809,6 +12942,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				}
 				continue;
 			}
+			const compared = await refreshDependencyHold(request, data.baseOid);
+			if (compared === null || compared.dependencyHold !== "") continue;
 			if (
 				verdictOf(data) !== "green" ||
 				coveragePending ||
@@ -12817,7 +12952,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				data.isDraft
 			)
 				continue;
-			const running = await advanceApproval(request, "green", {
+			const running = await advanceApproval(compared, "green", {
 				launchPid: process.pid,
 				error: "",
 				mergeUuid: "",
@@ -13623,6 +13758,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			`Title: ${request.title}`,
 			`Labels: ${request.labels.join(", ") || "none"}`,
 			`Template: ${request.template}`,
+			...(request.dependencyHold ? [request.dependencyHold] : []),
 			`[Open the prepared creation page](${prepared.url})`,
 			...(prepared.pasteBody ? ["The creation page omits the body. Paste the supplied body."] : []),
 			status,
@@ -14100,6 +14236,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			url: request.url,
 			head: request.head,
 			summary: `Squash ${request.url} when every check is green and it merges cleanly.`,
+			dependencyHold: request.dependencyHold ?? "",
 		});
 	}
 
@@ -14132,6 +14269,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			redHead: "",
 			conflictHead: "",
 			stackHold: "",
+			dependencyHold: "",
+			dependencyBase: "",
 			mergeUuid: "",
 			...input,
 		};
@@ -14463,6 +14602,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				request.head,
 				`**${request.kind} approval** · ${request.state}`,
 				request.summary,
+				request.state === "pending" || request.state === "armed" ? request.dependencyHold : "",
 				request.url,
 				request.sha,
 				request.worktree,
@@ -17305,11 +17445,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (labelError) return fail(labelError);
 				const template = await prTemplates(repo);
 				const shared = !(await ownsGithubRepository(cfg, owner));
+				const mergeWhenGreen = input.mergeWhenGreen === true;
+				const dependencyHold = mergeWhenGreen
+					? (await dependencyHoldOf(repo, base, { repo: await prHeadRepository(repo, branch), ref: branch, sha })).hold
+					: "";
 				const now = Date.now();
 				request = {
 					kind: "pr",
 					coverageApplicable,
-					mergeWhenGreen: input.mergeWhenGreen === true,
+					mergeWhenGreen,
+					dependencyHold,
 					id: randomUUID(),
 					requester: sessionId,
 					owner,
@@ -17404,7 +17549,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				content: [
 					{
 						type: "text",
-						text: `Nothing opened yet. PR proposal ${request.id} awaits Open the PR or Not yet on Telegram.`,
+						text: `Nothing opened yet. PR proposal ${request.id} awaits Open the PR or Not yet on Telegram.${request.dependencyHold ? `\n${request.dependencyHold}` : ""}`,
 					},
 				],
 				details: { id: request.id, state: "pending", card: sent.message_id },
