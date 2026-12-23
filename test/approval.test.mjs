@@ -90,6 +90,11 @@ test("a merge answer without a usable status is no result", () => {
 	for (const body of ["", "null", '{"message":"Not Found","status":"404"}', '{"status":"pending","details":{}}'])
 		assert.equal(mergeAnswer(body), null);
 });
+test("a failed merge without GitHub's reason still says it failed", () => {
+	const answer = mergeAnswer('{"status":"failed"}');
+	assert.equal(answer.status, "failed");
+	assert.match(answer.message, /no reason/);
+});
 test("inbox tap keeps full-context requests behind their cards", () => {
 	for (const kind of ["commit", "push", "merge"]) assert.equal(inboxTap(kind), "approve");
 	for (const kind of ["decision", "pr", "launch", "session"]) assert.equal(inboxTap(kind), "card");

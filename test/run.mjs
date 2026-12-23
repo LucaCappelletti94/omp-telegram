@@ -1657,6 +1657,13 @@ else if (args[0] === "api" && args[1] === "graphql") {
 			requestOf(refused).state === "failed" && requestOf(refused).mergeUuid === "",
 		);
 		await tap(refused, "l");
+		writePull({ mergeAnswer: {} });
+		await tick();
+		check(
+			"a merge call without a status fails the request",
+			requestOf(refused).state === "failed" && requestOf(refused).error.includes("unreadable"),
+		);
+		await tap(refused, "l");
 		writePull({ mergeAnswer: { status: "enqueued", details: { message: "Already in the merge queue." } } });
 		await tick();
 		check(
@@ -1700,6 +1707,16 @@ else if (args[0] === "api" && args[1] === "graphql") {
 		check(
 			"an unanswered comparison keeps the merge armed without a reported hold",
 			requestOf(drafted).state === "armed" && requestOf(drafted).stackHold === "",
+		);
+		writePull({
+			...onDraft,
+			...forwardable,
+			baseRepository: { nameWithOwner: "owner/repo", defaultBranchRef: null },
+		});
+		await tick();
+		check(
+			"an unknown default branch is not risked",
+			requestOf(drafted).state === "armed" && baseUpdates().length === 0,
 		);
 		writePull(onDraft);
 		await tick();
