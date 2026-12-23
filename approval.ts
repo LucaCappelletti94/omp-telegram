@@ -59,6 +59,39 @@ export function approvalTransition(kind: InboxKind, state: ApprovalState, event:
 	}
 }
 
+export type MergeAnswer =
+	| { status: "pending"; uuid: string; head: string }
+	| { status: "merged" }
+	| { status: "failed"; message: string };
+
+/** Reads an answer of GitHub's asynchronous merge API, or null when it holds no merge status. */
+export function mergeAnswer(body: string): MergeAnswer | null {
+	let answer: { status?: unknown; details?: { message?: unknown; uuid?: unknown; expected_head_sha?: unknown } } | null;
+	try {
+		answer = JSON.parse(body);
+	} catch {
+		return null;
+	}
+	const details = answer?.details;
+	switch (answer?.status) {
+		case "merged":
+			return { status: "merged" };
+		case "enqueued":
+			return { status: "failed", message: "The pull request is in a merge queue and has not merged." };
+		case "failed":
+			return {
+				status: "failed",
+				message: typeof details?.message === "string" ? details.message : "GitHub gave no reason for the failed merge.",
+			};
+		case "pending":
+			return typeof details?.uuid === "string" && typeof details.expected_head_sha === "string"
+				? { status: "pending", uuid: details.uuid, head: details.expected_head_sha }
+				: null;
+		default:
+			return null;
+	}
+}
+
 /** Chooses whether the list tap spends approval or shows the full card. */
 export function inboxTap(kind: InboxKind): "approve" | "card" {
 	return kind === "commit" || kind === "push" || kind === "merge" ? "approve" : "card";

@@ -445,6 +445,7 @@ const prData = (state, extra = {}) => ({
 	defaultBranch: "main",
 	parentMerge: null,
 	mergeable: "MERGEABLE",
+	openBelow: [],
 	...extra,
 });
 const comment = (
@@ -770,6 +771,8 @@ const verifiedFields = [
 	"baseRefName",
 	"baseRefOid",
 	"mergeable",
+	"stackEntry { position }",
+	"stack { entries(first: 100) { nodes { position pullRequest { number state } } } }",
 	"reviews(last: 50) { nodes { id author { login } state body submittedAt } }",
 	"comments(last: 50) { nodes { id author { login } authorAssociation body url createdAt viewerDidAuthor } }",
 	"statusCheckRollup { commit { oid } contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
@@ -872,6 +875,39 @@ for (const hasNextPage of [false, true, undefined]) {
 	check(
 		`check pagination remains ${String(hasNextPage)}`,
 		parseWatchQuery(answer, ["w0"]).get("w0").data.checksHaveNextPage === hasNextPage,
+	);
+}
+const stackEntries = [
+	{ position: 1, pullRequest: { number: 4, state: "MERGED" } },
+	{ position: 2, pullRequest: { number: 5, state: "OPEN" } },
+	{ position: 3, pullRequest: { number: 7, state: "OPEN" } },
+	{ position: 4, pullRequest: { number: 9, state: "OPEN" } },
+];
+for (const [name, stackEntry, nodes, errors, expected] of [
+	["lists only open lower pull requests", { position: 3 }, stackEntries, [], [5]],
+	["is unknown without its position", null, stackEntries, [], null],
+	["is unknown when its own entry is missing", { position: 3 }, stackEntries.slice(0, 2), [], null],
+	[
+		"is unknown when a lower pull request is hidden",
+		{ position: 3 },
+		[{ position: 1, pullRequest: null }, ...stackEntries.slice(1)],
+		[],
+		null,
+	],
+	[
+		"is unknown when GitHub failed to resolve it",
+		null,
+		null,
+		[{ path: ["w0", "pullRequest", "stack"], message: "Something went wrong" }],
+		null,
+	],
+	["is empty outside a stack", null, null, [], []],
+]) {
+	const answer = { ...response(), errors };
+	Object.assign(answer.data.w0.pullRequest, { stackEntry, stack: nodes === null ? null : { entries: { nodes } } });
+	check(
+		`the stack below a pull request ${name}`,
+		JSON.stringify(parseWatchQuery(answer, ["w0"]).get("w0").data.openBelow) === JSON.stringify(expected),
 	);
 }
 const parsed = parseWatchQuery(response(), ["w0", "w1"]);

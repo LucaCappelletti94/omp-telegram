@@ -35,6 +35,7 @@ import {
 	inboxLine,
 	inboxPage,
 	inboxTap,
+	mergeAnswer,
 	nightHour,
 	nightWindow,
 	sendConductorStatus,
@@ -1490,6 +1491,7 @@ type RequestState = LaunchRequestState | ActionRequestState | ApprovalState;
 const REQUEST_STATES = new Set<RequestState>([...LAUNCH_REQUEST_STATES, ...ACTION_REQUEST_STATES, "approved", "armed"]);
 
 const ACTION_REQUEST_TIMEOUT_MS = 60_000;
+const MERGE_RESULT_TIMEOUT_MS = 10 * 60_000;
 
 interface PrRequest extends RequestBase {
 	kind: "pr";
@@ -1559,6 +1561,10 @@ interface ApprovalRequest extends RequestBase {
 	choice: number | null;
 	redHead: string;
 	conflictHead: string;
+	/** The approved head whose wait on lower pull requests of its stack was reported. */
+	stackHead: string;
+	/** GitHub's id of the running asynchronous merge, empty before GitHub accepted one. */
+	mergeUuid: string;
 }
 
 type ActionRequest = PrRequest | PushRequest | SessionRequest;
@@ -1571,8 +1577,9 @@ function isApproval(request: RequestCard): request is ApprovalRequest {
 
 /** Reads the durable permission and its notification markers. */
 function parseApprovalRequest(raw: unknown): ApprovalRequest | null {
-	const request = parseRequestBase(raw);
-	if (request === null || !["commit", "merge", "decision"].includes(request.kind)) return null;
+	const base = parseRequestBase(raw);
+	if (base === null || !["commit", "merge", "decision"].includes(base.kind)) return null;
+	const request: typeof base = { stackHead: "", mergeUuid: "", ...base };
 	if (
 		(!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState) &&
 			request.state !== "approved" &&
@@ -1590,6 +1597,8 @@ function parseApprovalRequest(raw: unknown): ApprovalRequest | null {
 		"context",
 		"redHead",
 		"conflictHead",
+		"stackHead",
+		"mergeUuid",
 	])
 		if (typeof request[key] !== "string") return null;
 	if (typeof request.number !== "number" || (request.choice !== null && typeof request.choice !== "number"))
@@ -12612,6 +12621,61 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
+	/** Calls GitHub's asynchronous merge API for the request's pull request. */
+	function callMergeAsync(request: ApprovalRequest, method: "GET" | "PUT", rest: string[] = []): Promise<RunResult> {
+		const path = `repos/${request.owner}/${request.name}/pulls/${request.number}/merge-async`;
+		return run(
+			"gh",
+			[
+				"api",
+				"-X",
+				method,
+				method === "GET" ? `${path}/${request.mergeUuid}` : path,
+				"-H",
+				"X-GitHub-Api-Version: 2026-03-10",
+				...rest,
+			],
+			ACTION_REQUEST_TIMEOUT_MS,
+		);
+	}
+
+	/** Asks GitHub to squash the approved head, leaving a merge it has not finished to later polls. */
+	async function startMerge(request: ApprovalRequest): Promise<void> {
+		const result = await callMergeAsync(request, "PUT", [
+			"-f",
+			`sha=${request.sha}`,
+			"-f",
+			"merge_method=squash",
+			"-f",
+			"merge_action=direct_merge",
+		]);
+		const answer = mergeAnswer(result.stdout);
+		if (answer?.status === "merged") await advanceApproval(request, "success");
+		else if (answer?.status === "pending" && answer.head === request.sha)
+			await changeRequest(request, { mergeUuid: answer.uuid });
+		else {
+			const error =
+				answer === null
+					? result.stderr || "GitHub returned an unreadable merge answer."
+					: answer.status === "failed"
+						? answer.message
+						: `GitHub is already merging another head, ${answer.head}.`;
+			await advanceApproval(request, "failure", { error: clip(error, 400) });
+		}
+	}
+
+	/** Settles a running merge from GitHub's result, giving up on one that stays unknown. */
+	async function finishMerge(request: ApprovalRequest): Promise<void> {
+		const answer = mergeAnswer((await callMergeAsync(request, "GET")).stdout);
+		if (answer?.status === "merged") await advanceApproval(request, "success");
+		else if (answer?.status === "failed")
+			await advanceApproval(request, "failure", { error: clip(answer.message, 400) });
+		else if (Date.now() - request.stateAt > MERGE_RESULT_TIMEOUT_MS)
+			await advanceApproval(request, "failure", {
+				error: "GitHub reported no merge result within ten minutes. The merge may still complete.",
+			});
+	}
+
 	/** Rechecks each approved head against the complete watch verdict before spending permission. */
 	async function pollMergeRequests(watch: PrWatch, data: WatchFetch["data"]): Promise<void> {
 		const patchGreen =
@@ -12672,6 +12736,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				await advanceApproval(request, "moved");
 				continue;
 			}
+			if (request.state === "running" && request.mergeUuid !== "") {
+				await finishMerge(request);
+				continue;
+			}
 			if (request.state !== "armed") continue;
 			if (verdictOf(data) === "red") {
 				if (request.redHead !== data.headRefOid) {
@@ -12689,6 +12757,19 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				}
 				continue;
 			}
+			// GitHub merges every open pull request below this one along with it, and those have no approval here.
+			if (data.openBelow === null) continue;
+			if (data.openBelow.length > 0) {
+				if (request.stackHead !== data.headRefOid) {
+					const updated = await changeRequest(request, { stackHead: data.headRefOid });
+					if (updated !== null)
+						tellRequester(
+							updated,
+							`Merge remains armed for ${request.url}. It waits for the open pull requests below it in its stack: ${data.openBelow.map((number) => `#${number}`).join(", ")}.`,
+						);
+				}
+				continue;
+			}
 			if (
 				verdictOf(data) !== "green" ||
 				coveragePending ||
@@ -12697,27 +12778,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				data.isDraft
 			)
 				continue;
-			const running = await advanceApproval(request, "green", { launchPid: process.pid, error: "" });
-			if (running === null) continue;
-			const result = await run(
-				"gh",
-				[
-					"pr",
-					"merge",
-					String(request.number),
-					"--repo",
-					`${request.owner}/${request.name}`,
-					"--squash",
-					"--match-head-commit",
-					request.sha,
-				],
-				ACTION_REQUEST_TIMEOUT_MS,
-			);
-			await advanceApproval(
-				running,
-				result.ok ? "success" : "failure",
-				result.ok ? {} : { error: clip(result.stderr, 400) },
-			);
+			const running = await advanceApproval(request, "green", {
+				launchPid: process.pid,
+				error: "",
+				mergeUuid: "",
+			});
+			if (running !== null) await startMerge(running);
 		}
 	}
 
@@ -14024,6 +14090,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			choice: null,
 			redHead: "",
 			conflictHead: "",
+			stackHead: "",
+			mergeUuid: "",
 			...input,
 		};
 		if (parsedLength(toTelegramHtml(requestText(request))) > TELEGRAM_TEXT_MAX)
@@ -14662,7 +14730,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			)
 				detach(() => ensureMergeApproval(request), "merge permission recovery");
 			if (isApproval(request)) {
-				if (request.kind === "merge" && request.state === "armed") ensureWatch(request.requester, request.url);
+				if (
+					request.kind === "merge" &&
+					(request.state === "armed" || (request.state === "running" && request.mergeUuid !== ""))
+				)
+					ensureWatch(request.requester, request.url);
 				if (request.kind === "commit" && request.state === "pending" && now - request.at <= REQUEST_EXPIRY_MS) {
 					let head = commitHeads.get(request.worktree);
 					if (head === undefined) {
@@ -14685,6 +14757,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				else if (
 					request.kind === "merge" &&
 					request.state === "running" &&
+					request.mergeUuid === "" &&
 					now - request.stateAt > ACTION_REQUEST_TIMEOUT_MS * 3 &&
 					!processRuns(request.launchPid)
 				)

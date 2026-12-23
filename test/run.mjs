@@ -848,7 +848,7 @@ else process.exit(1);
 		);
 		check(
 			"approval validation and callbacks never execute a merge",
-			!readFileSync(commands, "utf8").includes("pr merge"),
+			!readFileSync(commands, "utf8").includes("merge-async"),
 		);
 	} finally {
 		globalThis.fetch = previousFetch;
@@ -1468,8 +1468,10 @@ else if (args[0] === "api" && args[1] === "graphql") {
   data:Object.fromEntries(aliases.map(match => [match[1],{pullRequest:pull.gone ? null : pull}])),
   errors:pull.gone ? aliases.map(match => ({type:"NOT_FOUND",path:[match[1]],message:"No pull request"})) : []
  }));
-} else if (args[0] === "pr" && args[1] === "merge") {
+} else if (args[0] === "api" && args.some(arg => arg.includes("/merge-async"))) {
  if (pull.failMerge) { console.error("Merge denied by repository policy"); process.exit(1); }
+ console.log(JSON.stringify(pull.mergeAnswer ?? {status:"merged",details:{message:"Pull request was merged.",sha:"e".repeat(40)}}));
+ if (pull.mergeExit) process.exit(pull.mergeExit);
 } else process.exit(1);
 `;
 		writeFileSync(join(binary, "gh"), script, { mode: 0o755 });
@@ -1526,7 +1528,7 @@ else if (args[0] === "api" && args[1] === "graphql") {
 		const mergeCommands = () =>
 			readFileSync(commands, "utf8")
 				.split("\n")
-				.filter((command) => command.startsWith("pr merge "));
+				.filter((command) => command.startsWith("api -X PUT "));
 		const green = await merge();
 		check("merge tap arms the recorded head", requestOf(green).state === "armed");
 		await member.fire("agent_start");
@@ -1564,8 +1566,121 @@ else if (args[0] === "api" && args[1] === "graphql") {
 		check(
 			"green merge uses squash and the approved SHA",
 			requestOf(green).state === "done" &&
-				readFileSync(commands, "utf8").includes(`pr merge 7 --repo owner/repo --squash --match-head-commit ${sha}`),
+				mergeCommands().length === 1 &&
+				["repos/owner/repo/pulls/7/merge-async", `sha=${sha}`, "merge_method=squash"].every((part) =>
+					mergeCommands()[0].split(" ").includes(part),
+				),
 		);
+		const uuid = "e3d66021-0b18-4fdd-b11d-b011d109b98c";
+		const pendingAnswer = (head = sha) => ({
+			status: "pending",
+			details: { message: "Merge request enqueued.", uuid, expected_head_sha: head },
+		});
+		const resultReads = () =>
+			readFileSync(commands, "utf8")
+				.split("\n")
+				.filter((command) => command.includes(`repos/owner/repo/pulls/7/merge-async/${uuid}`)).length;
+		const stackOf = (state) => ({
+			stackEntry: { position: 2 },
+			stack: {
+				entries: {
+					nodes: [
+						{ position: 1, pullRequest: { number: 6, state } },
+						{ position: 2, pullRequest: { number: 7, state: "OPEN" } },
+					],
+				},
+			},
+		});
+		const stacked = await merge();
+		const beforeStacked = mergeCommands().length;
+		writePull(stackOf("OPEN"));
+		await tick();
+		check(
+			"an open pull request below holds the merge approval",
+			requestOf(stacked).state === "armed" &&
+				requestOf(stacked).stackHead === sha &&
+				mergeCommands().length === beforeStacked,
+		);
+		writePull({ ...stackOf("OPEN"), stackEntry: null });
+		await tick();
+		check(
+			"an unreadable stack position holds the merge approval",
+			requestOf(stacked).state === "armed" && mergeCommands().length === beforeStacked,
+		);
+		writePull({ ...stackOf("MERGED"), mergeAnswer: pendingAnswer() });
+		await tick();
+		check(
+			"a pending async merge keeps the request running",
+			requestOf(stacked).state === "running" && requestOf(stacked).mergeUuid === uuid,
+		);
+		writeFileSync(
+			join(requests, `${stacked}.json`),
+			JSON.stringify({ ...requestOf(stacked), stateAt: Date.now() - 240000, launchPid: deadPid }),
+		);
+		const beforeRead = resultReads();
+		await tick();
+		check(
+			"another poller reads a pending merge without requesting it again",
+			requestOf(stacked).state === "running" &&
+				resultReads() > beforeRead &&
+				mergeCommands().length === beforeStacked + 1,
+		);
+		writePull(stackOf("MERGED"));
+		await tick();
+		check(
+			"the async result settles the merge request",
+			requestOf(stacked).state === "done" && mergeCommands().length === beforeStacked + 1,
+		);
+		const refused = await merge();
+		writePull({ mergeAnswer: pendingAnswer(), mergeExit: 1 });
+		await tick();
+		check(
+			"a merge GitHub already has pending is followed",
+			requestOf(refused).state === "running" && requestOf(refused).mergeUuid === uuid,
+		);
+		writePull({ mergeAnswer: { status: "failed", details: { message: "The stack is not linear." } } });
+		await tick();
+		check(
+			"a failed async merge reports GitHub's reason",
+			requestOf(refused).state === "failed" && requestOf(refused).error === "The stack is not linear.",
+		);
+		await tap(refused, "l");
+		writePull({ mergeAnswer: pendingAnswer("c".repeat(40)) });
+		await tick();
+		check(
+			"a pending merge of another head fails the request",
+			requestOf(refused).state === "failed" && requestOf(refused).mergeUuid === "",
+		);
+		await tap(refused, "l");
+		writePull({ mergeAnswer: { status: "enqueued", details: { message: "Already in the merge queue." } } });
+		await tick();
+		check(
+			"a queued pull request is not reported as merged",
+			requestOf(refused).state === "failed" && requestOf(refused).error.includes("merge queue"),
+		);
+		await tap(refused, "l");
+		writePull({ mergeAnswer: pendingAnswer() });
+		await tick();
+		writePull({ failMerge: true });
+		await tick();
+		check("an unreadable async result is read again", requestOf(refused).state === "running");
+		writeFileSync(
+			join(requests, `${refused}.json`),
+			JSON.stringify({ ...requestOf(refused), stateAt: Date.now() - 11 * 60_000 }),
+		);
+		await tick();
+		check(
+			"an async merge without a result ends after ten minutes",
+			requestOf(refused).state === "failed" && requestOf(refused).error.includes("ten minutes"),
+		);
+		writePull({ state: "MERGED" });
+		await tick();
+		check("a late merge settles the timed-out request", requestOf(refused).state === "done");
+		const upgraded = await merge();
+		const { mergeUuid: _uuid, stackHead: _stackHead, ...older } = requestOf(upgraded);
+		writeFileSync(join(requests, `${upgraded}.json`), JSON.stringify(older));
+		await tick();
+		check("an approval stored before async merges still merges", requestOf(upgraded).state === "done");
 		const previousFetch = globalThis.fetch;
 		globalThis.fetch = (url, init) =>
 			String(url).startsWith("https://api.codecov.io/")
