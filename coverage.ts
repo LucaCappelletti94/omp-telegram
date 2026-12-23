@@ -60,20 +60,27 @@ function workflowScripts(yaml: string): string[] {
 	return scripts;
 }
 
+/** The `cargo llvm-cov` subcommands that run nothing. */
+const LLVM_COV_IDLE = new Set<string | undefined>(["show-env", "report", "clean"]);
+/** The cargo subcommands that build or run code in an instrumented environment. */
+const INSTRUMENTED = new Set<string | undefined>(["test", "nextest", "build", "run"]);
+
 /** Lists the arguments of the cargo commands that measure coverage in a script. */
 function coverageCommands(script: string): string[][] {
 	const commands: string[][] = [];
 	let instrumented = false;
 	const text = script.replace(/\\\n\s*/gu, " ").replace(/\$\{\{.*?\}\}/gu, "$");
 	for (const command of text.split(/\n|&&|\|\|?|;/u)) {
-		const words = (command.match(/(?:"[^"]*"|'[^']*'|[^\s"'()<>])+/gu) ?? []).map((word) => word.replace(/["']/gu, ""));
+		const words = Array.from(command.matchAll(/(?:"[^"]*"|'[^']*'|[^\s"'()<>])+/gu), ([word]) =>
+			word.replace(/["']/gu, ""),
+		);
 		const cargo = words.indexOf("cargo");
 		if (cargo < 0) continue;
 		const [subcommand, ...rest] = words.slice(cargo + (words[cargo + 1]?.startsWith("+") ? 2 : 1));
 		if (subcommand === "llvm-cov") {
 			if (rest[0] === "show-env") instrumented = true;
-			if (["show-env", "report", "clean"].includes(rest[0] ?? "")) continue;
-		} else if (!instrumented || !["test", "nextest", "build", "run"].includes(subcommand ?? "")) continue;
+			if (LLVM_COV_IDLE.has(rest[0])) continue;
+		} else if (!instrumented || !INSTRUMENTED.has(subcommand)) continue;
 		const arguments_ = beforeSeparator(rest);
 		if (!names(arguments_, "--manifest-path")) commands.push(arguments_);
 	}

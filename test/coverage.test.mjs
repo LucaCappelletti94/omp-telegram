@@ -109,6 +109,7 @@ test("workflow selection follows the commands that measure coverage", () => {
 		["folded script", [step(">-\n          cargo llvm-cov\n          --all-features")], ["--all-features"]],
 		["plain scalar over two lines", [step("cargo llvm-cov\n          --all-features")], ["--all-features"]],
 		["trailing comment", [step("cargo llvm-cov --lcov # --all-features")], []],
+		["other commands beside a bare run", [block("rustup show", "", "mkdir -p out; cargo llvm-cov")], []],
 		[
 			"instrumented environment",
 			[
