@@ -172,7 +172,12 @@ export interface WatchPrData {
 	/** GitHub's `MERGEABLE`, `CONFLICTING` or `UNKNOWN`, the last while it has not computed it yet. */
 	mergeable: string;
 	/** The open pull requests below it in its GitHub stack, null when GitHub could not show the stack. */
-	openBelow: number[] | null;
+	openBelow: StackedPr[] | null;
+}
+
+export interface StackedPr {
+	number: number;
+	isDraft: boolean;
 }
 
 export const PR_EVENTS = ["merged", "closed", "review", "comment", "ci-red", "ci-green", "conflict", "gone"] as const;
@@ -289,7 +294,7 @@ export function buildWatchQuery(entries: readonly WatchQueryEntry[]): string {
 		"baseRefOid",
 		"mergeable",
 		"stackEntry { position }",
-		"stack { entries(first: 100) { nodes { position pullRequest { number state } } } }",
+		"stack { entries(first: 100) { nodes { position pullRequest { number state isDraft } } } }",
 		"reviews(last: 50) { nodes { id author { login } state body submittedAt } }",
 		"comments(last: 50) { nodes { id author { login } authorAssociation body url createdAt viewerDidAuthor } }",
 		"statusCheckRollup { commit { oid } contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
@@ -326,7 +331,7 @@ interface GqlPullRequest {
 	/** Null outside a stack. */
 	stack?: {
 		entries: {
-			nodes: ({ position: number; pullRequest: { number: number; state: string } | null } | null)[] | null;
+			nodes: ({ position: number; pullRequest: (StackedPr & { state: string }) | null } | null)[] | null;
 		} | null;
 	} | null;
 	/** Null when GitHub cannot show the repository the pull request merges into. */
@@ -408,16 +413,17 @@ function complete<T>(items: readonly (T | null)[] | null | undefined): T[] | nul
 }
 
 /** The open pull requests GitHub would merge along with this one, or null when its place in the stack is unreadable. */
-function openBelowOf(pr: GqlPullRequest): number[] | null {
+function openBelowOf(pr: GqlPullRequest): StackedPr[] | null {
 	if (!pr.stack) return [];
 	const position = pr.stackEntry?.position;
 	const entries = complete(pr.stack.entries?.nodes);
 	if (position === undefined || !entries?.some((entry) => entry.position === position)) return null;
-	const below: number[] = [];
+	const below: StackedPr[] = [];
 	for (const entry of entries) {
 		if (entry.position >= position) continue;
 		if (entry.pullRequest === null) return null;
-		if (entry.pullRequest.state === "OPEN") below.push(entry.pullRequest.number);
+		const { number, state, isDraft } = entry.pullRequest;
+		if (state === "OPEN") below.push({ number, isDraft });
 	}
 	return below;
 }

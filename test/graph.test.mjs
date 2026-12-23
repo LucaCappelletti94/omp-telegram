@@ -772,7 +772,7 @@ const verifiedFields = [
 	"baseRefOid",
 	"mergeable",
 	"stackEntry { position }",
-	"stack { entries(first: 100) { nodes { position pullRequest { number state } } } }",
+	"stack { entries(first: 100) { nodes { position pullRequest { number state isDraft } } } }",
 	"reviews(last: 50) { nodes { id author { login } state body submittedAt } }",
 	"comments(last: 50) { nodes { id author { login } authorAssociation body url createdAt viewerDidAuthor } }",
 	"statusCheckRollup { commit { oid } contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
@@ -878,13 +878,13 @@ for (const hasNextPage of [false, true, undefined]) {
 	);
 }
 const stackEntries = [
-	{ position: 1, pullRequest: { number: 4, state: "MERGED" } },
-	{ position: 2, pullRequest: { number: 5, state: "OPEN" } },
-	{ position: 3, pullRequest: { number: 7, state: "OPEN" } },
-	{ position: 4, pullRequest: { number: 9, state: "OPEN" } },
+	{ position: 1, pullRequest: { number: 4, state: "MERGED", isDraft: false } },
+	{ position: 2, pullRequest: { number: 5, state: "OPEN", isDraft: true } },
+	{ position: 3, pullRequest: { number: 7, state: "OPEN", isDraft: false } },
+	{ position: 4, pullRequest: { number: 9, state: "OPEN", isDraft: false } },
 ];
 for (const [name, stackEntry, nodes, errors, expected] of [
-	["lists only open lower pull requests", { position: 3 }, stackEntries, [], [5]],
+	["lists only open lower pull requests", { position: 3 }, stackEntries, [], [{ number: 5, isDraft: true }]],
 	["is unknown without its position", null, stackEntries, [], null],
 	["is unknown when its own entry is missing", { position: 3 }, stackEntries.slice(0, 2), [], null],
 	[

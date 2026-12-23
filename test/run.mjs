@@ -1472,6 +1472,11 @@ else if (args[0] === "api" && args[1] === "graphql") {
  if (pull.failMerge) { console.error("Merge denied by repository policy"); process.exit(1); }
  console.log(JSON.stringify(pull.mergeAnswer ?? {status:"merged",details:{message:"Pull request was merged.",sha:"e".repeat(40)}}));
  if (pull.mergeExit) process.exit(pull.mergeExit);
+} else if (args[0] === "api" && args[1].startsWith("repos/owner/repo/compare/")) {
+ if (pull.compareFailure) { console.error("compare unavailable"); process.exit(1); }
+ console.log(JSON.stringify({status:(pull.ancestry ?? {})[args[1].slice("repos/owner/repo/compare/".length)] ?? "diverged"}));
+} else if (args[0] === "api" && args[2] === "PATCH") {
+ if (pull.failMerge) { console.error("Update is not a fast forward"); process.exit(1); }
 } else process.exit(1);
 `;
 		writeFileSync(join(binary, "gh"), script, { mode: 0o755 });
@@ -1580,13 +1585,13 @@ else if (args[0] === "api" && args[1] === "graphql") {
 			readFileSync(commands, "utf8")
 				.split("\n")
 				.filter((command) => command.includes(`repos/owner/repo/pulls/7/merge-async/${uuid}`)).length;
-		const stackOf = (state) => ({
+		const stackOf = (state, isDraft = false) => ({
 			stackEntry: { position: 2 },
 			stack: {
 				entries: {
 					nodes: [
-						{ position: 1, pullRequest: { number: 6, state } },
-						{ position: 2, pullRequest: { number: 7, state: "OPEN" } },
+						{ position: 1, pullRequest: { number: 6, state, isDraft } },
+						{ position: 2, pullRequest: { number: 7, state: "OPEN", isDraft: false } },
 					],
 				},
 			},
@@ -1598,7 +1603,7 @@ else if (args[0] === "api" && args[1] === "graphql") {
 		check(
 			"an open pull request below holds the merge approval",
 			requestOf(stacked).state === "armed" &&
-				requestOf(stacked).stackHead === sha &&
+				requestOf(stacked).stackHold.includes("#6") &&
 				mergeCommands().length === beforeStacked,
 		);
 		writePull({ ...stackOf("OPEN"), stackEntry: null });
@@ -1677,10 +1682,59 @@ else if (args[0] === "api" && args[1] === "graphql") {
 		await tick();
 		check("a late merge settles the timed-out request", requestOf(refused).state === "done");
 		const upgraded = await merge();
-		const { mergeUuid: _uuid, stackHead: _stackHead, ...older } = requestOf(upgraded);
+		const { mergeUuid: _uuid, stackHold: _stackHold, ...older } = requestOf(upgraded);
 		writeFileSync(join(requests, `${upgraded}.json`), JSON.stringify(older));
 		await tick();
 		check("an approval stored before async merges still merges", requestOf(upgraded).state === "done");
+		const baseUpdates = () =>
+			readFileSync(commands, "utf8")
+				.split("\n")
+				.filter((command) => command.startsWith("api -X PATCH "));
+		const baseOid = "b".repeat(40);
+		const onDraft = { ...stackOf("OPEN", true), baseRefName: "feat/long#lived" };
+		const forwardable = { ancestry: { [`${baseOid}...${sha}`]: "ahead" } };
+		const drafted = await merge();
+		const beforeDrafted = mergeCommands().length;
+		writePull({ ...onDraft, compareFailure: true });
+		await tick();
+		check(
+			"an unanswered comparison keeps the merge armed without a reported hold",
+			requestOf(drafted).state === "armed" && requestOf(drafted).stackHold === "",
+		);
+		writePull(onDraft);
+		await tick();
+		check(
+			"a base that moved on holds the merge and asks for a rebase",
+			requestOf(drafted).state === "armed" && requestOf(drafted).stackHold.includes("Rebase"),
+		);
+		writePull({ ...onDraft, ...forwardable, baseRefName: "main" });
+		await tick();
+		check(
+			"the default branch is never fast-forwarded",
+			requestOf(drafted).state === "armed" && requestOf(drafted).stackHold.includes("waits for"),
+		);
+		writePull({ ...stackOf("OPEN"), ...forwardable, baseRefName: "feat/long#lived" });
+		await tick();
+		check(
+			"a ready pull request below holds the merge even when its branch can fast-forward",
+			requestOf(drafted).state === "armed" && baseUpdates().length === 0,
+		);
+		writePull({ ...onDraft, ...forwardable, failMerge: true });
+		await tick();
+		check(
+			"a refused base update fails with GitHub's reason",
+			requestOf(drafted).state === "failed" && requestOf(drafted).error === "Update is not a fast forward",
+		);
+		await tap(drafted, "l");
+		writePull({ ...onDraft, ...forwardable });
+		await tick();
+		check(
+			"a pull request above only drafts fast-forwards its base to the approved head",
+			requestOf(drafted).state === "done" &&
+				baseUpdates().at(-1) ===
+					`api -X PATCH repos/owner/repo/git/refs/heads/feat/long%23lived -f sha=${sha} -F force=false` &&
+				mergeCommands().length === beforeDrafted,
+		);
 		const previousFetch = globalThis.fetch;
 		globalThis.fetch = (url, init) =>
 			String(url).startsWith("https://api.codecov.io/")

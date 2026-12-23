@@ -90,6 +90,7 @@ import {
 	toMermaid,
 	verdictOf,
 	type WatchFetch,
+	type WatchPrData,
 	type WatchQueryAnswer,
 	type WatchQueryEntry,
 } from "./graph.ts";
@@ -1561,8 +1562,8 @@ interface ApprovalRequest extends RequestBase {
 	choice: number | null;
 	redHead: string;
 	conflictHead: string;
-	/** The approved head whose wait on lower pull requests of its stack was reported. */
-	stackHead: string;
+	/** The last reported reason its stack holds the merge back, empty before one was reported. */
+	stackHold: string;
 	/** GitHub's id of the running asynchronous merge, empty before GitHub accepted one. */
 	mergeUuid: string;
 }
@@ -1579,7 +1580,7 @@ function isApproval(request: RequestCard): request is ApprovalRequest {
 function parseApprovalRequest(raw: unknown): ApprovalRequest | null {
 	const base = parseRequestBase(raw);
 	if (base === null || !["commit", "merge", "decision"].includes(base.kind)) return null;
-	const request: typeof base = { stackHead: "", mergeUuid: "", ...base };
+	const request: typeof base = { stackHold: "", mergeUuid: "", ...base };
 	if (
 		(!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState) &&
 			request.state !== "approved" &&
@@ -1597,7 +1598,7 @@ function parseApprovalRequest(raw: unknown): ApprovalRequest | null {
 		"context",
 		"redHead",
 		"conflictHead",
-		"stackHead",
+		"stackHold",
 		"mergeUuid",
 	])
 		if (typeof request[key] !== "string") return null;
@@ -12664,6 +12665,45 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
+	/** Moves the base branch to the approved head, which GitHub records as the pull request's merge. */
+	async function fastForwardBase(request: ApprovalRequest, base: string): Promise<void> {
+		const branch = base.split("/").map(encodeURIComponent).join("/");
+		const result = await run(
+			"gh",
+			[
+				"api",
+				"-X",
+				"PATCH",
+				`repos/${request.owner}/${request.name}/git/refs/heads/${branch}`,
+				"-f",
+				`sha=${request.sha}`,
+				"-F",
+				"force=false",
+			],
+			ACTION_REQUEST_TIMEOUT_MS,
+		);
+		if (result.ok) await advanceApproval(request, "success");
+		else await advanceApproval(request, "failure", { error: clip(result.stderr, 400) });
+	}
+
+	/** Why the open pull requests below hold the merge back, empty when they do not, null when GitHub did not answer. */
+	async function stackHoldOf(request: ApprovalRequest, data: WatchPrData): Promise<string | null> {
+		if (data.openBelow === null) return null;
+		if (data.openBelow.length === 0) return "";
+		if (data.defaultBranch === "") return null;
+		const listed = data.openBelow.map(({ number }) => `#${number}`).join(", ");
+		if (data.base === data.defaultBranch || data.openBelow.some(({ isDraft }) => !isDraft))
+			return `It waits for the open pull requests below it in its stack: ${listed}.`;
+		const comparison = await githubJson<{ status?: unknown }>([
+			"api",
+			`repos/${request.owner}/${request.name}/compare/${data.baseOid}...${request.sha}`,
+		]).catch(() => null);
+		if (comparison === null) return null;
+		return comparison.status === "ahead"
+			? ""
+			: `Only drafts are below it in its stack (${listed}), so it lands by fast-forwarding ${data.base}, which has moved on. Rebase the pull request and request approval again.`;
+	}
+
 	/** Settles a running merge from GitHub's result, giving up on one that stays unknown. */
 	async function finishMerge(request: ApprovalRequest): Promise<void> {
 		const answer = mergeAnswer((await callMergeAsync(request, "GET")).stdout);
@@ -12757,16 +12797,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				}
 				continue;
 			}
-			// GitHub merges every open pull request below this one along with it, and those have no approval here.
-			if (data.openBelow === null) continue;
-			if (data.openBelow.length > 0) {
-				if (request.stackHead !== data.headRefOid) {
-					const updated = await changeRequest(request, { stackHead: data.headRefOid });
-					if (updated !== null)
-						tellRequester(
-							updated,
-							`Merge remains armed for ${request.url}. It waits for the open pull requests below it in its stack: ${data.openBelow.map((number) => `#${number}`).join(", ")}.`,
-						);
+			// The merge API also merges every open pull request below, and those have no approval here.
+			const hold = await stackHoldOf(request, data);
+			if (hold === null) continue;
+			if (hold !== "") {
+				if (request.stackHold !== hold) {
+					const updated = await changeRequest(request, { stackHold: hold });
+					if (updated !== null) tellRequester(updated, `Merge remains armed for ${request.url}. ${hold}`);
 				}
 				continue;
 			}
@@ -12783,7 +12820,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				error: "",
 				mergeUuid: "",
 			});
-			if (running !== null) await startMerge(running);
+			if (running === null) continue;
+			if (data.openBelow?.length) await fastForwardBase(running, data.base);
+			else await startMerge(running);
 		}
 	}
 
@@ -14090,7 +14129,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			choice: null,
 			redHead: "",
 			conflictHead: "",
-			stackHead: "",
+			stackHold: "",
 			mergeUuid: "",
 			...input,
 		};
