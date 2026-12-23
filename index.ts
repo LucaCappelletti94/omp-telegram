@@ -12773,6 +12773,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				continue;
 			}
 			if (data.headRefOid !== request.sha) {
+				if (!["pending", "armed", "failed", "running"].includes(request.state)) continue;
+				// GitHub can answer with the previous head for seconds after a push. A head the approved one descends
+				// from is that older read, and the merge stays pinned to the approved head anyway.
+				const comparison = await githubJson<{ status?: unknown }>([
+					"api",
+					`repos/${request.owner}/${request.name}/compare/${data.headRefOid}...${request.sha}`,
+				]).catch(() => null);
+				if (comparison === null || comparison.status === "ahead") continue;
 				await advanceApproval(request, "moved");
 				continue;
 			}

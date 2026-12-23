@@ -1867,6 +1867,28 @@ else if (args[0] === "api" && args[1] === "graphql") {
 			"a missing PR retires permission without running merge",
 			requestOf(gone).state === "stale" && mergeCommands().length === beforeGone,
 		);
+		const lagging = await merge();
+		const beforeLagging = mergeCommands().length;
+		const laggingHead = "9".repeat(40);
+		const ancestry = { [`${laggingHead}...${sha}`]: "ahead", [`${sha}...${laggingHead}`]: "behind" };
+		writePull({ headRefOid: laggingHead, ancestry });
+		await tick();
+		check(
+			"a read showing a head the approved one descends from keeps the merge armed without merging",
+			requestOf(lagging).state === "armed" && mergeCommands().length === beforeLagging,
+		);
+		writePull({ headRefOid: laggingHead, compareFailure: true });
+		await tick();
+		check(
+			"an unanswered ancestry check keeps the merge armed for the next poll",
+			requestOf(lagging).state === "armed" && mergeCommands().length === beforeLagging,
+		);
+		writePull();
+		await tick();
+		check(
+			"once the approved head shows again, the merge goes through",
+			requestOf(lagging).state === "done" && mergeCommands().length === beforeLagging + 1,
+		);
 		const moved = await merge();
 		writePull({ headRefOid: "c".repeat(40) });
 		await tick();
