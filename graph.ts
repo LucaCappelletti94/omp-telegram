@@ -171,6 +171,13 @@ export interface WatchPrData {
 	parentMerge: ParentMerge | null;
 	/** GitHub's `MERGEABLE`, `CONFLICTING` or `UNKNOWN`, the last while it has not computed it yet. */
 	mergeable: string;
+	/** The open pull requests below it in its GitHub stack, null when GitHub could not show the stack. */
+	openBelow: StackedPr[] | null;
+}
+
+export interface StackedPr {
+	number: number;
+	isDraft: boolean;
 }
 
 export const PR_EVENTS = ["merged", "closed", "review", "comment", "ci-red", "ci-green", "conflict", "gone"] as const;
@@ -286,6 +293,8 @@ export function buildWatchQuery(entries: readonly WatchQueryEntry[]): string {
 		"baseRefName",
 		"baseRefOid",
 		"mergeable",
+		"stackEntry { position }",
+		"stack { entries(first: 100) { nodes { position pullRequest { number state isDraft } } } }",
 		"reviews(last: 50) { nodes { id author { login } state body submittedAt } }",
 		"comments(last: 50) { nodes { id author { login } authorAssociation body url createdAt viewerDidAuthor } }",
 		"statusCheckRollup { commit { oid } contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } }",
@@ -318,6 +327,13 @@ interface GqlPullRequest {
 	baseRefName: string;
 	baseRefOid: string;
 	mergeable: string;
+	stackEntry?: { position: number } | null;
+	/** Null outside a stack. */
+	stack?: {
+		entries: {
+			nodes: ({ position: number; pullRequest: (StackedPr & { state: string }) | null } | null)[] | null;
+		} | null;
+	} | null;
 	/** Null when GitHub cannot show the repository the pull request merges into. */
 	baseRepository: {
 		nameWithOwner: string;
@@ -378,6 +394,9 @@ export function parseWatchQuery(answer: WatchQueryAnswer, aliases: readonly stri
 		const pr = data[alias]?.pullRequest ?? null;
 		const error = errors.find((candidate) => candidate.path?.[0] === alias);
 		const mapped = pr === null ? null : watchPrOf(pr);
+		// A stack GitHub failed to resolve is null like the stack of an unstacked pull request.
+		if (mapped !== null && errors.some(({ path }) => path?.[0] === alias && String(path[2]).startsWith("stack")))
+			mapped.openBelow = null;
 		out.set(alias, {
 			data: mapped,
 			gone: pr === null && error?.type === "NOT_FOUND",
@@ -391,6 +410,22 @@ export function parseWatchQuery(answer: WatchQueryAnswer, aliases: readonly stri
 /** The items of a GraphQL list, or null when GitHub returned the list or one of its items as null. */
 function complete<T>(items: readonly (T | null)[] | null | undefined): T[] | null {
 	return Array.isArray(items) && !items.includes(null) ? (items as T[]) : null;
+}
+
+/** The open pull requests GitHub would merge along with this one, or null when its place in the stack is unreadable. */
+function openBelowOf(pr: GqlPullRequest): StackedPr[] | null {
+	if (!pr.stack) return [];
+	const position = pr.stackEntry?.position;
+	const entries = complete(pr.stack.entries?.nodes);
+	if (position === undefined || !entries?.some((entry) => entry.position === position)) return null;
+	const below: StackedPr[] = [];
+	for (const entry of entries) {
+		if (entry.position >= position) continue;
+		if (entry.pullRequest === null) return null;
+		const { number, state, isDraft } = entry.pullRequest;
+		if (state === "OPEN") below.push({ number, isDraft });
+	}
+	return below;
 }
 
 /**
@@ -448,6 +483,7 @@ function watchPrOf(pr: GqlPullRequest): WatchPrData | null {
 		defaultBranch: pr.baseRepository?.defaultBranchRef?.name ?? "",
 		parentMerge,
 		mergeable: pr.mergeable,
+		openBelow: openBelowOf(pr),
 	};
 }
 
