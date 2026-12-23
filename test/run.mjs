@@ -32419,6 +32419,26 @@ heading("leads wait out the conductor's step and arrive merged per member");
 	await update(b, "Docs done.");
 	const idle = (await leads()).slice(before + merged.length);
 	check("an idle conductor gets a lead at once", idle.length === 1 && idle[0].includes("Docs done."));
+
+	await conductor.fire("agent_start");
+	await conductor.fire("turn_start", { turnIndex: 0, timestamp: Date.now() });
+	const steps = ["one", "two", "three", "four", "five", "six"].map((step) => `Step ${step}.`);
+	const beforeInstant = (await leads()).length;
+	const runningClock = Date.now;
+	const instant = Date.now();
+	Date.now = () => instant;
+	for (const step of steps) await update(a, step);
+	Date.now = runningClock;
+	await conductor.fire("turn_end", { turnIndex: 0, message: {}, toolResults: [] });
+	const sameInstant = (await leads()).slice(beforeInstant);
+	const positions = steps.map((step) => sameInstant[0]?.indexOf(step) ?? -1);
+	check(
+		"updates a member sends within one millisecond arrive in the order it sent them",
+		sameInstant.length === 1 &&
+			positions.every((position, index) => position > (index === 0 ? -1 : positions[index - 1])),
+		JSON.stringify(positions),
+	);
+	await conductor.fire("agent_end");
 	writeFileSync(
 		join(tasksDir, "docs.json"),
 		JSON.stringify({

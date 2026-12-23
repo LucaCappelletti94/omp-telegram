@@ -1897,6 +1897,13 @@ function readNode(id: string): LedgerNode | null {
 	return isStateToken(id) ? parseNode(readJsonFile(join(NODES_DIR, `${id}.json`))) : null;
 }
 
+let pendingWrites = 0;
+
+/** A pending item's file name, whose counter keeps items this process writes within one millisecond in order. */
+function pendingName(prefix: "lead" | "m", id: string): string {
+	return `${prefix}-${Date.now()}-${String(pendingWrites++).padStart(10, "0")}-${id}.json`;
+}
+
 function listJson(dir: string): string[] {
 	if (!existsSync(dir)) return [];
 	return readdirSync(dir).filter((entry) => entry.endsWith(".json"));
@@ -8568,7 +8575,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const message = agentMessageOf(raw);
 				if (message !== null) {
 					const item: PendingItem = { kind: "message", at: Date.now() + order++, message };
-					writePrivateJson(held, `m-${Date.now()}-${message.id}.json`, item);
+					writePrivateJson(held, pendingName("m", message.id), item);
 				}
 				continue;
 			}
@@ -9904,7 +9911,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const dir = join(PENDING_DIR, id);
 		const items: Array<{ file: string; item: PendingItem }> = [];
 		const bad: string[] = [];
-		for (const entry of listJson(dir)) {
+		// The sort by time is stable, so names decide between items of the same millisecond.
+		for (const entry of listJson(dir).sort()) {
 			if (entry === "card.json" || entry === "resuming.json") continue;
 			const file = join(dir, entry);
 			const item = pendingItemOf(readJsonFile(file));
@@ -10461,7 +10469,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const to = route.to ?? task.conductor;
 		const item: PendingItem = { kind: "lead", at: Date.now(), task: task.name, text, about: route.about };
 		const dir = to === "" ? join(TASK_PENDING_DIR, task.slug) : join(PENDING_DIR, to);
-		writePrivateJson(dir, `lead-${Date.now()}-${randomUUID().slice(0, 8)}.json`, item);
+		writePrivateJson(dir, pendingName("lead", randomUUID().slice(0, 8)), item);
 		if (to !== "" && !isLiveSession(to)) detach(() => raiseResumeCard(to), "resume card");
 	}
 
@@ -10670,7 +10678,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				continue;
 			}
 			const message: AgentMessage = { id, text, hop: 1, from };
-			writePrivateJson(join(PENDING_DIR, target), `m-${Date.now()}-${id}.json`, {
+			writePrivateJson(join(PENDING_DIR, target), pendingName("m", id), {
 				kind: "message",
 				at: Date.now(),
 				message,
@@ -15631,7 +15639,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (held !== null) {
 				const recipient = held;
 				const message: AgentMessage = { id, text, hop, replyTo, from };
-				writePrivateJson(join(PENDING_DIR, recipient), `m-${Date.now()}-${id}.json`, {
+				writePrivateJson(join(PENDING_DIR, recipient), pendingName("m", id), {
 					kind: "message",
 					at: Date.now(),
 					message,
