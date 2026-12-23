@@ -31,8 +31,10 @@ export function readCoverageRunner(worktree: string): "cargo" | "npm" | null {
 	return coverageRunner(cargo, !cargo && existsSync(manifest) ? readFileSync(manifest, "utf8") : undefined);
 }
 
-/** Cargo arguments choosing the features and the excluded members of a coverage run. */
+/** Cargo arguments choosing the runner, the features and the excluded members of a coverage run. */
 export interface WorkflowSelection {
+	/** The profile arguments of the nextest commands, or `null` when none measures coverage. */
+	nextest: { cargo: string[]; runner: string[] } | null;
 	features: string[];
 	exclude: string[];
 }
@@ -65,9 +67,15 @@ const LLVM_COV_IDLE = new Set<string | undefined>(["show-env", "report", "clean"
 /** The cargo subcommands that build or run code in an instrumented environment. */
 const INSTRUMENTED = new Set<string | undefined>(["test", "nextest", "build", "run"]);
 
-/** Lists the arguments of the cargo commands that measure coverage in a script. */
-function coverageCommands(script: string): string[][] {
-	const commands: string[][] = [];
+/** A cargo command that measures coverage. */
+interface CoverageCommand {
+	nextest: boolean;
+	arguments_: string[];
+}
+
+/** Lists the cargo commands that measure coverage in a script. */
+function coverageCommands(script: string): CoverageCommand[] {
+	const commands: CoverageCommand[] = [];
 	let instrumented = false;
 	const text = script.replace(/\\\n\s*/gu, " ").replace(/\$\{\{.*?\}\}/gu, "$");
 	for (const command of text.split(/\n|&&|\|\|?|;/u)) {
@@ -82,7 +90,11 @@ function coverageCommands(script: string): string[][] {
 			if (LLVM_COV_IDLE.has(rest[0])) continue;
 		} else if (!instrumented || !INSTRUMENTED.has(subcommand)) continue;
 		const arguments_ = beforeSeparator(rest);
-		if (!names(arguments_, "--manifest-path")) commands.push(arguments_);
+		if (names(arguments_, "--manifest-path")) continue;
+		const nextest =
+			subcommand === "nextest" ||
+			(subcommand === "llvm-cov" && (arguments_.includes("nextest") || arguments_.includes("nextest-archive")));
+		commands.push({ nextest, arguments_ });
 	}
 	return commands;
 }
@@ -116,13 +128,27 @@ function optionValues(arguments_: readonly string[], long: string, short?: strin
 	return values;
 }
 
+/** Reads the first cargo profile and the first nextest profile that nextest commands name. */
+function nextestProfiles(commands: readonly string[][]): WorkflowSelection["nextest"] {
+	if (commands.length === 0) return null;
+	const [cargo] = commands.flatMap((command) => optionValues(command, "--cargo-profile"));
+	const [runner] = commands.flatMap((command) => optionValues(command, "--profile", "-P"));
+	return {
+		cargo: cargo ? ["--cargo-profile", cargo] : ["--release"],
+		runner: runner ? ["--profile", runner] : [],
+	};
+}
+
 /**
- * Combines the features and exclusions of the coverage commands in GitHub workflows, or answers `null` without any.
+ * Combines the runner, features and exclusions of the coverage commands in GitHub workflows, or answers `null` without any.
+ * Nextest runs the tests when one command uses it, since its suites may need a process per test.
  * Default features stay on, and a member stays included, when one command measures them.
  */
 export function parseWorkflowSelection(workflows: readonly string[]): WorkflowSelection | null {
-	const commands = workflows.flatMap(workflowScripts).flatMap(coverageCommands);
-	if (commands.length === 0) return null;
+	const measured = workflows.flatMap(workflowScripts).flatMap(coverageCommands);
+	if (measured.length === 0) return null;
+	const nextest = nextestProfiles(measured.filter((command) => command.nextest).map((command) => command.arguments_));
+	const commands = measured.map((command) => command.arguments_);
 	const features: string[] = [];
 	if (commands.some((command) => command.includes("--all-features"))) features.push("--all-features");
 	else {
@@ -139,7 +165,7 @@ export function parseWorkflowSelection(workflows: readonly string[]): WorkflowSe
 		.filter((command) => names(command, "--workspace", "--all"))
 		.map((command) => optionValues(command, "--exclude"));
 	const exclude = [...new Set(first)].filter((member) => others.every((excluded) => excluded.includes(member)));
-	return { features, exclude: exclude.flatMap((member) => ["--exclude", member]) };
+	return { nextest, features, exclude: exclude.flatMap((member) => ["--exclude", member]) };
 }
 
 /** Reads the coverage selection from a checkout's GitHub workflows. */
@@ -152,6 +178,18 @@ export function readWorkflowSelection(worktree: string): WorkflowSelection | nul
 			.sort()
 			.map((name) => readFileSync(join(directory, name), "utf8")),
 	);
+}
+
+/** Selects the workflow's `cargo llvm-cov` runner and its profiles, except where supplied arguments choose them. */
+export function cargoRunner(workflow: WorkflowSelection | null, supplied: readonly string[]): string[] {
+	if (!workflow?.nextest) return ["llvm-cov", "--release"];
+	const arguments_ = beforeSeparator(supplied);
+	return [
+		"llvm-cov",
+		"nextest",
+		...(names(arguments_, "--release", "-r", "--cargo-profile") ? [] : workflow.nextest.cargo),
+		...(names(arguments_, "--profile", "-P") ? [] : workflow.nextest.runner),
+	];
 }
 
 /** Selects every workspace member with the workflow's features, except where supplied arguments choose. */
