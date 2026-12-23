@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+	cargoRunner,
 	cargoSelection,
 	computePatchCoverage,
 	coverageLine,
@@ -147,6 +148,52 @@ test("workflow selection follows the commands that measure coverage", () => {
 	]) {
 		const selection = parseWorkflowSelection(workflows);
 		assert.deepEqual(selection && [...selection.features, ...selection.exclude], expected, name);
+	}
+});
+test("the runner and its profiles follow the workflow's nextest commands", () => {
+	const release = ["llvm-cov", "--release"];
+	const nextest = ["llvm-cov", "nextest"];
+	const instrumented = "source <(cargo llvm-cov show-env --sh) && cargo nextest run";
+	for (const [name, scripts, supplied, expected] of [
+		["no workflow", [], [], release],
+		["cargo test", ["cargo llvm-cov --profile ci"], [], release],
+		["nextest outside coverage", ["cargo nextest run --cargo-profile a", "cargo llvm-cov"], [], release],
+		["no named profile", ["cargo llvm-cov nextest"], [], [...nextest, "--release"]],
+		["nextest after an option", ["cargo llvm-cov --no-report nextest"], [], [...nextest, "--release"]],
+		["archive", ["cargo llvm-cov nextest-archive --cargo-profile=a"], [], [...nextest, "--cargo-profile", "a"]],
+		[
+			"instrumented environment with both profiles",
+			[`${instrumented} --cargo-profile a -P ci -- --profile ignored`],
+			[],
+			[...nextest, "--cargo-profile", "a", "--profile", "ci"],
+		],
+		[
+			"nextest beside doctests",
+			["cargo llvm-cov --doc --profile b", `${instrumented} --cargo-profile a`],
+			[],
+			[...nextest, "--cargo-profile", "a"],
+		],
+		[
+			"supplied cargo profile",
+			[`${instrumented} --cargo-profile a --profile ci`],
+			["--cargo-profile=b"],
+			[...nextest, "--profile", "ci"],
+		],
+		[
+			"supplied release and nextest profile",
+			[`${instrumented} --cargo-profile a --profile ci`],
+			["--release", "-P", "b"],
+			nextest,
+		],
+		[
+			"supplied test arguments",
+			[`${instrumented} --cargo-profile a`],
+			["--", "--release"],
+			[...nextest, "--cargo-profile", "a"],
+		],
+	]) {
+		const workflows = scripts.map((script) => `jobs:\n  a:\n    steps:\n      - run: ${script}\n`);
+		assert.deepEqual(cargoRunner(parseWorkflowSelection(workflows), supplied), expected, name);
 	}
 });
 test("supplied arguments replace the selection they spell out", () => {
