@@ -286,6 +286,15 @@ export function parseChangedLines(text: string): Map<string, Set<number>> {
 	return files;
 }
 
+/** Reduces a zero-context Git diff to its changed lines, without positions or blob names. */
+export function patchIdentity(diff: string): string {
+	return diff
+		.split("\n")
+		.filter((record) => !/^(?:index|similarity index|dissimilarity index) /u.test(record))
+		.map((record) => (record.startsWith("@@ ") ? "@@" : record))
+		.join("\n");
+}
+
 /** Matches the test code `cargo llvm-cov` leaves out of its reports. */
 const RUST_TEST_PATH = /(?:^|\/)(?:(?:tests|examples|benches)\/|(?:[\w-]+[_-])?tests\.rs$)/u;
 

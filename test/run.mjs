@@ -15709,6 +15709,74 @@ process.exit(result.status ?? 1);
 					fetched.content[0].text.includes("coverage_check") &&
 					git("-C", directory, "cat-file", "-t", remoteMain) === "commit",
 			);
+			{
+				const pushedHead = git("-C", directory, "rev-parse", "feature~1");
+				const relocated = { ...push, branch: "relocated" };
+				const relocatedPull = { ...pull, head: "relocated" };
+				const leftToCi = "Coverage is left to CI because the push only moves the base.";
+				const accepts = async (tool, params) => {
+					const proposed = await invoke(tool, params);
+					return !proposed.isError && lastCall("sendMessage").body.text.includes(leftToCi);
+				};
+				const refuses = async (tool, params) => {
+					const proposed = await invoke(tool, params);
+					return proposed.isError === true && proposed.content[0].text.includes("coverage_check");
+				};
+				const mergeConflicting = (commit, resolution) => {
+					let conflicted = false;
+					try {
+						git("-C", directory, "merge", "--no-edit", commit);
+					} catch {
+						conflicted = true;
+					}
+					check("the base merge conflicts in the branch's file", conflicted);
+					writeFileSync(join(directory, "lib.rs"), resolution);
+					git("-C", directory, "commit", "-am", "Merge main");
+				};
+				git("-C", directory, "checkout", "-b", "relocated", pushedHead);
+				git("-C", directory, "merge", "--no-edit", remoteMain);
+				check("a base merge into an unpushed branch requires coverage", await refuses("notify_push", relocated));
+				git("-C", directory, "push", "origin", `${pushedHead}:refs/heads/relocated`);
+				check(
+					"a PR whose head has no exempted push proposal requires coverage",
+					await refuses("notify_pr", relocatedPull),
+				);
+				check("a clean base merge leaves coverage to CI", await accepts("notify_push", relocated));
+				check("a PR from an exempted push leaves coverage to CI", await accepts("notify_pr", relocatedPull));
+				check(
+					"an exempted push does not cover the same head in another repository",
+					await refuses("notify_pr", { ...relocatedPull, repo: "account/other" }),
+				);
+				writeFileSync(join(directory, "added.rs"), "added\n");
+				git("-C", directory, "add", ".");
+				git("-C", directory, "commit", "-m", "New code after the merge");
+				check("a base merge followed by new code requires coverage", await refuses("notify_push", relocated));
+				git("-C", directory, "reset", "--hard", pushedHead);
+				git("-C", directory, "rebase", remoteMain);
+				check(
+					"a rebase onto the base leaves coverage to CI",
+					(await accepts("notify_push", relocated)) && lastCall("sendMessage").body.text.includes("FORCE PUSH"),
+				);
+				writeFileSync(join(editor, "lib.rs"), "base moved\n");
+				git("-C", editor, "commit", "-am", "Edit beside the branch's lines");
+				git("-C", editor, "push", "origin", "main");
+				const conflictingMain = git("-C", editor, "rev-parse", "HEAD");
+				git("-C", directory, "fetch", "origin", "main");
+				git("-C", directory, "reset", "--hard", pushedHead);
+				mergeConflicting(conflictingMain, "base moved\ncovered\nmissed\n");
+				check(
+					"a conflict resolved without touching the branch's lines leaves coverage to CI",
+					await accepts("notify_push", relocated),
+				);
+				git("-C", directory, "reset", "--hard", pushedHead);
+				mergeConflicting(conflictingMain, "base moved\ncovered\nrewritten\n");
+				check(
+					"a conflict resolution rewriting a branch line requires coverage",
+					await refuses("notify_push", relocated),
+				);
+				check("a PR from a rewritten resolution requires coverage", await refuses("notify_pr", relocatedPull));
+				git("-C", directory, "checkout", "feature");
+			}
 			git("-C", directory, "remote", "add", "upstream", "https://github.com/Account/Upstream.git");
 			git("-C", directory, "config", `url.${bare}.insteadOf`, "https://github.com/Account/Upstream.git");
 			git("-C", directory, "config", "branch.feature.pushRemote", "upstream");
