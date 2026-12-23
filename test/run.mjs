@@ -18215,6 +18215,7 @@ case "$args" in
     else exit 0; fi ;;
   *fetch*) if [ "$GIT_FETCHFAIL" = "1" ]; then echo "fetch failed" 1>&2; exit 1; else exit 0; fi ;;
   *"worktree add"*) if [ "$GIT_WTFAIL" = "1" ]; then echo "wt failed" 1>&2; exit 1; elif [ "$GIT_WTBLOCK" = "1" ]; then : > "$5/upstream"; else exit 0; fi ;;
+  *"branch -D"*) if [ "$GIT_BRANCHFAIL" = "1" ]; then echo "branch kept" 1>&2; exit 1; fi ;;
   *"worktree remove"*) last=""; for a in $args; do last="$a"; done; rm -rf "$last" ;;
   *"status --porcelain"*) if [ -n "$GIT_DIRTY" ]; then echo " M src/lib.rs"; fi ;;
   *"rev-list"*) if [ -n "$GIT_UNPUSHED" ]; then printf '%s\\n' $GIT_UNPUSHED; fi ;;
@@ -18695,6 +18696,19 @@ esac
 	});
 	checkFailed("an unwritable request", wtBlockId, "could not write the request into the worktree");
 	check("an unwritable request removes the worktree", !existsSync(join(root, "github", "wtblock.upstreams", "p")));
+	mkdirSync(join(root, "github", "wtkept", ".git", "info"), { recursive: true });
+	const { id: wtKeptId } = await failLaunch("e-wtkept", "LucaCappelletti94/wtkept", "P.", {
+		GIT_REMOTES: "origin git@github.com:LucaCappelletti94/wtkept.git",
+		GIT_WTFAIL: "1",
+		GIT_BRANCHFAIL: "1",
+	});
+	checkFailed("a branch that cannot be removed", wtKeptId, "Branch cleanup failed. branch kept");
+	mkdirSync(join(root, "github", "wtparent", ".git", "info"), { recursive: true });
+	writeFileSync(join(root, "github", "wtparent.upstreams"), "");
+	const { id: wtParentId } = await failLaunch("e-wtparent", "LucaCappelletti94/wtparent", "P.", {
+		GIT_REMOTES: "origin git@github.com:LucaCappelletti94/wtparent.git",
+	});
+	checkFailed("an uncreatable worktree directory", wtParentId, "Could not create the worktree directory");
 	mkdirSync(join(root, "github", "wtexists", ".git", "info"), { recursive: true });
 	mkdirSync(join(root, "github", "wtexists.upstreams", "edge-case"), { recursive: true });
 	const { id: wtExistsId } = await failLaunch("e-wtexists", "LucaCappelletti94/wtexists", "Edge case.", {

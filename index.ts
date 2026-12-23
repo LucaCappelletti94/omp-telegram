@@ -3536,9 +3536,9 @@ async function fillWorktree({ clone, branch }: SessionWorktree, directory: strin
 	let stopped = false;
 	let killTimer: NodeJS.Timeout | undefined;
 	const signalGroup = (signal: NodeJS.Signals): void => {
-		if (child.pid === undefined) return;
 		try {
-			process.kill(-child.pid, signal);
+			// A failed spawn has no pid, and its error clears both timers before they signal.
+			process.kill(-(child.pid as number), signal);
 		} catch {
 			// The group has already exited.
 		}
@@ -3562,9 +3562,7 @@ async function fillWorktree({ clone, branch }: SessionWorktree, directory: strin
 				.trim()
 				.split(/[\r\n]+/u)
 				.at(-1);
-			resolve(
-				`git worktree add was stopped after ${WORKTREE_ADD_TIMEOUT_MS / 60_000} minutes.${last ? ` Last output: ${last}` : ""}`,
-			);
+			resolve(`git worktree add was stopped after ${WORKTREE_ADD_TIMEOUT_MS / 60_000} minutes. Last output: ${last}`);
 		} else resolve(code === 0 ? "" : `git worktree add failed. ${stderr.trim()}`);
 	});
 	const failure = await promise;
