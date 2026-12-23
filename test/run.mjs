@@ -16378,6 +16378,7 @@ const args = process.argv.slice(2);
 const failures = fs.existsSync(${JSON.stringify(gitFailureFile)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(gitFailureFile)}, "utf8")) : [];
 const operation = args.slice(2, 4).join(" ");
 if (failures.includes(operation)) { console.error(operation + " refused"); process.exit(1); }
+if (operation === "branch raced") spawnSync(${JSON.stringify(realGit)}, args);
 const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
 process.exit(result.status ?? 1);
 `,
@@ -16928,6 +16929,84 @@ process.exit(result.status ?? 1);
 		if (existsSync(failedRequest.dir)) git("worktree", "remove", "--force", failedRequest.dir);
 		if (git("branch", "--list", branch)) git("branch", "-D", branch);
 	}
+
+	const slowMarker = join(root, "fresh-slow-checkout");
+	const smudgeStarted = join(root, "fresh-smudge-started");
+	git("switch", "-c", "slow");
+	writeFileSync(join(clone, ".gitattributes"), "*.slow filter=slow\n");
+	writeFileSync(join(clone, "content.slow"), "content\n");
+	git("add", ".gitattributes", "content.slow");
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Slow checkout");
+	git("switch", "main");
+	git("config", "filter.slow.smudge", `if [ -e '${slowMarker}' ]; then : > '${smudgeStarted}'; sleep 30; fi; cat`);
+	const slow = await invoke({ ...worktreeFields, worktree: { clone, base: "slow", branch: "slow-checkout" } });
+	const slowRequest = requestOf(slow.details.id);
+	writeFileSync(slowMarker, "");
+	const realSetTimeout = globalThis.setTimeout;
+	let checkoutBound = 0;
+	let expireCheckout;
+	globalThis.setTimeout = (callback, delay, ...rest) => {
+		if (delay < 600_000 || expireCheckout !== undefined) return realSetTimeout(callback, delay, ...rest);
+		checkoutBound = delay;
+		expireCheckout = callback;
+		return realSetTimeout(() => {}, 0);
+	};
+	await tap(slow.details.id, "l");
+	const smudgeDeadline = performance.now() + 4000;
+	while (!existsSync(smudgeStarted) && performance.now() < smudgeDeadline) await settle(20);
+	globalThis.setTimeout = realSetTimeout;
+	check(
+		"a slow worktree checkout keeps running under a bound of minutes",
+		existsSync(smudgeStarted) && checkoutBound === 900_000 && requestOf(slow.details.id).state === "running",
+	);
+	check("a launch owns its worktree before the checkout ends", requestOf(slow.details.id).created === true);
+	expireCheckout?.();
+	await waitState(slow.details.id, "failed");
+	check(
+		"a stopped worktree checkout names its bound and leaves no directory or branch",
+		requestOf(slow.details.id).error.includes("stopped after 15 minutes") &&
+			!requestOf(slow.details.id).error.includes("cleanup failed") &&
+			!existsSync(slowRequest.dir) &&
+			!git("branch", "--list", "slow-checkout") &&
+			!git("worktree", "list").includes("slow-checkout"),
+		requestOf(slow.details.id).error,
+	);
+	rmSync(slowMarker);
+	await tap(slow.details.id, "l");
+	await waitState(slow.details.id, "done");
+	check(
+		"a launch retried after a stopped checkout succeeds",
+		requestOf(slow.details.id).state === "done" &&
+			readFileSync(join(slowRequest.dir, "content.slow"), "utf8") === "content\n",
+		requestOf(slow.details.id).error,
+	);
+
+	const raced = await invoke({ ...worktreeFields, worktree: { ...worktreeFields.worktree, branch: "raced" } });
+	await tap(raced.details.id, "l");
+	await waitState(raced.details.id, "failed");
+	check(
+		"a failed launch keeps a branch another process created after the recheck",
+		requestOf(raced.details.id).error.includes("git branch failed") &&
+			git("branch", "--list", "raced").length > 0 &&
+			!existsSync(requestOf(raced.details.id).dir),
+		requestOf(raced.details.id).error,
+	);
+
+	const halfCreated = await invoke({
+		...worktreeFields,
+		worktree: { ...worktreeFields.worktree, branch: "half-created" },
+	});
+	const halfRequest = requestOf(halfCreated.details.id);
+	git("worktree", "add", "-b", "half-created", halfRequest.dir, "main");
+	git("worktree", "lock", "--reason", "initializing", halfRequest.dir);
+	store({ ...halfRequest, state: "running", created: true, stateAt: Date.now() - 300001, launchPid: 99999999 });
+	requester.heartbeat();
+	await waitState(halfRequest.id, "failed");
+	check(
+		"recovery removes a worktree whose checkout died with omp",
+		!existsSync(halfRequest.dir) && !git("branch", "--list", "half-created"),
+		requestOf(halfRequest.id).error,
+	);
 
 	const unreadableRecovery = await invoke(fields);
 	store({
@@ -18360,7 +18439,7 @@ esac
 	check(
 		"case c adds the target under a free remote name and branches from it",
 		gitText().includes("remote add someorg git@github.com:someorg/gadget.git") &&
-			/worktree add .* someorg\/main$/mu.test(gitText()),
+			/ branch upstream\/\S+ someorg\/main$/mu.test(gitText()),
 	);
 	delete process.env.GH_FORK_EXISTING;
 	process.env.GIT_REMOTES = "origin git@github.com:LucaCappelletti94/dep.git";
@@ -18551,6 +18630,10 @@ esac
 		GIT_WTFAIL: "1",
 	});
 	checkFailed("a failing worktree add", wtFailId, "git worktree add failed");
+	check(
+		"a failing worktree add removes the directory and branch it created",
+		!existsSync(join(root, "github", "wtfail.upstreams", "p")) && gitText().includes("branch -D upstream/p"),
+	);
 	mkdirSync(join(root, "github", "wtexists", ".git", "info"), { recursive: true });
 	mkdirSync(join(root, "github", "wtexists.upstreams", "edge-case"), { recursive: true });
 	const { id: wtExistsId } = await failLaunch("e-wtexists", "LucaCappelletti94/wtexists", "Edge case.", {
@@ -18692,7 +18775,7 @@ esac
 		check(
 			"the fresh fork clone gains the target remote and branches from it",
 			git.includes("remote add upstream git@github.com:upstreamorg/longname-rs.git") &&
-				/worktree add .* upstream\/main$/mu.test(git),
+				/ branch upstream\/\S+ upstream\/main$/mu.test(git),
 		);
 		check(
 			"the kickoff names the fork's real compare page",
@@ -18722,7 +18805,7 @@ esac
 		);
 		check(
 			"the branch is cut from the remote that points at the target",
-			git.includes(`-C ${splitPath} fetch origin`) && /worktree add .* origin\/main$/mu.test(git),
+			git.includes(`-C ${splitPath} fetch origin`) && / branch upstream\/\S+ origin\/main$/mu.test(git),
 		);
 		check(
 			"the kickoff names the remote that points at the fork",
@@ -18748,7 +18831,7 @@ esac
 		check("push permission never looks for or makes a fork", !gh.includes("forks"));
 		check(
 			"push permission branches from the target remote without re-wiring",
-			/worktree add .* origin\/main$/mu.test(git) && !/remote (add|set-url|rename|remove)/u.test(git),
+			/ branch upstream\/\S+ origin\/main$/mu.test(git) && !/remote (add|set-url|rename|remove)/u.test(git),
 		);
 		check(
 			"the kickoff sends the push to the target remote",
@@ -18822,7 +18905,7 @@ esac
 			"a crowded clone gains the target under a numbered name and branches from it",
 			requestOf(id).state === "launched" &&
 				git.includes("remote add upstream-2 git@github.com:crowdorg/crowded.git") &&
-				/worktree add .* upstream-2\/main$/mu.test(git),
+				/ branch upstream\/\S+ upstream-2\/main$/mu.test(git),
 		);
 		await deliver();
 	}
@@ -18909,7 +18992,10 @@ esac
 				git.includes("remote add upstream git@github.com:upstreamorg/pushurl.git") &&
 				tmux.includes("`upstream`"),
 		);
-		check("the maintainer's branch is still cut from the fetching remote", /worktree add .* origin\/main$/mu.test(git));
+		check(
+			"the maintainer's branch is still cut from the fetching remote",
+			/ branch upstream\/\S+ origin\/main$/mu.test(git),
+		);
 		await deliver();
 	}
 
@@ -18927,7 +19013,9 @@ esac
 		);
 		check(
 			"a remote fetching the target and pushing to the fork is used for both",
-			requestOf(id).state === "launched" && !git.includes("remote add") && /worktree add .* origin\/main$/mu.test(git),
+			requestOf(id).state === "launched" &&
+				!git.includes("remote add") &&
+				/ branch upstream\/\S+ origin\/main$/mu.test(git),
 		);
 		await deliver();
 	}
@@ -18947,7 +19035,7 @@ esac
 			"a clone known only by a push url launches, pushing there and branching from the added target",
 			requestOf(id).state === "launched" &&
 				git.includes("remote add upstream git@github.com:upstreamorg/mirrored.git") &&
-				/worktree add .* upstream\/main$/mu.test(git),
+				/ branch upstream\/\S+ upstream\/main$/mu.test(git),
 		);
 		await deliver();
 	}

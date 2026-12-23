@@ -1492,6 +1492,10 @@ type RequestState = LaunchRequestState | ActionRequestState | ApprovalState;
 const REQUEST_STATES = new Set<RequestState>([...LAUNCH_REQUEST_STATES, ...ACTION_REQUEST_STATES, "approved", "armed"]);
 
 const ACTION_REQUEST_TIMEOUT_MS = 60_000;
+/** Bounds a checkout that hangs. A large repository on a loaded machine takes minutes. */
+const WORKTREE_ADD_TIMEOUT_MS = 15 * 60_000;
+/** How long a stopped checkout may take to exit before it is killed. */
+const WORKTREE_STOP_GRACE_MS = 5000;
 const MERGE_RESULT_TIMEOUT_MS = 10 * 60_000;
 
 interface PrRequest extends RequestBase {
@@ -1534,16 +1538,23 @@ interface PushRequest extends RequestBase {
 	next: string;
 }
 
+interface SessionWorktree {
+	clone: string;
+	base: string;
+	branch: string;
+}
+
 interface SessionRequest extends RequestBase, ModelChoice {
 	kind: "session";
 	state: ActionRequestState;
 	title: string;
 	prompt: string;
 	dir: string;
-	worktree: { clone: string; base: string; branch: string } | null;
+	worktree: SessionWorktree | null;
 	tmux: string;
 	tab: string;
 	document: boolean;
+	/** The launch created `dir` and the branch of `worktree`, so a failure removes both. */
 	created: boolean;
 }
 
@@ -3493,16 +3504,94 @@ async function validateSessionDestination(request: Pick<SessionRequest, "dir" | 
 	return "";
 }
 
-async function rollbackSessionWorktree(request: SessionRequest): Promise<string> {
-	if (!request.created || request.worktree === null) return "";
-	const removed = await run(
-		"git",
-		["-C", request.worktree.clone, "worktree", "remove", "--force", request.dir],
-		10_000,
-	);
-	if (!removed.ok) return `Worktree cleanup failed. ${removed.stderr}`;
-	const deleted = await run("git", ["-C", request.worktree.clone, "branch", "-D", request.worktree.branch], 10_000);
+/**
+ * Creates the empty directory and the branch of a new worktree, or neither. Both creations refuse an existing
+ * target, so after a success the caller owns the two and may remove them.
+ */
+async function claimWorktree({ clone, base, branch }: SessionWorktree, directory: string): Promise<string> {
+	try {
+		mkdirSync(dirname(directory), { recursive: true });
+		mkdirSync(directory);
+	} catch (error) {
+		return `Could not create the worktree directory. ${(error as Error).message}`;
+	}
+	const created = await run("git", ["-C", clone, "branch", branch, base], ACTION_REQUEST_TIMEOUT_MS);
+	if (created.ok) return "";
+	rmSync(directory, { recursive: true, force: true });
+	return `git branch failed. ${created.stderr}`;
+}
+
+/**
+ * Checks the claimed branch out into its claimed directory. git forks the checkout, so a timeout signals the whole
+ * process group, and the result waits for every process writing to the directory.
+ */
+async function fillWorktree({ clone, branch }: SessionWorktree, directory: string): Promise<string> {
+	const child = spawn("git", ["-C", clone, "worktree", "add", directory, branch], {
+		cwd: homedir(),
+		detached: true,
+		stdio: ["ignore", "ignore", "pipe"],
+	});
+	const { promise, resolve } = Promise.withResolvers<string>();
+	let stderr = "";
+	let stopped = false;
+	let killTimer: NodeJS.Timeout | undefined;
+	const signalGroup = (signal: NodeJS.Signals): void => {
+		if (child.pid === undefined) return;
+		try {
+			process.kill(-child.pid, signal);
+		} catch {
+			// The group has already exited.
+		}
+	};
+	const stopTimer = setTimeout(() => {
+		stopped = true;
+		signalGroup("SIGTERM");
+		killTimer = setTimeout(() => {
+			signalGroup("SIGKILL");
+			child.stderr.destroy();
+		}, WORKTREE_STOP_GRACE_MS);
+	}, WORKTREE_ADD_TIMEOUT_MS);
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk: string) => {
+		stderr += chunk;
+	});
+	child.once("error", (error) => resolve(`git worktree add failed. ${error.message}`));
+	child.once("close", (code) => {
+		if (stopped) {
+			const last = stderr
+				.trim()
+				.split(/[\r\n]+/u)
+				.at(-1);
+			resolve(
+				`git worktree add was stopped after ${WORKTREE_ADD_TIMEOUT_MS / 60_000} minutes.${last ? ` Last output: ${last}` : ""}`,
+			);
+		} else resolve(code === 0 ? "" : `git worktree add failed. ${stderr.trim()}`);
+	});
+	const failure = await promise;
+	clearTimeout(stopTimer);
+	clearTimeout(killTimer);
+	return failure;
+}
+
+/** Removes a claimed worktree and its branch, whatever state an interrupted checkout left them in. */
+async function removeWorktree({ clone, branch }: SessionWorktree, directory: string): Promise<string> {
+	// The second --force removes a worktree git still holds locked because its creation was interrupted.
+	const removed = await run("git", ["-C", clone, "worktree", "remove", "--force", "--force", directory]);
+	if (!removed.ok) {
+		// Without its .git file the directory is no worktree, and git refuses to remove it.
+		if (existsSync(join(directory, ".git"))) return `Worktree cleanup failed. ${removed.stderr}`;
+		try {
+			rmSync(directory, { recursive: true, force: true });
+		} catch (error) {
+			return `Worktree cleanup failed. ${(error as Error).message}`;
+		}
+	}
+	const deleted = await run("git", ["-C", clone, "branch", "-D", branch], ACTION_REQUEST_TIMEOUT_MS);
 	return deleted.ok ? "" : `Branch cleanup failed. ${deleted.stderr}`;
+}
+
+async function rollbackSessionWorktree(request: SessionRequest): Promise<string> {
+	return request.created && request.worktree !== null ? removeWorktree(request.worktree, request.dir) : "";
 }
 
 /** Cuts the worktree off the base, carries the request in, and opens the tmux tab, rolling back on failure. */
@@ -3530,19 +3619,20 @@ async function openWorktree(
 			error: `${clonePath} already has a branch ${branch}, which may hold an earlier launch's work; delete it or choose another slug`,
 		};
 	}
-	mkdirSync(worktreeParent, { recursive: true });
-	const rollback = async (): Promise<void> => {
-		await run("git", ["-C", clonePath, "worktree", "remove", "--force", worktreePath]);
-		await run("git", ["-C", clonePath, "branch", "-D", branch]);
+	const worktree = { clone: clonePath, base, branch };
+	const refusal = await claimWorktree(worktree, worktreePath);
+	if (refusal) return { ok: false, error: refusal };
+	const rollback = async (error: string): Promise<{ ok: false; error: string }> => {
+		const cleanup = await removeWorktree(worktree, worktreePath);
+		return { ok: false, error: cleanup ? `${error} ${cleanup}` : error };
 	};
-	const added = await run("git", ["-C", clonePath, "worktree", "add", "-b", branch, worktreePath, base]);
-	if (!added.ok) return { ok: false, error: `git worktree add failed: ${added.stderr}` };
+	const unfilled = await fillWorktree(worktree, worktreePath);
+	if (unfilled) return rollback(unfilled);
 	try {
 		mkdirSync(join(worktreePath, "upstream"), { recursive: true });
 		writeFileSync(join(worktreePath, "upstream", "request.md"), a.doc);
 	} catch (error) {
-		await rollback();
-		return { ok: false, error: `could not write the request into the worktree: ${(error as Error).message}` };
+		return rollback(`could not write the request into the worktree: ${(error as Error).message}`);
 	}
 	excludePath(join(clonePath, ".git"), "upstream/");
 	const kickoff = upstreamKickoff(a, target, clone, branch, parent);
@@ -3565,8 +3655,7 @@ async function openWorktree(
 	);
 	if (!window.ok) {
 		rmSync(join(LAUNCHES_DIR, `${launch.id}.json`), { force: true });
-		await rollback();
-		return { ok: false, error: `tmux new-window failed: ${window.stderr}` };
+		return rollback(`tmux new-window failed: ${window.stderr}`);
 	}
 	return { ok: true, worktreePath, branch, tab: window.stdout, launch: launch.id };
 }
@@ -13991,25 +14080,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (unreachable) throw new Error(unreachable);
 			const refusal = await validateSessionDestination(request);
 			if (refusal) throw new Error(refusal);
-			if (request.worktree !== null) {
-				mkdirSync(dirname(request.dir), { recursive: true });
-				const added = await run(
-					"git",
-					[
-						"-C",
-						request.worktree.clone,
-						"worktree",
-						"add",
-						"-b",
-						request.worktree.branch,
-						request.dir,
-						request.worktree.base,
-					],
-					10_000,
-				);
-				if (!added.ok) throw new Error(`git worktree add failed. ${added.stderr}`);
+			const { worktree } = request;
+			if (worktree !== null) {
+				const unclaimed = await claimWorktree(worktree, request.dir);
+				if (unclaimed) throw new Error(unclaimed);
 				request = { ...request, created: true };
 				writePrivateJson(REQUESTS_DIR, `${request.id}.json`, request);
+				const unfilled = await fillWorktree(worktree, request.dir);
+				if (unfilled) throw new Error(unfilled);
 			}
 			const promptPath = sessionPromptPath(request);
 			writeFileSync(join(request.dir, promptPath), request.prompt, { mode: 0o600, flag: "wx" });
