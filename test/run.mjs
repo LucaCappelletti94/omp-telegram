@@ -1771,6 +1771,14 @@ if (args[0] === "api" && args[1].includes("/git/trees/")) {
 		const kept = await merge(treesOf(manifestOf("main", 'serde = "1"'), manifestOf("main")));
 		await tick();
 		check("a branch the base already names does not hold the merge", requestOf(kept).state === "done");
+		const broken = await merge({
+			trees: {
+				[sha]: { "Cargo.toml": manifestOf("main"), "tests/broken/Cargo.toml": "[dependencies" },
+				[baseSha]: { "Cargo.toml": manifestOf("main") },
+			},
+		});
+		await tick();
+		check("a manifest Cargo cannot parse does not hold the merge", requestOf(broken).state === "done");
 		const behind = await merge({
 			trees: {
 				[sha]: { "Cargo.toml": manifestOf("feat/owner", "# head") },
@@ -2208,6 +2216,7 @@ if (args[0] === "api" && args[1].includes("/git/trees/")) {
 
 /** Reads the one-line dependency tables of the manifests these tests write, since Node has no TOML parser. */
 function parseManifestFixture(source) {
+	if (/^\[[^\]]*$/mu.test(source)) throw new SyntaxError("Unterminated table header");
 	const dependencies = {};
 	for (const [, name, body] of source.matchAll(/^([\w-]+) = \{(.*)\}$/gmu))
 		dependencies[name] = Object.fromEntries(

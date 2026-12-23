@@ -48,6 +48,29 @@ test("branch dependencies are found in every dependency table with the line nami
 	);
 });
 
+test("a branch on its own line of an inline table is located, and one spelled with an escape is still reported", () => {
+	const source = [
+		"[workspace.metadata]",
+		"[dependencies]",
+		"traits = {",
+		'  git = "https://github.com/owner/traits",',
+		'  branch = "next",',
+		"}",
+		'metadata = { git = "https://github.com/owner/traits", branch = "fi\\u0078" }',
+	].join("\n");
+	const parsed = {
+		workspace: { metadata: { example: { git, branch: "docs" } } },
+		dependencies: { traits: { git, branch: "next" }, metadata: { git, branch: "fix" } },
+	};
+	assert.deepEqual(
+		branchDependencies("Cargo.toml", source, () => parsed).map(({ name, line, text }) => [name, line, text]),
+		[
+			["traits", 5, 'branch = "next",'],
+			["metadata", 0, ""],
+		],
+	);
+});
+
 test("every spelling of a repository compares equal", () => {
 	for (const url of [`${git}/`, `${git}.git`, "ssh://git@github.com/Owner/traits.git"])
 		assert.equal(gitRepositoryKey(url), "github.com/owner/traits");
