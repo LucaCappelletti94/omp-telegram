@@ -16422,8 +16422,8 @@ process.exit(result.status ?? 1);
 		];
 		await requester.pump(150);
 	};
-	const waitState = async (id, state) => {
-		const deadline = performance.now() + 4000;
+	const waitState = async (id, state, timeout = 4000) => {
+		const deadline = performance.now() + timeout;
 		while (requestOf(id).state !== state && performance.now() < deadline) await settle(30);
 		return requestOf(id);
 	};
@@ -16942,25 +16942,30 @@ process.exit(result.status ?? 1);
 	const slow = await invoke({ ...worktreeFields, worktree: { clone, base: "slow", branch: "slow-checkout" } });
 	const slowRequest = requestOf(slow.details.id);
 	writeFileSync(slowMarker, "");
-	const realSetTimeout = globalThis.setTimeout;
-	let checkoutBound = 0;
-	let expireCheckout;
-	globalThis.setTimeout = (callback, delay, ...rest) => {
-		if (delay < 600_000 || expireCheckout !== undefined) return realSetTimeout(callback, delay, ...rest);
-		checkoutBound = delay;
-		expireCheckout = callback;
-		return realSetTimeout(() => {}, 0);
+	/** Launches a checkout held by the smudge filter and returns its bound with the callback that expires it. */
+	const launchHeldCheckout = async (id) => {
+		const realSetTimeout = globalThis.setTimeout;
+		const held = { bound: 0, expire: () => {} };
+		rmSync(smudgeStarted, { force: true });
+		globalThis.setTimeout = (callback, delay, ...rest) => {
+			if (delay < 600_000 || held.bound !== 0) return realSetTimeout(callback, delay, ...rest);
+			held.bound = delay;
+			held.expire = callback;
+			return realSetTimeout(() => {}, 0);
+		};
+		await tap(id, "l");
+		const deadline = performance.now() + 4000;
+		while (!existsSync(smudgeStarted) && performance.now() < deadline) await settle(20);
+		globalThis.setTimeout = realSetTimeout;
+		return held;
 	};
-	await tap(slow.details.id, "l");
-	const smudgeDeadline = performance.now() + 4000;
-	while (!existsSync(smudgeStarted) && performance.now() < smudgeDeadline) await settle(20);
-	globalThis.setTimeout = realSetTimeout;
+	const held = await launchHeldCheckout(slow.details.id);
 	check(
 		"a slow worktree checkout keeps running under a bound of minutes",
-		existsSync(smudgeStarted) && checkoutBound === 900_000 && requestOf(slow.details.id).state === "running",
+		existsSync(smudgeStarted) && held.bound === 900_000 && requestOf(slow.details.id).state === "running",
 	);
 	check("a launch owns its worktree before the checkout ends", requestOf(slow.details.id).created === true);
-	expireCheckout?.();
+	held.expire();
 	await waitState(slow.details.id, "failed");
 	check(
 		"a stopped worktree checkout names its bound and leaves no directory or branch",
@@ -16979,6 +16984,36 @@ process.exit(result.status ?? 1);
 		requestOf(slow.details.id).state === "done" &&
 			readFileSync(join(slowRequest.dir, "content.slow"), "utf8") === "content\n",
 		requestOf(slow.details.id).error,
+	);
+
+	// The escaped process outlives the group and holds the checkout's stderr open.
+	git("config", "filter.slow.smudge", `setsid sleep 20 </dev/null >/dev/null & : > '${smudgeStarted}'; sleep 30; cat`);
+	const escaped = await invoke({ ...worktreeFields, worktree: { clone, base: "slow", branch: "escaped" } });
+	const escapedCheckout = await launchHeldCheckout(escaped.details.id);
+	escapedCheckout.expire();
+	await waitState(escaped.details.id, "failed", 12_000);
+	check(
+		"a stopped checkout settles while a process that left its group holds its output",
+		requestOf(escaped.details.id).error.includes("stopped after 15 minutes") &&
+			!existsSync(requestOf(escaped.details.id).dir) &&
+			!git("branch", "--list", "escaped"),
+		requestOf(escaped.details.id).error,
+	);
+
+	const obstructed = join(sessionRoot, "obstructed");
+	execFileSync("git", ["clone", "--quiet", clone, obstructed], { stdio: "ignore" });
+	const blockedParent = await invoke({
+		...worktreeFields,
+		worktree: { clone: obstructed, base: "main", branch: "blocked" },
+	});
+	writeFileSync(join(sessionRoot, "github/obstructed.worktrees"), "");
+	await tap(blockedParent.details.id, "l");
+	await waitState(blockedParent.details.id, "failed");
+	check(
+		"a launch that cannot create its directory reports it and creates no branch",
+		requestOf(blockedParent.details.id).error.includes("Could not create the worktree directory") &&
+			execFileSync("git", ["-C", obstructed, "branch", "--list", "blocked"], { encoding: "utf8" }) === "",
+		requestOf(blockedParent.details.id).error,
 	);
 
 	const raced = await invoke({ ...worktreeFields, worktree: { ...worktreeFields.worktree, branch: "raced" } });
@@ -17006,6 +17041,25 @@ process.exit(result.status ?? 1);
 		"recovery removes a worktree whose checkout died with omp",
 		!existsSync(halfRequest.dir) && !git("branch", "--list", "half-created"),
 		requestOf(halfRequest.id).error,
+	);
+
+	const undeletable = await invoke({
+		...worktreeFields,
+		worktree: { ...worktreeFields.worktree, branch: "undeletable" },
+	});
+	const undeletableRequest = requestOf(undeletable.details.id);
+	const readOnly = join(undeletableRequest.dir, "read-only");
+	mkdirSync(readOnly, { recursive: true });
+	writeFileSync(join(readOnly, "file"), "");
+	chmodSync(readOnly, 0o500);
+	store({ ...undeletableRequest, state: "running", created: true, stateAt: Date.now() - 300001, launchPid: 99999999 });
+	requester.heartbeat();
+	await waitState(undeletableRequest.id, "failed");
+	chmodSync(readOnly, 0o700);
+	check(
+		"recovery reports a leftover directory it cannot delete",
+		requestOf(undeletableRequest.id).error.includes("Worktree cleanup failed"),
+		requestOf(undeletableRequest.id).error,
 	);
 
 	const unreadableRecovery = await invoke(fields);
@@ -18160,7 +18214,7 @@ case "$args" in
       if [ -f "$GIT_CLONE_FLAKY" ]; then exit 0; else : > "$GIT_CLONE_FLAKY"; echo "not ready" 1>&2; exit 1; fi
     else exit 0; fi ;;
   *fetch*) if [ "$GIT_FETCHFAIL" = "1" ]; then echo "fetch failed" 1>&2; exit 1; else exit 0; fi ;;
-  *"worktree add"*) if [ "$GIT_WTFAIL" = "1" ]; then echo "wt failed" 1>&2; exit 1; else exit 0; fi ;;
+  *"worktree add"*) if [ "$GIT_WTFAIL" = "1" ]; then echo "wt failed" 1>&2; exit 1; elif [ "$GIT_WTBLOCK" = "1" ]; then : > "$5/upstream"; else exit 0; fi ;;
   *"worktree remove"*) last=""; for a in $args; do last="$a"; done; rm -rf "$last" ;;
   *"status --porcelain"*) if [ -n "$GIT_DIRTY" ]; then echo " M src/lib.rs"; fi ;;
   *"rev-list"*) if [ -n "$GIT_UNPUSHED" ]; then printf '%s\\n' $GIT_UNPUSHED; fi ;;
@@ -18634,6 +18688,13 @@ esac
 		"a failing worktree add removes the directory and branch it created",
 		!existsSync(join(root, "github", "wtfail.upstreams", "p")) && gitText().includes("branch -D upstream/p"),
 	);
+	mkdirSync(join(root, "github", "wtblock", ".git", "info"), { recursive: true });
+	const { id: wtBlockId } = await failLaunch("e-wtblock", "LucaCappelletti94/wtblock", "P.", {
+		GIT_REMOTES: "origin git@github.com:LucaCappelletti94/wtblock.git",
+		GIT_WTBLOCK: "1",
+	});
+	checkFailed("an unwritable request", wtBlockId, "could not write the request into the worktree");
+	check("an unwritable request removes the worktree", !existsSync(join(root, "github", "wtblock.upstreams", "p")));
 	mkdirSync(join(root, "github", "wtexists", ".git", "info"), { recursive: true });
 	mkdirSync(join(root, "github", "wtexists.upstreams", "edge-case"), { recursive: true });
 	const { id: wtExistsId } = await failLaunch("e-wtexists", "LucaCappelletti94/wtexists", "Edge case.", {
