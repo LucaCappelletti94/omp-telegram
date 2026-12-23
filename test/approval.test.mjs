@@ -5,6 +5,7 @@ import {
 	inboxLine,
 	inboxPage,
 	inboxTap,
+	mergeAnswer,
 	nightHour,
 	nightWindow,
 	sendConductorStatus,
@@ -85,6 +86,10 @@ for (const trigger of ["user", "automatic", "agent", "job"]) {
 				assert.equal(sendConductorStatus(trigger, changed, question), changed || trigger === "user" || question);
 			});
 }
+test("a merge answer without a usable status is no result", () => {
+	for (const body of ["", "null", '{"message":"Not Found","status":"404"}', '{"status":"pending","details":{}}'])
+		assert.equal(mergeAnswer(body), null);
+});
 test("inbox tap keeps full-context requests behind their cards", () => {
 	for (const kind of ["commit", "push", "merge"]) assert.equal(inboxTap(kind), "approve");
 	for (const kind of ["decision", "pr", "launch", "session"]) assert.equal(inboxTap(kind), "card");
