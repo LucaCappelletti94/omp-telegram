@@ -15348,8 +15348,42 @@ else process.exit(2);
 					command.leased &&
 					command.target === join(directory, "target/llvm-cov-target") &&
 					command.args.includes("--release") &&
+					command.args.includes("--workspace") &&
 					command.args.at(-1) === "--lib",
 			);
+			writeFileSync(
+				join(directory, "Cargo.toml"),
+				'[package]\nname = "fixture"\nversion = "0.1.0"\n\n[workspace]\nmembers = ["member"]\n',
+			);
+			mkdirSync(join(directory, "member/src"), { recursive: true });
+			mkdirSync(join(directory, "member/tests"));
+			writeFileSync(join(directory, "member/Cargo.toml"), '[package]\nname = "member"\nversion = "0.1.0"\n');
+			writeFileSync(join(directory, "member/src/lib.rs"), "unmeasured\n");
+			writeFileSync(join(directory, "member/tests/it.rs"), "test\n");
+			mkdirSync(join(directory, ".github/workflows"), { recursive: true });
+			writeFileSync(
+				join(directory, ".github/workflows/rust.yml"),
+				"jobs:\n  coverage:\n    steps:\n      - run: cargo llvm-cov --release --all-features --workspace --lcov --output-path lcov.info\n",
+			);
+			git("-C", directory, "add", ".");
+			git("-C", directory, "commit", "-m", "Workspace member");
+			const workspace = await invoke("coverage_check", { worktree: directory });
+			const workspaceCommand = JSON.parse(readFileSync(commandLog, "utf8"));
+			check(
+				"a changed member file missing from the report is listed as unmeasured",
+				!workspace.isError &&
+					workspace.details?.patch === 50 &&
+					JSON.stringify(workspace.details?.unmeasured) === '["member/src/lib.rs"]' &&
+					workspace.content[0].text.includes("member/src/lib.rs") &&
+					workspace.content[0].text.includes("1 changed Rust files not measured"),
+			);
+			check(
+				"workspace coverage enables the features of the CI coverage command",
+				workspaceCommand.args.includes("--workspace") &&
+					workspaceCommand.args.includes("--all-features") &&
+					workspace.content[0].text.includes("--workspace --all-features"),
+			);
+			git("-C", directory, "reset", "--hard", sha);
 			globalThis.fetch = async (url, init) =>
 				String(url).startsWith("https://api.codecov.io/")
 					? String(url).endsWith(`/commits/${ancestor}`)

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { writeFileAtomic } from "./lock.ts";
 
@@ -11,6 +11,8 @@ export interface CoverageResult {
 	covered: number;
 	coverable: number;
 	uncovered: string[];
+	/** Changed Rust source files the report does not name. */
+	unmeasured: string[];
 	at: number;
 }
 
@@ -27,6 +29,136 @@ export function readCoverageRunner(worktree: string): "cargo" | "npm" | null {
 	const cargo = existsSync(join(worktree, "Cargo.toml"));
 	const manifest = join(worktree, "package.json");
 	return coverageRunner(cargo, !cargo && existsSync(manifest) ? readFileSync(manifest, "utf8") : undefined);
+}
+
+/** Cargo arguments choosing the features and the excluded members of a coverage run. */
+export interface WorkflowSelection {
+	features: string[];
+	exclude: string[];
+}
+
+/** Extracts the script of every `run` step of a GitHub workflow. */
+function workflowScripts(yaml: string): string[] {
+	const scripts: string[] = [];
+	const lines = yaml.split(/\r?\n/u).map((line) => line.replace(/(^|\s)#.*$/u, ""));
+	for (let index = 0; index < lines.length; index++) {
+		const step = /^(\s*(?:-\s+)?)run:\s*(.*)$/u.exec(lines[index] as string);
+		if (!step) continue;
+		const column = (step[1] as string).length;
+		const header = (step[2] as string).trim();
+		const block = /^[|>]/u.test(header);
+		const script = block ? [] : [header];
+		while (index + 1 < lines.length) {
+			const next = lines[index + 1] as string;
+			if (next.trim() && next.search(/\S/u) <= column) break;
+			script.push(next.trim());
+			index++;
+		}
+		const text = script.join(header.startsWith("|") ? "\n" : " ").trim();
+		scripts.push(block ? text : text.replace(/^(["'])(.*)\1$/u, "$2"));
+	}
+	return scripts;
+}
+
+/** Lists the arguments of the cargo commands that measure coverage in a script. */
+function coverageCommands(script: string): string[][] {
+	const commands: string[][] = [];
+	let instrumented = false;
+	const text = script.replace(/\\\n\s*/gu, " ").replace(/\$\{\{.*?\}\}/gu, "$");
+	for (const command of text.split(/\n|&&|\|\|?|;/u)) {
+		const words = (command.match(/(?:"[^"]*"|'[^']*'|[^\s"'()<>])+/gu) ?? []).map((word) => word.replace(/["']/gu, ""));
+		const cargo = words.indexOf("cargo");
+		if (cargo < 0) continue;
+		const [subcommand, ...rest] = words.slice(cargo + (words[cargo + 1]?.startsWith("+") ? 2 : 1));
+		if (subcommand === "llvm-cov") {
+			if (rest[0] === "show-env") instrumented = true;
+			if (["show-env", "report", "clean"].includes(rest[0] ?? "")) continue;
+		} else if (!instrumented || !["test", "nextest", "build", "run"].includes(subcommand ?? "")) continue;
+		const arguments_ = beforeSeparator(rest);
+		if (!names(arguments_, "--manifest-path")) commands.push(arguments_);
+	}
+	return commands;
+}
+
+/** Drops the arguments cargo hands to the test binaries. */
+function beforeSeparator(arguments_: readonly string[]): string[] {
+	const separator = arguments_.indexOf("--");
+	return arguments_.slice(0, separator < 0 ? undefined : separator);
+}
+
+/** Whether any of the options appears, with its value attached or apart. */
+function names(arguments_: readonly string[], ...options: string[]): boolean {
+	return arguments_.some((argument) =>
+		options.some(
+			(option) => argument === option || argument.startsWith(option.startsWith("--") ? `${option}=` : option),
+		),
+	);
+}
+
+/** Collects the literal values of an option. */
+function optionValues(arguments_: readonly string[], long: string, short?: string): string[] {
+	const values: string[] = [];
+	for (let index = 0; index < arguments_.length; index++) {
+		const argument = arguments_[index] as string;
+		let value: string | undefined;
+		if (argument === long || argument === short) value = arguments_[++index];
+		else if (argument.startsWith(`${long}=`)) value = argument.slice(long.length + 1);
+		else if (short && argument.startsWith(short)) value = argument.slice(short.length);
+		if (value && !value.includes("$")) values.push(value);
+	}
+	return values;
+}
+
+/**
+ * Combines the features and exclusions of the coverage commands in GitHub workflows, or answers `null` without any.
+ * Default features stay on, and a member stays included, when one command measures them.
+ */
+export function parseWorkflowSelection(workflows: readonly string[]): WorkflowSelection | null {
+	const commands = workflows.flatMap(workflowScripts).flatMap(coverageCommands);
+	if (commands.length === 0) return null;
+	const features: string[] = [];
+	if (commands.some((command) => command.includes("--all-features"))) features.push("--all-features");
+	else {
+		if (commands.every((command) => command.includes("--no-default-features"))) features.push("--no-default-features");
+		const named = new Set(
+			commands
+				.flatMap((command) => optionValues(command, "--features", "-F"))
+				.flatMap((value) => value.split(/[\s,]+/u))
+				.filter(Boolean),
+		);
+		if (named.size) features.push("--features", [...named].join(","));
+	}
+	const [first, ...others] = commands
+		.filter((command) => names(command, "--workspace", "--all"))
+		.map((command) => optionValues(command, "--exclude"));
+	const exclude = [...new Set(first)].filter((member) => others.every((excluded) => excluded.includes(member)));
+	return { features, exclude: exclude.flatMap((member) => ["--exclude", member]) };
+}
+
+/** Reads the coverage selection from a checkout's GitHub workflows. */
+export function readWorkflowSelection(worktree: string): WorkflowSelection | null {
+	const directory = join(worktree, ".github/workflows");
+	if (!existsSync(directory)) return null;
+	return parseWorkflowSelection(
+		readdirSync(directory)
+			.filter((name) => /\.ya?ml$/u.test(name))
+			.sort()
+			.map((name) => readFileSync(join(directory, name), "utf8")),
+	);
+}
+
+/** Selects every workspace member with the workflow's features, except where supplied arguments choose. */
+export function cargoSelection(workflow: WorkflowSelection | null, supplied: readonly string[]): string[] {
+	const arguments_ = beforeSeparator(supplied);
+	const features = names(arguments_, "--all-features", "--no-default-features", "--features", "-F")
+		? []
+		: (workflow?.features ?? []);
+	if (names(arguments_, "--package", "-p")) return features;
+	return [
+		...(names(arguments_, "--workspace", "--all") ? [] : ["--workspace"]),
+		...features,
+		...(names(arguments_, "--exclude") ? [] : (workflow?.exclude ?? [])),
+	];
 }
 
 /** Reads executable lines and combines repeated records by covered line. */
@@ -109,25 +241,33 @@ export function parseChangedLines(text: string): Map<string, Set<number>> {
 	return files;
 }
 
-/** Measures changed executable lines present in the report. */
+/** Matches the test code `cargo llvm-cov` leaves out of its reports. */
+const RUST_TEST_PATH = /(?:^|\/)(?:(?:tests|examples|benches)\/|(?:[\w-]+[_-])?tests\.rs$)/u;
+
+/** Measures changed executable lines and lists the changed Rust sources absent from the report. */
 export function computePatchCoverage(
 	report: Map<string, Map<number, boolean>>,
 	changes: Map<string, Set<number>>,
-): Pick<CoverageResult, "patch" | "covered" | "coverable" | "uncovered"> {
+): Pick<CoverageResult, "patch" | "covered" | "coverable" | "uncovered" | "unmeasured"> {
 	let covered = 0;
 	let coverable = 0;
 	const uncovered: string[] = [];
+	const unmeasured: string[] = [];
 	for (const [path, lines] of changes) {
 		const source = report.get(path);
+		if (!source) {
+			if (lines.size > 0 && path.endsWith(".rs") && !RUST_TEST_PATH.test(path)) unmeasured.push(path);
+			continue;
+		}
 		for (const line of lines) {
-			const hit = source?.get(line);
+			const hit = source.get(line);
 			if (hit === undefined) continue;
 			coverable++;
 			if (hit) covered++;
 			else uncovered.push(`${path}:${line}`);
 		}
 	}
-	return { patch: coverable === 0 ? null : (covered / coverable) * 100, covered, coverable, uncovered };
+	return { patch: coverable === 0 ? null : (covered / coverable) * 100, covered, coverable, uncovered, unmeasured };
 }
 
 /** Reads a numeric target from Codecov's nested patch configuration. */
@@ -225,6 +365,8 @@ export function readCoverageResult(stateDir: string, repo: string, sha: string):
 			typeof result.at === "number" &&
 			Array.isArray(result.uncovered) &&
 			result.uncovered.every((line) => typeof line === "string") &&
+			Array.isArray(result.unmeasured) &&
+			result.unmeasured.every((path) => typeof path === "string") &&
 			typeof result.covered === "number" &&
 			typeof result.coverable === "number" &&
 			(result.patch === null || typeof result.patch === "number") &&
@@ -245,11 +387,14 @@ export function writeCoverageResult(stateDir: string, result: CoverageResult): v
 
 /** Formats the estimate and any gap for a proposal card. */
 export function coverageLine(result: CoverageResult): string {
-	const estimate = result.patch === null ? "no coverable changed lines" : `${result.patch.toFixed(2)}%`;
+	const unmeasured = result.unmeasured.length;
+	const estimate =
+		result.patch !== null ? `${result.patch.toFixed(2)}%` : unmeasured ? "unknown" : "no coverable changed lines";
 	const target = result.target === null ? "target unavailable" : `target ${result.target.toFixed(2)}%`;
 	const gap =
 		result.patch !== null && result.target !== null && result.patch < result.target
 			? `, gap ${(result.target - result.patch).toFixed(2)} points`
 			: "";
-	return `Estimated patch coverage ${estimate}, ${target}${gap}, ${result.uncovered.length} uncovered changed lines.`;
+	const missing = unmeasured ? `, ${unmeasured} changed Rust files not measured` : "";
+	return `Estimated patch coverage ${estimate}, ${target}${gap}, ${result.uncovered.length} uncovered changed lines${missing}.`;
 }
