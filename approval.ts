@@ -131,7 +131,12 @@ export function inboxLine(entry: {
 	sha: string;
 	summary?: string;
 	condition?: string;
-	coverage?: { patch: number | null; target: number | null; uncovered: readonly string[] } | null;
+	coverage?: {
+		patch: number | null;
+		target: number | null;
+		uncovered: readonly string[];
+		unmeasured: readonly string[];
+	} | null;
 }): string {
 	const coverage = entry.coverage;
 	const gap =
@@ -142,7 +147,7 @@ export function inboxLine(entry: {
 	if (entry.summary) lines.push(entry.summary);
 	if (coverage)
 		lines.push(
-			`Patch ${coverage.patch === null ? "unknown" : `${coverage.patch}%`} · target ${coverage.target === null ? "unknown" : `${coverage.target}%`}${gap !== null && gap > 0 ? ` · gap ${gap.toFixed(2)} points` : ""} · ${coverage.uncovered.length} uncovered lines`,
+			`Patch ${coverage.patch === null ? "unknown" : `${coverage.patch}%`} · target ${coverage.target === null ? "unknown" : `${coverage.target}%`}${gap !== null && gap > 0 ? ` · gap ${gap.toFixed(2)} points` : ""} · ${coverage.uncovered.length} uncovered lines${coverage.unmeasured.length ? ` · ${coverage.unmeasured.length} files not measured` : ""}`,
 		);
 	if (entry.condition) lines.push(entry.condition);
 	return lines.join("\n");

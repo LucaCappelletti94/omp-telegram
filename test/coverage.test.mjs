@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+	cargoSelection,
 	computePatchCoverage,
 	coverageLine,
 	coveragePath,
@@ -11,6 +12,7 @@ import {
 	parseChangedLines,
 	parseCodecovTarget,
 	parseLcov,
+	parseWorkflowSelection,
 	readCoverageResult,
 	readCoverageRunner,
 	readCoverageTarget,
@@ -48,8 +50,133 @@ test("diff tracks additions under renamed paths and excludes deleted files", () 
 	);
 	assert.deepEqual(
 		computePatchCoverage(parseLcov("SF:new.rs\nDA:2,1\nDA:4,0\nend_of_record"), parseChangedLines(diff)),
-		{ patch: 50, covered: 1, coverable: 2, uncovered: ["new.rs:4"] },
+		{ patch: 50, covered: 1, coverable: 2, uncovered: ["new.rs:4"], unmeasured: [] },
 	);
+});
+test("changed Rust sources absent from the report are unmeasured, except deletions, tests and other languages", () => {
+	const change = (path, hunk = "@@ -0,0 +1 @@\n+x") => `--- a/${path}\n+++ b/${path}\n${hunk}\n`;
+	const diff = [
+		change("src/lib.rs"),
+		change("member/src/lib.rs"),
+		change("src/shortened.rs", "@@ -1 +0,0 @@\n-x"),
+		change("tests/it.rs"),
+		change("member/benches/speed.rs"),
+		change("examples/demo.rs"),
+		change("src/tests.rs"),
+		change("src/parser_tests.rs"),
+		change("README.md"),
+	].join("");
+	assert.deepEqual(computePatchCoverage(parseLcov("SF:src/lib.rs\nDA:1,1\nend_of_record"), parseChangedLines(diff)), {
+		patch: 100,
+		covered: 1,
+		coverable: 1,
+		uncovered: [],
+		unmeasured: ["member/src/lib.rs"],
+	});
+});
+test("workflow selection follows the commands that measure coverage", () => {
+	const step = (script) =>
+		`jobs:\n  coverage:\n    steps:\n      - name: Coverage\n        run: ${script}\n        env:\n          A: b\n`;
+	const block = (...lines) => step(["|", ...lines.map((line) => `          ${line}`)].join("\n"));
+	for (const [name, workflows, expected] of [
+		["no workflow", [], null],
+		["no coverage command", [step("cargo test --all-features")], null],
+		["tool installation", [step("cargo install cargo-llvm-cov --features x")], null],
+		["commented command", ["      # - run: cargo llvm-cov --all-features\n"], null],
+		["all features", [step("cargo llvm-cov --release --all-features --workspace --lcov")], ["--all-features"]],
+		["default features", [step("cargo llvm-cov --workspace --all-targets --no-report")], []],
+		[
+			"toolchain and exclusion",
+			[step("cargo +nightly llvm-cov --workspace --exclude xtask --lcov")],
+			["--exclude", "xtask"],
+		],
+		[
+			"feature spellings across several commands",
+			[
+				block(
+					"cargo llvm-cov --features git,serde --no-report",
+					"cargo llvm-cov --doc --features=serde -F 'extra more'",
+				),
+				step('"cargo llvm-cov nextest -Flast"'),
+			],
+			["--features", "git,serde,extra,more,last"],
+		],
+		[
+			"continued lines, wrappers and test arguments",
+			[block("nice -n 10 cargo llvm-cov \\", "  --all-features \\", "  -- --features ignored")],
+			["--all-features"],
+		],
+		["folded script", [step(">-\n          cargo llvm-cov\n          --all-features")], ["--all-features"]],
+		["plain scalar over two lines", [step("cargo llvm-cov\n          --all-features")], ["--all-features"]],
+		["trailing comment", [step("cargo llvm-cov --lcov # --all-features")], []],
+		["other commands beside a bare run", [block("rustup show", "", "mkdir -p out; cargo llvm-cov")], []],
+		[
+			"instrumented environment",
+			[
+				block(
+					"cargo build --features before",
+					"source <(cargo +stable llvm-cov show-env --sh)",
+					"cargo +stable nextest archive \\",
+					"  --all-features",
+				),
+			],
+			["--all-features"],
+		],
+		[
+			"report, cleaning and other manifests",
+			[
+				block(
+					"cargo llvm-cov clean --workspace",
+					"cargo llvm-cov --features kept --no-report && cargo llvm-cov report --features dropped",
+					"cargo llvm-cov --manifest-path other/Cargo.toml --features dropped",
+				),
+			],
+			["--features", "kept"],
+		],
+		[
+			"default features off in every command",
+			[block("cargo llvm-cov --no-default-features --features a", "cargo llvm-cov --no-default-features")],
+			["--no-default-features", "--features", "a"],
+		],
+		[
+			"default features and members measured by one command",
+			[block("cargo llvm-cov --no-default-features --workspace --exclude a", "cargo llvm-cov --workspace")],
+			[],
+		],
+		["unexpanded expression", [step(`cargo llvm-cov --features \${{ matrix.features }} --lcov`)], []],
+	]) {
+		const selection = parseWorkflowSelection(workflows);
+		assert.deepEqual(selection && [...selection.features, ...selection.exclude], expected, name);
+	}
+});
+test("supplied arguments replace the selection they spell out", () => {
+	const features = ["--features", "a"];
+	const exclude = ["--exclude", "xtask"];
+	const workflow = [...features, ...exclude];
+	for (const [arguments_, expected] of [
+		[[], ["--workspace", ...workflow]],
+		[["--lib"], ["--workspace", ...workflow]],
+		[["--all-features"], ["--workspace", "--exclude", "xtask"]],
+		[["--features=b"], ["--workspace", "--exclude", "xtask"]],
+		[["-Fb"], ["--workspace", "--exclude", "xtask"]],
+		[
+			["--exclude", "other"],
+			["--workspace", "--features", "a"],
+		],
+		[
+			["-p", "member"],
+			["--features", "a"],
+		],
+		[["--package=member"], ["--features", "a"]],
+		[["--workspace"], workflow],
+		[
+			["--", "--workspace", "-p"],
+			["--workspace", ...workflow],
+		],
+	]) {
+		assert.deepEqual(cargoSelection({ features, exclude }, arguments_), expected, arguments_.join(" "));
+	}
+	assert.deepEqual(cargoSelection(null, []), ["--workspace"]);
 });
 test("zero coverable changed lines has no patch percentage", () => {
 	assert.deepEqual(computePatchCoverage(new Map(), parseChangedLines("--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+x")), {
@@ -57,6 +184,7 @@ test("zero coverable changed lines has no patch percentage", () => {
 		covered: 0,
 		coverable: 0,
 		uncovered: [],
+		unmeasured: [],
 	});
 });
 test("quoted diff paths decode git octal UTF-8", () => {
@@ -235,6 +363,7 @@ test("persisted results reject malformed fields and path escapes", () => {
 		covered: 0,
 		coverable: 0,
 		uncovered: [],
+		unmeasured: [],
 		at: 1,
 	};
 	try {
@@ -247,6 +376,8 @@ test("persisted results reject malformed fields and path escapes", () => {
 			["at", "1"],
 			["uncovered", null],
 			["uncovered", [3]],
+			["unmeasured", undefined],
+			["unmeasured", [3]],
 			["covered", "0"],
 			["coverable", "0"],
 			["patch", "50"],
@@ -283,10 +414,18 @@ test("coverage summaries distinguish missing estimates, targets, and shortfalls"
 		[100, 90, "100.00%, target 90.00%"],
 	]) {
 		assert.equal(
-			coverageLine({ patch, target, uncovered: ["lib.rs:4"] }),
+			coverageLine({ patch, target, uncovered: ["lib.rs:4"], unmeasured: [] }),
 			`Estimated patch coverage ${expected}, 1 uncovered changed lines.`,
 		);
 	}
+	assert.equal(
+		coverageLine({ patch: 100, target: 90, uncovered: [], unmeasured: ["a.rs", "b.rs"] }),
+		"Estimated patch coverage 100.00%, target 90.00%, 0 uncovered changed lines, 2 changed Rust files not measured.",
+	);
+	assert.equal(
+		coverageLine({ patch: null, target: 90, uncovered: [], unmeasured: ["a.rs"] }),
+		"Estimated patch coverage unknown, target 90.00%, 0 uncovered changed lines, 1 changed Rust files not measured.",
+	);
 });
 
 test("results are isolated by repository and commit", () => {
@@ -301,6 +440,7 @@ test("results are isolated by repository and commit", () => {
 			covered: 1,
 			coverable: 2,
 			uncovered: ["lib.rs:4"],
+			unmeasured: ["member/src/lib.rs"],
 			at: 1,
 		};
 		writeCoverageResult(directory, { ...result, repo: "Owner/Repo" });

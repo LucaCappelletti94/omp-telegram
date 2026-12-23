@@ -44,6 +44,7 @@ import {
 	waitingItems,
 } from "./approval.ts";
 import {
+	cargoSelection,
 	computePatchCoverage,
 	coverageLine,
 	coveragePath,
@@ -53,6 +54,7 @@ import {
 	readCoverageResult,
 	readCoverageRunner,
 	readCoverageTarget,
+	readWorkflowSelection,
 	writeCoverageResult,
 } from "./coverage.ts";
 import { judgePane, monotonicMs, type PaneProbe, RENDER_STATUS_KEY, renderToken, TYPED_TEXT } from "./freeze.ts";
@@ -16527,7 +16529,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		name: "coverage_check",
 		label: "Patch Coverage",
 		description:
-			"Estimate patch coverage for a clean `worktree` before proposing its push or PR. `remote` defaults to the current branch's push remote, then `origin`. Fetches that remote's default branch, which supplies the comparison unless `base` is given. A root `Cargo.toml` selects `cargo llvm-cov --release`, otherwise a `package.json` coverage script selects `npm run coverage` and `coverage/lcov.info`. Optional `args` are appended to the runner under a resource lease. Codecov counts partial lines as misses and stable `lcov` has no branch data.",
+			"Estimate patch coverage for a clean `worktree` before proposing its push or PR. `remote` defaults to the current branch's push remote, then `origin`. Fetches that remote's default branch, which supplies the comparison unless `base` is given. A root `Cargo.toml` selects `cargo llvm-cov --release --workspace` with the features and `--exclude` members of the coverage commands in `.github/workflows`, which `args` naming features, exclusions or `--package` replace, otherwise a `package.json` coverage script selects `npm run coverage` and `coverage/lcov.info`. Optional `args` are appended to the runner under a resource lease. Changed Rust source files the report does not name are listed as not measured. Codecov counts partial lines as misses and stable `lcov` has no branch data.",
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -16586,9 +16588,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						? coveragePath(STATE_DIR, repo, sha).replace(/\.json$/u, ".lcov")
 						: join(worktree, "coverage/lcov.info");
 				mkdirSync(dirname(output), { recursive: true, mode: 0o700 });
+				const workflow = runner === "cargo" ? readWorkflowSelection(worktree) : null;
+				const selected =
+					runner === "cargo" ? [...cargoSelection(workflow, input.args ?? []), ...(input.args ?? [])] : [];
 				const arguments_ =
 					runner === "cargo"
-						? ["llvm-cov", "--release", "--lcov", "--output-path", output, ...(input.args ?? [])]
+						? ["llvm-cov", "--release", "--lcov", "--output-path", output, ...selected]
 						: ["run", "coverage", ...(input.args?.length ? ["--", ...input.args] : [])];
 				const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 				let command = `cd ${quote(worktree)} && ${runner === "cargo" ? `CARGO_TARGET_DIR=${quote(join(worktree, "target/llvm-cov-target"))} cargo` : "npm"} ${arguments_.map(quote).join(" ")}`;
@@ -16668,8 +16673,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							type: "text",
 							text: [
 								coverageLine(result),
+								...(runner === "cargo"
+									? [
+											`Cargo measured \`${selected.join(" ")}\`. ${workflow ? "Features and exclusions not in `args` come from the coverage commands in `.github/workflows`." : "`.github/workflows` has no recognised coverage command to read features from."}`,
+										]
+									: []),
 								"This is an estimate. Codecov counts partial lines as misses and stable `lcov` has no branch data.",
 								...result.uncovered,
+								...(result.unmeasured.length ? ["Changed files the report does not name:", ...result.unmeasured] : []),
 							].join("\n"),
 						},
 					],

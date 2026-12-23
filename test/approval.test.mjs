@@ -156,9 +156,9 @@ test("inbox line includes condition and pinned coverage", () => {
 			sha: "abcdef012345",
 			summary: "Push changes",
 			condition: "After tests",
-			coverage: { patch: 75, target: 80, uncovered: ["file:2"] },
+			coverage: { patch: 75, target: 80, uncovered: ["file:2"], unmeasured: ["lib.rs", "main.rs"] },
 		}),
-		/abcdef0[\s\S]*75%[\s\S]*5[\s\S]*1[\s\S]*After tests/,
+		/abcdef0[\s\S]*75%[\s\S]*5[\s\S]*1 uncovered lines · 2 files not measured[\s\S]*After tests/,
 	);
 });
 test("inbox coverage distinguishes unknown measurements from a met target", () => {
@@ -174,7 +174,7 @@ test("inbox coverage distinguishes unknown measurements from a met target", () =
 			repo: "owner/repo",
 			reference: "branch",
 			sha: "abcdef012345",
-			coverage: { patch, target, uncovered: [] },
+			coverage: { patch, target, uncovered: [], unmeasured: [] },
 		});
 		assert.equal(line, `A · push · owner/repo branch abcdef0\n${expected} · 0 uncovered lines`);
 	}
