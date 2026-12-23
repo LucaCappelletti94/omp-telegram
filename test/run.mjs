@@ -15383,6 +15383,41 @@ else process.exit(2);
 					workspaceCommand.args.includes("--all-features") &&
 					workspace.content[0].text.includes("--workspace --all-features"),
 			);
+			check(
+				"a coverage command without nextest keeps the cargo test runner",
+				workspaceCommand.args.slice(0, 2).join(" ") === "llvm-cov --release" &&
+					!workspaceCommand.args.includes("nextest"),
+			);
+			writeFileSync(
+				join(directory, ".github/workflows/rust.yml"),
+				[
+					"jobs:",
+					"  coverage:",
+					"    steps:",
+					"      - run: |",
+					"          source <(cargo +stable llvm-cov show-env --sh)",
+					"          keyctl session -- cargo +stable nextest run \\",
+					"            --cargo-profile testfast \\",
+					"            --all-features \\",
+					"            --workspace --exclude member \\",
+					"            --test-threads 4",
+					"          cargo +stable llvm-cov report --profile testfast --codecov --output-path codecov.json",
+					"",
+				].join("\n"),
+			);
+			git("-C", directory, "add", ".");
+			git("-C", directory, "commit", "-m", "Nextest coverage");
+			const nextest = await invoke("coverage_check", { worktree: directory });
+			const nextestCommand = JSON.parse(readFileSync(commandLog, "utf8"));
+			check(
+				"coverage runs nextest with the profile, features and exclusions of the CI coverage job",
+				!nextest.isError &&
+					nextest.details?.patch === 50 &&
+					nextestCommand.leased &&
+					nextestCommand.args.slice(0, 5).join(" ") === "llvm-cov nextest --cargo-profile testfast --lcov" &&
+					nextestCommand.args.slice(-4).join(" ") === "--workspace --all-features --exclude member" &&
+					nextest.content[0].text.includes("cargo llvm-cov nextest --cargo-profile testfast --workspace"),
+			);
 			git("-C", directory, "reset", "--hard", sha);
 			globalThis.fetch = async (url, init) =>
 				String(url).startsWith("https://api.codecov.io/")
