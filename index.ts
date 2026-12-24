@@ -50,6 +50,7 @@ import {
 	coverageLine,
 	coveragePath,
 	coverageRunner,
+	lacksCoverageUpload,
 	parseChangedLines,
 	parseLcov,
 	patchIdentity,
@@ -12971,12 +12972,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				request.name === watch.name &&
 				request.number === watch.number,
 		);
+		const repository = `${watch.owner}/${watch.name}`.toLowerCase();
 		const coveragePending =
 			armed &&
 			data !== null &&
 			verdictOf(data) === "green" &&
 			!patchGreen &&
-			(await readCoverageTarget(`${watch.owner}/${watch.name}`.toLowerCase(), data.baseOid)).reported;
+			(await readCoverageTarget(repository, data.baseOid)).reported &&
+			!(await lacksCoverageUpload(repository, data.headRefOid));
 		if (data !== null)
 			writePrivateJson(
 				join(STATE_DIR, "merge-readiness"),

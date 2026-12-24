@@ -10,6 +10,7 @@ import {
 	coverageLine,
 	coveragePath,
 	coverageRunner,
+	lacksCoverageUpload,
 	parseChangedLines,
 	parseCodecovTarget,
 	parseLcov,
@@ -336,6 +337,39 @@ test("target rejects unusable reports without a parent lookup", async () => {
 			{ target: null, reported: false },
 		);
 	}
+});
+
+test("only Codecov's missing commit answer means the head has no upload", async () => {
+	const urls = [];
+	const lacks = (fetch) => lacksCoverageUpload("owner/repo", "head", { fetch, timeoutMs: 20 });
+	assert.equal(
+		await lacks(async (url) => {
+			urls.push(url);
+			return { status: 404 };
+		}),
+		true,
+	);
+	assert.deepEqual(urls, ["https://api.codecov.io/api/v2/github/owner/repos/repo/commits/head"]);
+	for (const status of [200, 429, 503]) assert.equal(await lacks(async () => ({ status })), false);
+	assert.equal(
+		await lacks(async () => {
+			throw new TypeError("fetch failed");
+		}),
+		false,
+	);
+	assert.equal(
+		await lacks(
+			(_url, { signal }) =>
+				new Promise((_resolve, reject) => {
+					const keepAlive = setTimeout(() => {}, 5_000);
+					signal.addEventListener("abort", () => {
+						clearTimeout(keepAlive);
+						reject(signal.reason);
+					});
+				}),
+		),
+		false,
+	);
 });
 
 test("target uses the default fetch and encodes commit names", async (context) => {
