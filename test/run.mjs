@@ -1930,6 +1930,45 @@ if (args[0] === "api" && args[1].includes("/git/trees/")) {
 		writePull();
 		await tick();
 		check("late patch status releases the approved merge", requestOf(missingPatch).state === "done");
+		// The base has a report and the head's CI uploads none, so Codecov's queued suite never posts a patch status.
+		let headAnswer = { ok: false, status: 503 };
+		globalThis.fetch = async (url, init) => {
+			if (!String(url).startsWith("https://api.codecov.io/")) return previousFetch(url, init);
+			return String(url).endsWith(`/commits/${sha}`)
+				? headAnswer
+				: { ok: true, status: 200, json: async () => ({ totals: { coverage: 90 } }) };
+		};
+		const withoutUpload = await merge();
+		const beforeWithoutUpload = mergeCommands().length;
+		const readinessGreen = () =>
+			JSON.parse(readFileSync(join(root, "notify-telegram/merge-readiness/owner+repo+7.json"), "utf8")).green;
+		writePull({
+			statusCheckRollup: {
+				commit: { oid: sha },
+				contexts: {
+					pageInfo: { hasNextPage: false },
+					nodes: ["gate", "postgres"].map((name) => ({
+						__typename: "CheckRun",
+						name,
+						status: "COMPLETED",
+						conclusion: "SUCCESS",
+					})),
+				},
+			},
+		});
+		await tick();
+		check(
+			"an unanswered upload lookup keeps the merge waiting for coverage",
+			requestOf(withoutUpload).state === "armed" && !readinessGreen() && mergeCommands().length === beforeWithoutUpload,
+		);
+		headAnswer = { ok: false, status: 404 };
+		await tick();
+		check(
+			"a green head without a coverage upload merges although its base has a report",
+			requestOf(withoutUpload).state === "done" &&
+				readinessGreen() &&
+				mergeCommands().length === beforeWithoutUpload + 1,
+		);
 		globalThis.fetch = previousFetch;
 		const checkRun = await merge();
 		const beforeCheckRun = mergeCommands().length;

@@ -402,6 +402,26 @@ export async function readCoverageTarget(
 	}
 }
 
+/** Whether Codecov answers that it has no record of a commit, which means no CI job uploaded coverage for it. */
+export async function lacksCoverageUpload(
+	repo: string,
+	sha: string,
+	options: {
+		fetch?: (url: string, init: { signal: AbortSignal }) => Promise<{ status: number }>;
+		timeoutMs?: number;
+	} = {},
+): Promise<boolean> {
+	try {
+		const response = await (options.fetch ?? fetch)(
+			`https://api.codecov.io/api/v2/github/${repo.replace("/", "/repos/")}/commits/${encodeURIComponent(sha)}`,
+			{ signal: AbortSignal.timeout(options.timeoutMs ?? 5_000) },
+		);
+		return response.status === 404;
+	} catch {
+		return false;
+	}
+}
+
 /** Resolves the repository-scoped result path. */
 export function coveragePath(stateDir: string, repo: string, sha: string): string {
 	if (!/^[\w-][\w.-]*\/[\w-][\w.-]*$/u.test(repo) || !/^[a-f\d]{40,64}$/u.test(sha))
