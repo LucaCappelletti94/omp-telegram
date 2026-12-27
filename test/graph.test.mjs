@@ -413,7 +413,7 @@ const watch = (extra = {}) => ({
 	seeded: true,
 	ended: false,
 	head: "h1",
-	redSent: false,
+	redChecks: [],
 	greenSent: false,
 	conflictSent: false,
 	reviews: [],
@@ -479,7 +479,7 @@ check(
 		first.next.head === "h1" &&
 		JSON.stringify(first.next.reviews) === '["r1"]' &&
 		JSON.stringify(first.next.comments) === '["c1"]' &&
-		first.next.redSent === true &&
+		JSON.stringify(first.next.redChecks) === '["ci"]' &&
 		first.next.greenSent === false,
 );
 check(
@@ -605,11 +605,27 @@ check(
 	"red CI on a seeded head fires once with the failing names",
 	red.events[0].event === "ci-red" &&
 		JSON.stringify(red.events[0].checks) === JSON.stringify(["ci"]) &&
-		red.next.redSent === true,
+		JSON.stringify(red.next.redChecks) === '["ci"]',
 );
 check(
 	"red CI on the same head fires nothing twice",
 	diffWatch(red.next, prData("OPEN", { contexts: [checkRun("ci", "FAILURE")] })).events.length === 0,
+);
+const patchRed = diffWatch(
+	seeded,
+	prData("OPEN", { contexts: [statusCtx("codecov/patch", "FAILURE"), checkRun("test", null, "IN_PROGRESS")] }),
+);
+const jobRed = diffWatch(
+	patchRed.next,
+	prData("OPEN", { contexts: [statusCtx("codecov/patch", "FAILURE"), checkRun("test", "FAILURE")] }),
+);
+check(
+	"a check failing after another on the same head is reported by its own name",
+	JSON.stringify([...patchRed.events, ...jobRed.events]) ===
+		JSON.stringify([
+			{ event: "ci-red", checks: ["codecov/patch"] },
+			{ event: "ci-red", checks: ["test"] },
+		]),
 );
 const green = diffWatch(red.next, prData("OPEN", { contexts: [checkRun("ci", "SUCCESS")] }));
 check(
@@ -624,7 +640,7 @@ check("a new head may fire red and green again", pushed.events[0].event === "ci-
 const waiting = diffWatch(pushed.next, prData("OPEN", { headRefOid: "h3" }));
 check(
 	"a push whose checks are pending sends nothing",
-	waiting.events.length === 0 && waiting.next.head === "h3" && waiting.next.redSent === false,
+	waiting.events.length === 0 && waiting.next.head === "h3" && waiting.next.redChecks.length === 0,
 );
 check("an open pull request with no checks never goes green", diffWatch(watch(), prData("OPEN")).events.length === 0);
 const staleHead = diffWatch(
@@ -635,7 +651,7 @@ check(
 	"checks on a head the pull request no longer has fire nothing",
 	staleHead.events.length === 0 &&
 		staleHead.next.head === "h2" &&
-		staleHead.next.redSent === false &&
+		staleHead.next.redChecks.length === 0 &&
 		staleHead.next.greenSent === false,
 );
 check(
