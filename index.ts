@@ -12349,7 +12349,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		// A file without `ended` holds a live watch.
 		if (w.ended !== undefined && typeof w.ended !== "boolean") return null;
 		if (w.head !== null && typeof w.head !== "string") return null;
-		if (typeof w.redSent !== "boolean" || typeof w.greenSent !== "boolean") return null;
+		const redChecks = w.redChecks ?? [];
+		if (!Array.isArray(redChecks) || !redChecks.every((name) => typeof name === "string")) return null;
+		if (typeof w.greenSent !== "boolean") return null;
 		if (!Array.isArray(w.reviews) || !w.reviews.every((id) => typeof id === "string")) return null;
 		const comments = w.comments ?? null;
 		if (comments !== null && (!Array.isArray(comments) || !comments.every((id) => typeof id === "string"))) {
@@ -12365,7 +12367,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			seeded: w.seeded as boolean,
 			ended: w.ended === true,
 			head: w.head as string | null,
-			redSent: w.redSent as boolean,
+			redChecks,
 			greenSent: w.greenSent as boolean,
 			// A watch file without the field has reported no conflict.
 			conflictSent: w.conflictSent === true,
@@ -12398,7 +12400,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			seeded: fresh,
 			ended: false,
 			head: null,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			conflictSent: false,
 			reviews: [],
@@ -15345,7 +15347,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "pr_watch",
 		label: "PR Watch",
-		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, when anyone but you comments in its conversation, with maintainers' comments marked, when the head commit's CI turns red or fully green, and when it starts to conflict with its base branch so GitHub cannot merge it. Each update joins your running turn, or wakes you when idle. The pull requests a \`gh pr create\` in bash opens for you, those opened within a week for a branch you pushed from bash, and the one you name in \`session_graph\` are watched without asking, so other pull requests need \`add\`. To wait for a pull request nobody has opened yet, \`add\` takes \`repo\` as \`owner/name\` instead of \`url\`, narrowed by any of \`author\` and \`label\`, matched whole, and \`head\` and \`title\`, matched as contained text, all ignoring case. It answers with the matching pull requests already open, which it never reports. The first later pull request that matches, checked every minute among the repository's fifty newest, wakes you with its link, title, author and head branch, is then watched like one you add when it is open, and ends the wait. \`list\` names each such wait with an \`id\`, which \`remove\` takes in place of \`url\`.`,
+		description: `Watch pull requests so their news reaches you without polling GitHub. \`action\` \`add\` takes a GitHub pull request URL in \`url\` and answers with the pull request's current state, so you never wait for news you already have. \`remove\` stops watching one you added, and \`list\` shows what this session watches. Every watched pull request sends an update written by no one when it is merged or closed, when any review lands, bots and comment-only ones included, when anyone but you comments in its conversation, with maintainers' comments marked, when a check newly fails on the head commit or its CI turns fully green, and when it starts to conflict with its base branch so GitHub cannot merge it. Each update joins your running turn, or wakes you when idle. The pull requests a \`gh pr create\` in bash opens for you, those opened within a week for a branch you pushed from bash, and the one you name in \`session_graph\` are watched without asking, so other pull requests need \`add\`. To wait for a pull request nobody has opened yet, \`add\` takes \`repo\` as \`owner/name\` instead of \`url\`, narrowed by any of \`author\` and \`label\`, matched whole, and \`head\` and \`title\`, matched as contained text, all ignoring case. It answers with the matching pull requests already open, which it never reports. The first later pull request that matches, checked every minute among the repository's fifty newest, wakes you with its link, title, author and head branch, is then watched like one you add when it is open, and ends the wait. \`list\` names each such wait with an \`id\`, which \`remove\` takes in place of \`url\`.`,
 		approval: "read",
 		parameters: z.object({
 			action: z.string().optional(),
@@ -15548,7 +15550,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				seeded: true,
 				ended: false,
 				head: data.headRefOid,
-				redSent: verdict === "red",
+				redChecks: verdict === "red" ? failingCheckNames(data.contexts) : [],
 				greenSent: verdict === "green",
 				conflictSent: data.mergeable === "CONFLICTING",
 				reviews: data.reviews.map((review) => review.id),
@@ -15564,7 +15566,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const seen = `${reviewCount === 1 ? "1 review" : `${reviewCount} reviews`} and ${commentCount === 1 ? "1 comment" : `${commentCount} comments`}`;
 			const conflict = data.mergeable === "CONFLICTING" ? ", in conflict with its base branch" : "";
 			return reply(
-				`Watching ${key.owner}/${key.name}#${key.number} (${url}).\nCurrent state: ${state}, ${ci}${conflict}, ${seen} already seen.\nA merge or close wakes you with an update written by no one. A new review or comment, the CI turning red or green on a new head, or a new conflict with its base branch joins your running turn or waits for your next one.`,
+				`Watching ${key.owner}/${key.name}#${key.number} (${url}).\nCurrent state: ${state}, ${ci}${conflict}, ${seen} already seen.\nA merge or close wakes you with an update written by no one. A new review or comment, a newly failing check, the CI turning green on a new head, or a new conflict with its base branch joins your running turn or waits for your next one.`,
 				{ url, state },
 			);
 		},

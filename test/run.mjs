@@ -26365,7 +26365,7 @@ echo done >> ${wghLog}
 			addedWatch.by === w1Id &&
 			addedWatch.seeded === true &&
 			addedWatch.head === "h1" &&
-			addedWatch.redSent === true &&
+			addedWatch.redChecks.join(",") === "ci/build" &&
 			addedWatch.greenSent === false &&
 			addedWatch.reviews.join(",") === "r1" &&
 			addedWatch.comments.join(",") === "c1",
@@ -26687,7 +26687,18 @@ echo done >> ${wghLog}
 	);
 	check(
 		"the stored head moved with the verdict",
-		watchOf(w1Id, "someorg", "widget", 11).head === "k2" && watchOf(w1Id, "someorg", "widget", 11).redSent === true,
+		watchOf(w1Id, "someorg", "widget", 11).head === "k2" &&
+			watchOf(w1Id, "someorg", "widget", 11).redChecks.join(",") === "ci/test",
+	);
+	const { redChecks: _redChecks, ...olderWatch } = watchOf(w1Id, "someorg", "widget", 11);
+	writeFileSync(join(watchesDir, w1Id, "someorg+widget+11.json"), JSON.stringify({ ...olderWatch, redSent: true }));
+	await tick(w3, [w1, w3], [w1]);
+	check(
+		"a watch file with `redSent` stays watched and its failing checks are named again",
+		w1.customs.length === c2 + 2 &&
+			w1.customs.at(-1).message.content.includes("Failing checks: ci/test") &&
+			watchOf(w1Id, "someorg", "widget", 11).redChecks.join(",") === "ci/test" &&
+			!("redSent" in watchOf(w1Id, "someorg", "widget", 11)),
 	);
 	setGhTable({
 		"someorg/widget/11": pr(11, "OPEN", {
@@ -26702,10 +26713,10 @@ echo done >> ${wghLog}
 		}),
 	});
 	await tick(w3, [w1, w3], [w1]);
-	const greenAt = w1.customs.findIndex((c, i) => i > c2 && c.message.content.includes("CI green"));
+	const greenAt = w1.customs.findIndex((c, i) => i > c2 + 1 && c.message.content.includes("CI green"));
 	check(
 		"green after red on the same head is sent in order",
-		greenAt === c2 + 1 && w1.customs[greenAt].message.content.includes("CI green on its head commit"),
+		greenAt === c2 + 2 && w1.customs[greenAt].message.content.includes("CI green on its head commit"),
 	);
 	setGhTable({
 		"someorg/widget/11": pr(11, "OPEN", {
@@ -26725,7 +26736,7 @@ echo done >> ${wghLog}
 		"a push whose checks are pending sends nothing for the push itself",
 		w1.customs.length === c3 &&
 			watchOf(w1Id, "someorg", "widget", 11).head === "k3" &&
-			watchOf(w1Id, "someorg", "widget", 11).redSent === false,
+			watchOf(w1Id, "someorg", "widget", 11).redChecks.length === 0,
 	);
 	setGhTable({
 		"someorg/widget/11": pr(11, "OPEN", {
@@ -27097,7 +27108,7 @@ echo done >> ${wghLog}
 		pendingFiles(w5Id).length === 2 &&
 			called("editMessageText").length === editsBeforeRed &&
 			watchOf(w5Id, "someorg", "widget", 16).head === "z2" &&
-			watchOf(w5Id, "someorg", "widget", 16).redSent === true,
+			watchOf(w5Id, "someorg", "widget", 16).redChecks.length > 0,
 	);
 	// The user resumed the session from its card to read the held news, so the news wakes it.
 	writeFileSync(join(root, "notify-telegram/graph/pending", w5Id, "resuming.json"), JSON.stringify({ at: Date.now() }));
@@ -27221,7 +27232,7 @@ echo done >> ${wghLog}
 			at: Date.now(),
 			seeded: true,
 			head: "h1",
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: [],
 		}),
@@ -27438,7 +27449,7 @@ echo done >> ${wghLog}
 			at: 1,
 			seeded: false,
 			head: null,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: [],
 		}),
@@ -27450,7 +27461,7 @@ echo done >> ${wghLog}
 			at: 1,
 			seeded: false,
 			head: null,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: [],
 		}),
@@ -27463,7 +27474,7 @@ echo done >> ${wghLog}
 			at: 1,
 			seeded: false,
 			head: null,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: [],
 		}),
@@ -27475,7 +27486,7 @@ echo done >> ${wghLog}
 			by: w1Id,
 			seeded: false,
 			head: null,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: [],
 		}),
@@ -27487,7 +27498,7 @@ echo done >> ${wghLog}
 			by: w1Id,
 			at: 1,
 			head: null,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: [],
 		}),
@@ -27500,7 +27511,7 @@ echo done >> ${wghLog}
 			at: 1,
 			seeded: false,
 			head: 42,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: [],
 		}),
@@ -27513,6 +27524,7 @@ echo done >> ${wghLog}
 			at: 1,
 			seeded: false,
 			head: null,
+			redChecks: [1],
 			greenSent: false,
 			reviews: [],
 		}),
@@ -27525,7 +27537,7 @@ echo done >> ${wghLog}
 			at: 1,
 			seeded: false,
 			head: null,
-			redSent: false,
+			redChecks: [],
 			reviews: [],
 		}),
 		JSON.stringify({
@@ -27537,7 +27549,7 @@ echo done >> ${wghLog}
 			at: 1,
 			seeded: false,
 			head: null,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: "x",
 		}),
@@ -27550,7 +27562,7 @@ echo done >> ${wghLog}
 			at: 1,
 			seeded: false,
 			head: null,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: [1],
 		}),
@@ -27563,7 +27575,7 @@ echo done >> ${wghLog}
 			at: 1,
 			seeded: false,
 			head: null,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: [],
 			comments: [1],
@@ -27578,7 +27590,7 @@ echo done >> ${wghLog}
 			seeded: false,
 			ended: "yes",
 			head: null,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: [],
 		}),
@@ -27627,7 +27639,7 @@ echo done >> ${wghLog}
 			at: Date.now(),
 			seeded: false,
 			head: null,
-			redSent: false,
+			redChecks: [],
 			greenSent: false,
 			reviews: [],
 		}),
@@ -27782,7 +27794,7 @@ echo done >> ${wghLog}
 				seeded: false,
 				ended: false,
 				head: null,
-				redSent: false,
+				redChecks: [],
 				greenSent: false,
 				reviews: [],
 				base: null,
@@ -28623,7 +28635,7 @@ esac
 				seeded: true,
 				ended,
 				head: "h1",
-				redSent: false,
+				redChecks: [],
 				greenSent: false,
 				reviews: [],
 			}),

@@ -198,7 +198,8 @@ export interface PrWatch {
 	 */
 	ended: boolean;
 	head: string | null;
-	redSent: boolean;
+	/** The failing checks already reported for `head`. */
+	redChecks: string[];
 	greenSent: boolean;
 	/** The pull request's conflict with its base was reported and GitHub has not called it mergeable since. */
 	conflictSent: boolean;
@@ -519,14 +520,14 @@ export function diffWatch(
 		next.reviews = data.reviews.map((review) => review.id);
 		next.comments = data.comments.map((comment) => comment.id);
 		const verdict = verdictOf(data);
-		next.redSent = verdict === "red";
+		next.redChecks = verdict === "red" ? failingCheckNames(data.contexts) : [];
 		next.greenSent = verdict === "green";
 		next.conflictSent = data.mergeable === "CONFLICTING";
 		return { events, next };
 	}
 	if (data.headRefOid !== watch.head) {
 		next.head = data.headRefOid;
-		next.redSent = false;
+		next.redChecks = [];
 		next.greenSent = false;
 	}
 	const fresh: { at: string; event: WatchEvent }[] = [];
@@ -563,9 +564,12 @@ export function diffWatch(
 	fresh.sort((a, b) => a.at.localeCompare(b.at));
 	for (const { event } of fresh) events.push(event);
 	const verdict = verdictOf(data);
-	if (verdict === "red" && !next.redSent) {
-		events.push({ event: "ci-red", checks: failingCheckNames(data.contexts) });
-		next.redSent = true;
+	if (verdict === "red") {
+		const checks = failingCheckNames(data.contexts).filter((name) => !next.redChecks.includes(name));
+		if (checks.length > 0) {
+			events.push({ event: "ci-red", checks });
+			next.redChecks = [...next.redChecks, ...checks];
+		}
 	}
 	if (verdict === "green" && !next.greenSent) {
 		events.push({ event: "ci-green" });
