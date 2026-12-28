@@ -17275,6 +17275,236 @@ process.exit(result.status ?? 1);
 	writeFileSync(unpairedPath, pairedConfig);
 	await unpaired.fire("session_shutdown");
 
+	const pullFile = join(root, "fresh-pull.json");
+	const pullUrl = "https://github.com/owner/repo/pull/31";
+	writeFileSync(
+		join(sessionBin, "gh"),
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2).join(" ");
+const pull = JSON.parse(fs.readFileSync(${JSON.stringify(pullFile)}, "utf8"));
+if (pull.unreadable) process.exit(1);
+if (args.startsWith("pr view")) console.log(JSON.stringify({ state: pull.state }));
+else if (args.startsWith("api graphql")) {
+ const aliases = [...args.matchAll(/(w\\d+): repository/g)].map((match) => match[1]);
+ console.log(JSON.stringify({
+  data: Object.fromEntries(aliases.map((alias) => [alias, { pullRequest: pull.gone ? null : pull }])),
+  errors: pull.gone ? aliases.map((alias) => ({ type: "NOT_FOUND", path: [alias], message: "No pull request" })) : [],
+ }));
+} else process.exit(1);
+`,
+		{ mode: 0o755 },
+	);
+	const setPull = (state, extra = {}) =>
+		writeFileSync(
+			pullFile,
+			JSON.stringify({
+				number: 31,
+				state,
+				isDraft: false,
+				headRefOid: "a".repeat(40),
+				baseRefName: "main",
+				baseRefOid: "b".repeat(40),
+				mergeable: "MERGEABLE",
+				reviews: { nodes: [] },
+				comments: { nodes: [] },
+				statusCheckRollup: null,
+				...extra,
+			}),
+		);
+	const afterFields = (branch) => ({
+		...worktreeFields,
+		after: pullUrl,
+		worktree: { ...worktreeFields.worktree, branch },
+	});
+	const poll = async () => {
+		jump(61000);
+		requester.heartbeat();
+		await requester.pump(400);
+	};
+	const sessionButtons = (requestId) =>
+		(sessionEdit(requestId) ?? cardOf(requestId)).reply_markup.inline_keyboard.flat().map((button) => button.text);
+	setPull("OPEN");
+	const opened = () => windowLines().length;
+	const waiting = await invoke(afterFields("after-merge"));
+	const waitingId = waiting.details.id;
+	check(
+		"a session card can name the pull request it waits for",
+		cardOf(waitingId).text.includes(pullUrl) && requestOf(waitingId).state === "pending",
+	);
+	const beforeMerge = opened();
+	await tap(waitingId, "l");
+	await waitState(waitingId, "armed");
+	await poll();
+	check(
+		"a tapped session waits while its pull request is open",
+		requestOf(waitingId).state === "armed" &&
+			opened() === beforeMerge &&
+			sessionButtons(waitingId).join() === "Not yet" &&
+			sessionEdit(waitingId).text.includes("opens when"),
+	);
+	setPull("OPEN", { unreadable: true });
+	await poll();
+	check("an unreadable pull request keeps the session waiting", requestOf(waitingId).state === "armed");
+	check(
+		"waiting for a pull request adds no watch for the requester",
+		!existsSync(join(root, "notify-telegram/graph/watches", requester.id, "owner+repo+31.json")),
+	);
+	setPull("OPEN");
+	const upstreamClone = join(sessionRoot, "upstream-clone");
+	execFileSync("git", ["clone", "-q", clone, upstreamClone]);
+	const fetching = await invoke({
+		...afterFields("after-fetch"),
+		worktree: { clone: upstreamClone, base: "origin/main", branch: "after-fetch" },
+	});
+	await tap(fetching.details.id, "l");
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Merged");
+	setPull("MERGED");
+	await poll();
+	await waitState(waitingId, "done");
+	await waitState(fetching.details.id, "done");
+	check(
+		"the session launches when its pull request merges",
+		requestOf(waitingId).state === "done" &&
+			existsSync(join(sessionRoot, "github/clone.worktrees/after-merge")) &&
+			opened() === beforeMerge + 2,
+	);
+	check(
+		"a session that waited starts from a base holding the merge",
+		execFileSync("git", ["-C", upstreamClone, "rev-parse", "after-fetch"], { encoding: "utf8" }).trim() ===
+			git("rev-parse", "main"),
+	);
+	await poll();
+	check("a launched session does not launch again", opened() === beforeMerge + 2);
+	check(
+		"a session proposal refuses a pull request that is not open",
+		(await invoke(afterFields("after-merged"))).content[0].text.includes("merged") &&
+			(await invoke({ ...afterFields("after-nothing"), after: "owner/repo#31" })).isError === true,
+	);
+	setPull("OPEN");
+	const early = await invoke(afterFields("merged-first"));
+	setPull("MERGED");
+	await poll();
+	check(
+		"a card whose pull request merges before the tap still needs the tap and says so",
+		requestOf(early.details.id).state === "pending" && sessionEdit(early.details.id).text.includes("has merged"),
+	);
+	writeFileSync(failureFile, "");
+	await tap(early.details.id, "l");
+	await waitState(early.details.id, "failed");
+	rmSync(failureFile);
+	await tap(early.details.id, "l");
+	await waitState(early.details.id, "done");
+	check("a tap after the merge launches at once and can be retried", requestOf(early.details.id).state === "done");
+	const beforeClosed = opened();
+	for (const [label, pull, tapped] of [
+		["closes unmerged after the tap", ["CLOSED"], true],
+		["closes unmerged before the tap", ["CLOSED"], false],
+		["disappears", ["OPEN", { gone: true }], true],
+	]) {
+		setPull("OPEN");
+		const closed = await invoke(afterFields("closed"));
+		if (tapped) {
+			await tap(closed.details.id, "l");
+			await waitState(closed.details.id, "armed");
+		}
+		setPull(...pull);
+		await poll();
+		await waitState(closed.details.id, "stale");
+		await requester.pump(100);
+		check(
+			`a session whose pull request ${label} never launches and its card says so`,
+			requestOf(closed.details.id).state === "stale" &&
+				sessionEdit(closed.details.id).text.includes("Nothing launched") &&
+				requester.customs.some((entry) => String(entry.message.content).includes("without merging")) &&
+				opened() === beforeClosed,
+		);
+	}
+	setPull("OPEN");
+	for (const outcome of ["declined", "retracted", "superseded", "expired"]) {
+		const cancelled = await invoke(afterFields("cancelled"));
+		await tap(cancelled.details.id, "l");
+		await waitState(cancelled.details.id, "armed");
+		if (outcome === "declined") await tap(cancelled.details.id, "c");
+		if (outcome === "retracted") await invoke({ action: "retract", id: cancelled.details.id });
+		if (outcome === "superseded") {
+			const replacement = await invoke(afterFields("cancelled"));
+			await invoke({ action: "retract", id: replacement.details.id });
+		}
+		if (outcome === "expired") {
+			store({ ...requestOf(cancelled.details.id), at: Date.now() - 8 * 86400000 });
+			requester.heartbeat();
+		}
+		await waitState(cancelled.details.id, outcome);
+		setPull("MERGED");
+		await poll();
+		check(
+			`a waiting session that is ${outcome} does not launch on the merge`,
+			requestOf(cancelled.details.id).state === outcome && opened() === beforeClosed,
+		);
+		setPull("OPEN");
+	}
+
+	const onModel = await invoke({ ...afterFields("on-model"), model: modelFields.model, modelReason: "A rebase." });
+	await tap(onModel.details.id, "l");
+	await waitState(onModel.details.id, "armed");
+	await requester.pump(100);
+	check(
+		"a waiting session keeps the model chosen by the tap and its card names it",
+		requestOf(onModel.details.id).launchModel === modelFields.model &&
+			sessionEdit(onModel.details.id).text.includes("Approved on Qwen4 35B-A3B"),
+	);
+	await tap(onModel.details.id, "d");
+	check(
+		"a second launch tap leaves the waiting session and its model as they are",
+		lastCall("answerCallbackQuery").body.text.includes("already waits") &&
+			requestOf(onModel.details.id).state === "armed" &&
+			requestOf(onModel.details.id).launchModel === modelFields.model,
+	);
+	await invoke({ action: "retract", id: onModel.details.id });
+	setPull("CLOSED");
+	check(
+		"a session proposal refuses a closed pull request",
+		(await invoke(afterFields("after-closed"))).content[0].text.includes("is closed"),
+	);
+	setPull("OPEN", { unreadable: true });
+	check(
+		"a session proposal refuses a pull request GitHub does not answer for",
+		(await invoke(afterFields("after-unreadable"))).content[0].text.includes(`Could not read ${pullUrl}`),
+	);
+	setPull("OPEN");
+	const unfetched = await invoke({
+		...afterFields("unfetched"),
+		worktree: { clone: upstreamClone, base: "origin/main", branch: "unfetched" },
+	});
+	const beforeUnfetched = opened();
+	await tap(unfetched.details.id, "l");
+	await waitState(unfetched.details.id, "armed");
+	const fetchFailures = [
+		["fetch --no-tags", "Could not fetch origin"],
+		["remote", "Could not list the clone's remotes"],
+	];
+	setPull("MERGED");
+	for (const [index, [operation, reason]] of fetchFailures.entries()) {
+		writeFileSync(gitFailureFile, JSON.stringify([operation]));
+		if (index === 0) await poll();
+		else await tap(unfetched.details.id, "l");
+		const deadline = performance.now() + 4000;
+		while (!requestOf(unfetched.details.id).error.includes(reason) && performance.now() < deadline) await settle(30);
+		check(
+			`a session that cannot refresh its base fails instead of starting on an old one (git ${operation})`,
+			requestOf(unfetched.details.id).state === "failed" &&
+				requestOf(unfetched.details.id).error.includes(reason) &&
+				opened() === beforeUnfetched,
+		);
+	}
+	rmSync(gitFailureFile);
+	await tap(unfetched.details.id, "l");
+	await waitState(unfetched.details.id, "done");
+	check(
+		"a session whose base could not be refreshed launches on a retry",
+		requestOf(unfetched.details.id).state === "done" && opened() === beforeUnfetched + 1,
+	);
 	const damaged = await invoke(fields);
 	const valid = requestOf(damaged.details.id);
 	for (const [label, changes] of [
