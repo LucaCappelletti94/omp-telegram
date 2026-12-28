@@ -1474,6 +1474,7 @@ interface LaunchRequest extends RequestBase, ModelChoice {
 
 type ActionRequestState =
 	| "pending"
+	| "armed"
 	| "running"
 	| "done"
 	| "failed"
@@ -1484,6 +1485,7 @@ type ActionRequestState =
 	| "expired";
 const ACTION_REQUEST_STATES: readonly ActionRequestState[] = [
 	"pending",
+	"armed",
 	"running",
 	"done",
 	"failed",
@@ -1495,7 +1497,7 @@ const ACTION_REQUEST_STATES: readonly ActionRequestState[] = [
 ];
 
 type RequestState = LaunchRequestState | ActionRequestState | ApprovalState;
-const REQUEST_STATES = new Set<RequestState>([...LAUNCH_REQUEST_STATES, ...ACTION_REQUEST_STATES, "approved", "armed"]);
+const REQUEST_STATES = new Set<RequestState>([...LAUNCH_REQUEST_STATES, ...ACTION_REQUEST_STATES, "approved"]);
 
 const COVERAGE_LEFT_TO_CI = "Coverage is left to CI because the push only moves the base.";
 const ACTION_REQUEST_TIMEOUT_MS = 60_000;
@@ -1573,6 +1575,10 @@ interface SessionRequest extends RequestBase, ModelChoice {
 	document: boolean;
 	/** The launch created `dir` and the branch of `worktree`, so a failure removes both. */
 	created: boolean;
+	/** The URL of the pull request whose merge the launch waits for, empty when it waits for none. */
+	after: string;
+	/** Whether GitHub reported that pull request merged. */
+	merged: boolean;
 }
 
 interface ApprovalRequest extends RequestBase {
@@ -1623,9 +1629,7 @@ function parseApprovalRequest(raw: unknown): ApprovalRequest | null {
 		...base,
 	};
 	if (
-		(!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState) &&
-			request.state !== "approved" &&
-			request.state !== "armed") ||
+		(!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState) && request.state !== "approved") ||
 		request.state === "superseded"
 	)
 		return null;
@@ -1711,11 +1715,13 @@ function parsePushRequest(raw: unknown): PushRequest | null {
 }
 
 function parseSessionRequest(raw: unknown): SessionRequest | null {
-	const request = parseRequestBase(raw);
-	if (request === null) return null;
-	for (const key of ["title", "prompt", "dir", "tmux", "tab"]) if (typeof request[key] !== "string") return null;
+	const base = parseRequestBase(raw);
+	if (base === null) return null;
+	const request: typeof base = { after: "", merged: false, ...base };
+	for (const key of ["title", "prompt", "dir", "tmux", "tab", "after"])
+		if (typeof request[key] !== "string") return null;
 	if (!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState)) return null;
-	if (typeof request.document !== "boolean" || typeof request.created !== "boolean") return null;
+	if (["document", "created", "merged"].some((key) => typeof request[key] !== "boolean")) return null;
 	if (request.worktree !== null) {
 		if (typeof request.worktree !== "object") return null;
 		const worktree = request.worktree as Record<string, unknown>;
@@ -3624,6 +3630,16 @@ async function openSessionWindow(
 		],
 		timeout,
 	);
+}
+
+/** Fetches the remote a worktree's base tracks, so the base holds what merged since the proposal. */
+async function fetchWorktreeBase({ clone, base }: SessionWorktree): Promise<string> {
+	const remotes = await run("git", ["-C", clone, "remote"], 10_000);
+	if (!remotes.ok) return `Could not list the clone's remotes. ${remotes.stderr}`;
+	const remote = remotes.stdout.split("\n").find((name) => name !== "" && base.startsWith(`${name}/`));
+	if (remote === undefined) return "";
+	const fetched = await run("git", ["-C", clone, "fetch", "--no-tags", remote], ACTION_REQUEST_TIMEOUT_MS);
+	return fetched.ok ? "" : `Could not fetch ${remote} for the base. ${fetched.stderr}`;
 }
 
 function sessionPromptPath(request: SessionRequest): string {
@@ -13133,6 +13149,36 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
+	/** Launches the sessions waiting for a pull request once it merges, and closes their cards once it cannot. */
+	async function advanceWaitingSession(cfg: Config, request: SessionRequest, fetched: WatchFetch): Promise<void> {
+		if (fetched.data?.state === "OPEN" || (fetched.data === null && !fetched.gone)) return;
+		if (fetched.data?.state !== "MERGED") {
+			const error = `${request.after} ${fetched.gone ? "is gone" : "closed"} without merging.`;
+			await settleActionRequest(
+				cfg,
+				request,
+				"stale",
+				`Nothing launched for the fresh session "${request.title}". ${error}`,
+				{ error },
+			);
+			return;
+		}
+		if (request.state === "pending") {
+			const merged = await changeRequest(request, { merged: true });
+			if (merged !== null) await redrawRequestCard(cfg, merged);
+			return;
+		}
+		const running = await changeRequest(request, {
+			state: "running",
+			stateAt: Date.now(),
+			launchPid: process.pid,
+			merged: true,
+		});
+		if (running === null) return;
+		await redrawRequestCard(cfg, running);
+		await runSessionRequest(cfg, running);
+	}
+
 	/** Fetches watched pull requests and sends each new event once. */
 	async function pollWatches(): Promise<void> {
 		if (watchPollInFlight) return;
@@ -13160,7 +13206,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					watches.push({ session, entry, watch });
 				}
 			}
-			if (watches.length === 0) {
+			const waiting: { key: string; request: SessionRequest }[] = [];
+			for (const request of allRequests()) {
+				if (request.kind !== "session" || request.merged || !["pending", "armed"].includes(request.state)) continue;
+				const target = prWatchKeyOf(request.after);
+				if (target === null) continue;
+				const pr = { ...target, base: null };
+				const key = keyOf(pr);
+				if (!unique.has(key)) unique.set(key, pr);
+				waiting.push({ key, request });
+			}
+			if (unique.size === 0) {
 				sweepWatches();
 				return;
 			}
@@ -13198,6 +13254,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// The query can outlast a lock handover or a change to a watch, so only the holder writes, and only over
 			// the state it read before the query.
 			if (!ownsLock()) return;
+			const cfg = config;
+			if (cfg !== null)
+				detach(async () => {
+					// One at a time, since concurrent fetches in one clone fail on each other's ref locks.
+					for (const { key, request } of waiting) {
+						const got = byKey.get(key);
+						if (got !== undefined) await advanceWaitingSession(cfg, request, got);
+					}
+				}, "session launch after a merge");
 			let order = 0;
 			for (const { session, entry, watch } of watches) {
 				const current = prWatchOf(readJsonFile(join(WATCH_DIR, session, entry)));
@@ -14263,8 +14328,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		action: string,
 	): Promise<void> {
 		let toast: string;
+		const launches = action === "l" || (action === "d" && request.kind === "session" && request.model !== null);
 		if (request.state === "running") toast = "That request is already running.";
-		else if (request.state !== "pending" && request.state !== "failed") toast = `That request is ${request.state}.`;
+		else if (request.state === "armed" && action !== "c") toast = "That session already waits for its pull request.";
+		else if (!["pending", "armed", "failed"].includes(request.state)) toast = `That request is ${request.state}.`;
 		else if (action === "m" && request.kind === "pr" && request.approvesMerge && request.state === "pending") {
 			const switched = await changeRequest(request, { mergeWhenGreen: !request.mergeWhenGreen });
 			if (switched === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
@@ -14287,7 +14354,18 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					: request.kind === "push"
 						? "Not pushing."
 						: "Not opening the PR.";
-		} else if (action === "l" || (action === "d" && request.kind === "session" && request.model !== null)) {
+		} else if (launches && request.kind === "session" && request.after !== "" && !request.merged) {
+			const armed = await changeRequest(request, {
+				state: "armed",
+				stateAt: Date.now(),
+				launchModel: action === "l" && request.model !== null ? request.model.selector : "",
+			});
+			if (armed === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
+			else {
+				detach(() => redrawRequestCard(cfg, armed), "session card");
+				toast = "The session opens when the pull request merges.";
+			}
+		} else if (launches) {
 			const running = await changeRequest(request, {
 				state: "running",
 				stateAt: Date.now(),
@@ -14331,7 +14409,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				? `Opened in tmux \`${request.tab}\`${launched ? ` on ${launched}` : ""}.`
 				: request.state === "failed"
 					? `Failed. ${clip(request.error, 400)}`
-					: `State \`${request.state}\`.`;
+					: request.state === "stale"
+						? `Nothing launched. ${request.error}`
+						: request.state === "armed"
+							? `Approved${launched ? ` on ${launched}` : ""}. The session opens when ${request.after} merges.`
+							: request.state === "pending" && request.merged
+								? `${request.after} has merged, so Launch opens the session at once.`
+								: request.state === "pending" && request.after !== ""
+									? `Launch approves the session now, and it opens when ${request.after} merges.`
+									: `State \`${request.state}\`.`;
 		const proposed = request.model === null ? "" : `\nProposed model ${request.model.name}. ${request.model.reason}`;
 		return `🧭 **Fresh session proposal**\n${request.title}\n${location}${proposed}\n${state}\n\n${prompt}`;
 	}
@@ -14343,6 +14429,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		try {
 			const unreachable = await probeModelServer(request);
 			if (unreachable) throw new Error(unreachable);
+			if (request.after !== "" && request.worktree !== null) {
+				const unfetched = await fetchWorktreeBase(request.worktree);
+				if (unfetched) throw new Error(unfetched);
+			}
 			const refusal = await validateSessionDestination(request);
 			if (refusal) throw new Error(refusal);
 			const { worktree } = request;
@@ -14754,6 +14844,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							{ text: `Launch on ${proposed.defaultName}`, callback_data: `u:${request.id}:d`, ...closed },
 						];
 			const notYet: InlineButton = { text: "Not yet", callback_data: `u:${request.id}:c`, ...closed };
+			if (request.state === "armed") return [[{ text: "Not yet", callback_data: `u:${request.id}:c` }]];
 			if (proposed !== null) return [launches, [notYet]];
 			const row = [...launches, notYet];
 			if (request.kind !== "pr" || !request.approvesMerge || request.state !== "pending") return [row];
@@ -15183,10 +15274,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 								if (claimed !== null) await runPushRequest(cfg, claimed, true);
 							}
 						}, "proposal recovery");
-					} else if (
-						(request.state === "pending" || request.state === "failed") &&
-						now - request.at > REQUEST_EXPIRY_MS
-					) {
+					} else if (["pending", "armed", "failed"].includes(request.state) && now - request.at > REQUEST_EXPIRY_MS) {
 						detach(
 							() =>
 								settleActionRequest(
@@ -17270,7 +17358,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "notify_session",
 		label: "Fresh Session Proposal",
-		description: `Propose a fresh omp session through a Telegram Launch or Not yet card. \`action\` defaults to \`propose\`, or use \`retract\` with the returned \`id\`. Propose requires a short \`title\` naming the tab and card, the complete first-message \`prompt\`, and exactly one of \`dir\` (an existing directory) or \`worktree\` with \`clone\` (a local git repository), \`base\` (a commit ref) and \`branch\` (a new branch). Worktrees open under ~/github/<clone basename>.worktrees/<branch with slashes replaced by hyphens>. Long prompts arrive as Markdown documents before the card. Launch rechecks the destination, creates the worktree when requested, and opens omp in the requester's tmux session with the prompt in a private excluded file. Refuses missing fields, invalid destinations or refs, existing branches or target paths, oversized card headers, unavailable Telegram, and replacement of a running proposal. Correct the input or wait for the running result before retrying. Only the requester can retract a pending or failed proposal. Proposals expire after seven days. ${MODEL_PROPOSAL}`,
+		description: `Propose a fresh omp session through a Telegram Launch or Not yet card. \`action\` defaults to \`propose\`, or use \`retract\` with the returned \`id\`. Propose requires a short \`title\` naming the tab and card, the complete first-message \`prompt\`, and exactly one of \`dir\` (an existing directory) or \`worktree\` with \`clone\` (a local git repository), \`base\` (a commit ref) and \`branch\` (a new branch). Worktrees open under ~/github/<clone basename>.worktrees/<branch with slashes replaced by hyphens>. \`after\` names an open pull request by URL. Launch then approves the session at once, and it opens when that pull request merges, with the remote of a base such as \`origin/main\` fetched first. If the pull request closes unmerged, nothing launches and the card says so. Long prompts arrive as Markdown documents before the card. Launch rechecks the destination, creates the worktree when requested, and opens omp in the requester's tmux session with the prompt in a private excluded file. Refuses missing fields, invalid destinations or refs, existing branches or target paths, oversized card headers, unavailable Telegram, and replacement of a running proposal. Correct the input or wait for the running result before retrying. Only the requester can retract a pending or failed proposal. Proposals expire after seven days. ${MODEL_PROPOSAL}`,
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -17280,6 +17368,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			prompt: z.string().optional(),
 			dir: z.string().optional(),
 			worktree: z.object({ clone: z.string(), base: z.string(), branch: z.string() }).optional(),
+			after: z.string().optional(),
 			model: z.string().optional(),
 			modelReason: z.string().optional(),
 		}),
@@ -17291,6 +17380,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				prompt?: string;
 				dir?: string;
 				worktree?: { clone: string; base: string; branch: string };
+				after?: string;
 				model?: string;
 				modelReason?: string;
 			};
@@ -17305,8 +17395,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (request === null || request.kind !== "session") return fail("Pass the id of a recorded session proposal.");
 				if (request.requester !== sessionId)
 					return fail("Only the requesting session can retract this proposal. Ask that session to retract it.");
-				if (request.state !== "pending" && request.state !== "failed")
-					return fail(`This proposal is ${request.state}. Only pending or failed proposals can retract.`);
+				if (!["pending", "armed", "failed"].includes(request.state))
+					return fail(`This proposal is ${request.state}. Only pending, waiting or failed proposals can retract.`);
 				const retracted = await changeRequest(request, { state: "retracted", stateAt: Date.now() });
 				if (retracted === null)
 					return fail("The proposal changed while retracting. Read its current card before retrying.");
@@ -17332,6 +17422,30 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					: join(homedir(), "github", `${basename(worktree.clone)}.worktrees`, worktree.branch.replaceAll("/", "-"));
 			const refusal = await validateSessionDestination({ dir: directory, worktree });
 			if (refusal) return fail(refusal);
+			const after = input.after?.trim() ?? "";
+			if (input.after !== undefined) {
+				const target = prWatchKeyOf(after);
+				if (target === null) return fail("Pass the GitHub URL of a pull request in after.");
+				try {
+					const pull = await githubJson<{ state: string }>([
+						"pr",
+						"view",
+						String(target.number),
+						"--repo",
+						`${target.owner}/${target.name}`,
+						"--json",
+						"state",
+					]);
+					if (pull.state !== "OPEN")
+						return fail(
+							pull.state === "MERGED"
+								? `${after} has already merged. Propose the session without after.`
+								: `${after} is closed. Name an open pull request in after.`,
+						);
+				} catch (error) {
+					return fail(`Could not read ${after}. ${String(error)}`);
+				}
+			}
 			const proposal = proposeModel(ctx, input.model, input.modelReason);
 			if (!proposal.ok) return fail(proposal.error);
 			const matching = () =>
@@ -17354,6 +17468,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				tab: "",
 				document: false,
 				created: false,
+				after,
+				merged: false,
 				model: proposal.model,
 				launchModel: "",
 				state: "pending",
@@ -17379,7 +17495,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const previous = matching();
 				if (previous.some((entry) => entry.state === "running")) return null;
 				writePrivateJson(REQUESTS_DIR, `${request.id}.json`, request);
-				const replaced = previous.filter((entry) => entry.state === "pending" || entry.state === "failed");
+				const replaced = previous.filter((entry) => ["pending", "armed", "failed"].includes(entry.state));
 				for (const entry of replaced)
 					writePrivateJson(REQUESTS_DIR, `${entry.id}.json`, { ...entry, state: "superseded", stateAt: now });
 				return replaced;
