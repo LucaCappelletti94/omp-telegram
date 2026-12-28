@@ -15480,7 +15480,6 @@ check(
 
 heading("coverage_check");
 {
-	writeConfig({ github: { ownOwners: ["account"] } });
 	const directory = join(root, "coverage-worktree");
 	const bare = join(root, "coverage-remote.git");
 	const git = (...arguments_) =>
@@ -15551,11 +15550,6 @@ else process.exit(2);
 		String(url).startsWith("https://api.codecov.io/")
 			? { ok: true, json: async () => ({ totals: { coverage: 95 } }) }
 			: previousFetch(url, init);
-	const requester = spawn("01a070c0-0000-0000-0000-000000000001", directory);
-	await requester.fire("session_start");
-	const invoke = (tool, params) =>
-		requester.tools.get(tool).execute("coverage-case", params, undefined, undefined, requester.ctx);
-	const push = { worktree: directory, branch: "feature", next: "Review the change" };
 	const pull = {
 		repo: "account/coverage",
 		base: "main",
@@ -15564,6 +15558,45 @@ else process.exit(2);
 		body: "Coverage fixture.",
 		labels: [],
 	};
+	const notRequired = "Coverage is left to CI because this repository does not require a local run.";
+	for (const [index, github, required, optional] of [
+		[2, { ownOwners: ["account"] }, "connetto-rs/connetto-rs", "account/coverage"],
+		[
+			3,
+			{ ownOwners: ["account"], coverageRequired: "account/coverage" },
+			"connetto-rs/connetto-rs",
+			"account/coverage",
+		],
+		[4, { ownOwners: ["account"], coverageRequired: [] }, null, "connetto-rs/connetto-rs"],
+	]) {
+		writeConfig({ github });
+		const session = spawn(`01a070c0-0000-0000-0000-00000000000${index}`, directory);
+		await session.fire("session_start");
+		const propose = (repo) =>
+			session.tools.get("notify_pr").execute("coverage-case", { ...pull, repo }, undefined, undefined, session.ctx);
+		const configured = JSON.stringify(github.coverageRequired);
+		if (required !== null) {
+			const refused = await propose(required);
+			check(
+				`${required} requires coverage with the list ${configured}`,
+				refused.isError === true && refused.content[0].text.includes("coverage_check"),
+			);
+		}
+		const proposed = await propose(optional);
+		check(
+			`${optional} leaves coverage to CI with the list ${configured}`,
+			!proposed.isError && lastCall("sendMessage").body.text.includes(notRequired),
+		);
+		await session.fire("session_shutdown");
+	}
+	writeConfig({
+		github: { ownOwners: ["account"], coverageRequired: ["Account/Coverage", "account/upstream", "account/other"] },
+	});
+	const requester = spawn("01a070c0-0000-0000-0000-000000000001", directory);
+	await requester.fire("session_start");
+	const invoke = (tool, params) =>
+		requester.tools.get(tool).execute("coverage-case", params, undefined, undefined, requester.ctx);
+	const push = { worktree: directory, branch: "feature", next: "Review the change" };
 	try {
 		const refusedPush = await invoke("notify_push", push);
 		check(
@@ -15575,6 +15608,28 @@ else process.exit(2);
 			"PR requires a recorded coverage estimate",
 			refusedPr.isError && refusedPr.content[0].text.includes("coverage_check"),
 		);
+		git("-C", directory, "remote", "add", "unlisted", "https://github.com/account/unlisted.git");
+		git("-C", directory, "config", `url.${bare}/.insteadOf`, "https://github.com/account/unlisted.git");
+		const unlistedPush = await invoke("notify_push", { ...push, remote: "unlisted" });
+		check(
+			"a push to a repository off the list leaves coverage to CI",
+			!unlistedPush.isError && lastCall("sendMessage").body.text.includes(notRequired),
+		);
+		const unlistedPr = await invoke("notify_pr", { ...pull, repo: "account/unlisted" });
+		check(
+			"a PR to a repository off the list leaves coverage to CI",
+			!unlistedPr.isError && lastCall("sendMessage").body.text.includes(notRequired),
+		);
+		const codecov = globalThis.fetch;
+		globalThis.fetch = async (url, init) =>
+			String(url).startsWith("https://api.codecov.io/") ? { ok: false } : previousFetch(url, init);
+		const unreported = await invoke("notify_push", { ...push, remote: "unlisted" });
+		check(
+			"a repository without Codecov does not claim that CI measures coverage",
+			!unreported.isError && !lastCall("sendMessage").body.text.includes("left to CI"),
+		);
+		globalThis.fetch = codecov;
+		git("-C", directory, "remote", "remove", "unlisted");
 		check("coverage_check registers", requester.tools.has("coverage_check"));
 		if (requester.tools.has("coverage_check")) {
 			for (const [parameters, message] of [
