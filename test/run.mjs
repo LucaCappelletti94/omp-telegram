@@ -1461,6 +1461,11 @@ const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(commands)}, args.join(" ") + "\\n");
 const pull = JSON.parse(fs.readFileSync(${JSON.stringify(remote)}, "utf8"));
 if (args[0] === "pr" && args[1] === "view") { console.log(JSON.stringify({headRefOid:pull.headRefOid,state:pull.state})); process.exit(0); }
+if (args[0] === "api" && args[1] === "graphql" && args.join(" ").includes("reviewThreads(")) {
+ if (pull.threadsFailure) { console.error("GitHub is unavailable"); process.exit(1); }
+ for (const url of pull.unresolvedThreads ?? []) console.log(url);
+ process.exit(0);
+}
 if (args[0] === "api" && args[1] === "graphql" && args.join(" ").includes("object(oid:")) {
  const texts = Object.values(pull.trees).flatMap(files => Object.values(files));
  const wanted = [...args.join(" ").matchAll(/(b\\d+): object\\(oid: "(\\w+)"/g)];
@@ -1596,6 +1601,60 @@ if (args[0] === "api" && args[1].includes("/git/trees/")) {
 				["repos/owner/repo/pulls/7/merge-async", `sha=${sha}`, "merge_method=squash"].every((part) =>
 					mergeCommands()[0].split(" ").includes(part),
 				),
+		);
+		const threaded = await merge();
+		const beforeThreaded = mergeCommands().length;
+		const threadUrls = [1, 2].map((number) => `https://github.com/owner/repo/pull/7#discussion_r${number}`);
+		const threadNotices = () => JSON.stringify(member.customs).split(threadUrls[1]).length - 1;
+		writePull({ threadsFailure: true });
+		await tick();
+		check(
+			"unreadable review threads keep the merge armed without a reported hold",
+			requestOf(threaded).state === "armed" &&
+				requestOf(threaded).threadHold === "" &&
+				mergeCommands().length === beforeThreaded,
+		);
+		writePull({ unresolvedThreads: threadUrls });
+		await tick();
+		check(
+			"unresolved review threads hold an approved green merge",
+			requestOf(threaded).state === "armed" && mergeCommands().length === beforeThreaded,
+		);
+		check(
+			"the merge card names the URL of each unresolved review thread",
+			threadUrls.every((url) =>
+				called("editMessageText")
+					.findLast((call) => call.body.message_id === requestOf(threaded).messageId)
+					?.body.text.includes(url),
+			),
+		);
+		const heardThreads = threadNotices();
+		await tick();
+		check(
+			"the requester hears once that review threads hold the merge",
+			heardThreads > 0 && threadNotices() === heardThreads && requestOf(threaded).state === "armed",
+		);
+		writePull({
+			unresolvedThreads: Array.from(
+				{ length: 100 },
+				(_, index) => `https://github.com/owner/repo/pull/7#discussion_r${index}`,
+			),
+		});
+		await tick();
+		const crowdedCard = called("editMessageText").findLast(
+			(call) => call.body.message_id === requestOf(threaded).messageId,
+		)?.body.text;
+		check(
+			"a merge card held by many review threads counts those it does not list",
+			crowdedCard.includes("100 unresolved review threads") && crowdedCard.includes("90 more"),
+		);
+		writePull();
+		await tick();
+		check(
+			"resolving the review threads releases the merge of the approved head",
+			requestOf(threaded).state === "done" &&
+				mergeCommands().length === beforeThreaded + 1 &&
+				mergeCommands().at(-1).includes(`sha=${sha}`),
 		);
 		const uuid = "e3d66021-0b18-4fdd-b11d-b011d109b98c";
 		const pendingAnswer = (head = sha) => ({
@@ -1846,6 +1905,7 @@ if (args[0] === "api" && args[1].includes("/git/trees/")) {
 			stackHold: _stackHold,
 			dependencyHold: _dependencyHold,
 			dependencyBase: _dependencyBase,
+			threadHold: _threadHold,
 			...older
 		} = requestOf(upgraded);
 		writeFileSync(join(requests, `${upgraded}.json`), JSON.stringify(older));
@@ -17758,7 +17818,7 @@ else if (args[0] === "pr" && args[1] === "create") {
 			.filter((call) => call.body.message_id === requestOf(id).messageId)
 			.at(-1)?.body;
 	check("notify_pr registers a strict proposal tool", requester.tools.get("notify_pr")?.strict === true);
-	const proposed = await invoke({ ...fields, mergeWhenGreen: true });
+	const proposed = await invoke(fields);
 	const validProposal = requestOf(proposed.details.id);
 	writeFileSync(join(requests, `${proposed.details.id}.json`), JSON.stringify({ ...validProposal, state: "invented" }));
 	const damagedProposal = await invoke({ action: "retract", id: proposed.details.id });
@@ -17781,6 +17841,13 @@ else if (args[0] === "pr" && args[1] === "create") {
 			cardOf(id).text.includes("<pre>") &&
 			cardOf(id).text.includes("```") &&
 			!cardOf(id).text.includes("SHARED REPO"),
+	);
+	check(
+		"the card of an own repository says that opening the PR approves its merge and offers to turn that off",
+		cardOf(id).text.includes("Merge when green is on") &&
+			cardOf(id)
+				.reply_markup.inline_keyboard.flat()
+				.some((button) => button.callback_data === `u:${id}:m` && button.text.includes("off")),
 	);
 	check(
 		"PR callbacks fit Telegram's 64-byte limit",
@@ -17822,8 +17889,8 @@ else if (args[0] === "pr" && args[1] === "create") {
 		.map((file) => JSON.parse(readFileSync(join(requests, file), "utf8")))
 		.find((request) => request.kind === "merge" && request.url.endsWith("/pull/42"));
 	check(
-		"mergeWhenGreen files separate permission for the opened head",
-		mergeApproval?.state === "pending" &&
+		"opening a PR with mergeWhenGreen approves the merge of the opened head",
+		mergeApproval?.state === "armed" &&
 			mergeApproval.sha === validProposal.sha &&
 			mergeApproval.requester === requester.id,
 	);
@@ -17876,7 +17943,7 @@ else if (args[0] === "pr" && args[1] === "create") {
 			["sql-traits", "feat/owner", "Cargo.toml:1"].every((part) => text.includes(part)),
 		),
 	);
-	const unmerged = await invoke({ ...fields, head: "unmerged" });
+	const unmerged = await invoke({ ...fields, head: "unmerged", mergeWhenGreen: false });
 	check(
 		"a proposal without mergeWhenGreen gives no merge warning",
 		!unmerged.content[0].text.includes("feat/owner") && !cardOf(unmerged.details.id).text.includes("feat/owner"),
@@ -17906,6 +17973,56 @@ else if (args[0] === "pr" && args[1] === "create") {
 	check("proposal refuses an unpushed head", (await invoke(fields)).isError === true);
 	remote.branchMissing = false;
 	saveRemote();
+	const mergeOf = (proposal) => join(requests, `${proposal.details.id}-merge.json`);
+	const switchedOff = await invoke({ ...fields, head: "switched-off" });
+	await tap(switchedOff.details.id, "m");
+	check(
+		"the merge button turns merge when green off and redraws the card",
+		requestOf(switchedOff.details.id).state === "pending" &&
+			lastEdit(switchedOff.details.id)?.text.includes("Merge when green is off"),
+	);
+	await tap(switchedOff.details.id, "l");
+	await waitState(switchedOff.details.id, "done");
+	check("a PR opened with merge when green off files no merge request", !existsSync(mergeOf(switchedOff)));
+	await tap(switchedOff.details.id, "m");
+	check(
+		"the merge setting of an opened PR no longer changes",
+		requestOf(switchedOff.details.id).mergeWhenGreen === false && !existsSync(mergeOf(switchedOff)),
+	);
+	const startedOff = await invoke({ ...fields, head: "started-off", mergeWhenGreen: false });
+	check(
+		"an agent can propose a PR with merge when green off",
+		cardOf(startedOff.details.id).text.includes("Merge when green is off"),
+	);
+	await tap(startedOff.details.id, "m");
+	await tap(startedOff.details.id, "l");
+	await waitState(startedOff.details.id, "done");
+	check(
+		"the merge button turns merge when green on",
+		existsSync(mergeOf(startedOff)) && requestOf(`${startedOff.details.id}-merge`).state === "armed",
+	);
+	const sharedDefault = await invoke({ ...fields, repo: "other/project", head: "account:shared-default" });
+	await tap(sharedDefault.details.id, "m");
+	await tap(sharedDefault.details.id, "l");
+	await waitState(sharedDefault.details.id, "done");
+	check(
+		"a shared repository keeps merge when green off and offers no button for it",
+		!existsSync(mergeOf(sharedDefault)) &&
+			!cardOf(sharedDefault.details.id).text.includes("Merge when green") &&
+			cardOf(sharedDefault.details.id).reply_markup.inline_keyboard.flat().length === 2,
+	);
+	const sharedMerge = await invoke({
+		...fields,
+		repo: "other/project",
+		head: "account:shared-merge",
+		mergeWhenGreen: true,
+	});
+	await tap(sharedMerge.details.id, "l");
+	await waitState(sharedMerge.details.id, "done");
+	check(
+		"mergeWhenGreen on a shared repository files a merge request that needs its own tap",
+		requestOf(`${sharedMerge.details.id}-merge`).state === "pending",
+	);
 	const badLabel = await invoke({ ...fields, labels: ["absent"] });
 	check(
 		"proposal refuses unknown labels and names valid labels",
