@@ -1506,6 +1506,8 @@ const WORKTREE_ADD_TIMEOUT_MS = 15 * 60_000;
 /** How long a stopped checkout may take to exit before it is killed. */
 const WORKTREE_STOP_GRACE_MS = 5000;
 const MERGE_RESULT_TIMEOUT_MS = 10 * 60_000;
+/** Keeps a merge card within Telegram's message limit whatever the number of review threads. */
+const LISTED_THREADS_MAX = 10;
 
 interface PrRequest extends RequestBase {
 	kind: "pr";
@@ -1515,6 +1517,8 @@ interface PrRequest extends RequestBase {
 	/** CI measures coverage and the repository is off the `coverageRequired` list. */
 	coverageNotRequired?: boolean;
 	mergeWhenGreen?: boolean;
+	/** The card says that opening the PR also approves its merge, which older cards do not. */
+	approvesMerge?: boolean;
 	/** Why the merge of this head would be held, empty when nothing holds it. */
 	dependencyHold?: string;
 	state: ActionRequestState;
@@ -1598,6 +1602,8 @@ interface ApprovalRequest extends RequestBase {
 	dependencyHold: string;
 	/** The base commit `dependencyHold` was decided against, empty before the manifests were compared. */
 	dependencyBase: string;
+	/** The unresolved review threads that hold the merge back, empty when none were found. */
+	threadHold: string;
 	/** GitHub's id of the running asynchronous merge, empty before GitHub accepted one. */
 	mergeUuid: string;
 }
@@ -1614,7 +1620,14 @@ function isApproval(request: RequestCard): request is ApprovalRequest {
 function parseApprovalRequest(raw: unknown): ApprovalRequest | null {
 	const base = parseRequestBase(raw);
 	if (base === null || !["commit", "merge", "decision"].includes(base.kind)) return null;
-	const request: typeof base = { stackHold: "", dependencyHold: "", dependencyBase: "", mergeUuid: "", ...base };
+	const request: typeof base = {
+		stackHold: "",
+		dependencyHold: "",
+		dependencyBase: "",
+		threadHold: "",
+		mergeUuid: "",
+		...base,
+	};
 	if (
 		(!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState) &&
 			request.state !== "approved" &&
@@ -1635,6 +1648,7 @@ function parseApprovalRequest(raw: unknown): ApprovalRequest | null {
 		"stackHold",
 		"dependencyHold",
 		"dependencyBase",
+		"threadHold",
 		"mergeUuid",
 	])
 		if (typeof request[key] !== "string") return null;
@@ -12954,6 +12968,32 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		return updated;
 	}
 
+	/** Names the unresolved review threads of the request's pull request, or answers null when GitHub did not list them. */
+	async function threadHoldOf(request: ApprovalRequest): Promise<string | null> {
+		const result = await run(
+			"gh",
+			[
+				"api",
+				"graphql",
+				"--paginate",
+				"-f",
+				`query=query($endCursor: String) { repository(owner: ${JSON.stringify(request.owner)}, name: ${JSON.stringify(request.name)}) { pullRequest(number: ${request.number}) { reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { isResolved comments(first: 1) { nodes { url } } } } } } }`,
+				"--jq",
+				".data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not) | .comments.nodes[0].url",
+			],
+			ACTION_REQUEST_TIMEOUT_MS,
+		);
+		if (!result.ok) return null;
+		if (result.stdout === "") return "";
+		const urls = result.stdout.split("\n");
+		const listed = urls.slice(0, LISTED_THREADS_MAX);
+		return [
+			`It waits for ${urls.length === 1 ? "an unresolved review thread" : `${urls.length} unresolved review threads`}. Resolve ${urls.length === 1 ? "it" : "them"} on GitHub to release the merge.`,
+			...listed.map((url) => `- ${url}`),
+			...(urls.length > listed.length ? [`- ${urls.length - listed.length} more`] : []),
+		].join("\n");
+	}
+
 	/** Settles a running merge from GitHub's result, giving up on one that stays unknown. */
 	async function finishMerge(request: ApprovalRequest): Promise<void> {
 		const answer = mergeAnswer((await callMergeAsync(request, "GET")).stdout);
@@ -13077,6 +13117,21 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				data.isDraft
 			)
 				continue;
+			const threadHold = await threadHoldOf(compared);
+			if (threadHold === null) continue;
+			if (threadHold !== "") {
+				if (compared.threadHold !== threadHold) {
+					const updated = await changeRequest(compared, { threadHold });
+					if (updated !== null) {
+						tellRequester(updated, `Merge remains armed for ${request.url}. ${threadHold}`);
+						if (config !== null) {
+							const cfg = config;
+							detach(() => redrawRequestCard(cfg, updated), "approval card");
+						}
+					}
+				}
+				continue;
+			}
 			const running = await advanceApproval(compared, "green", {
 				launchPid: process.pid,
 				error: "",
@@ -13883,7 +13938,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			`Title: ${request.title}`,
 			`Labels: ${request.labels.join(", ") || "none"}`,
 			`Template: ${request.template}`,
-			...(request.dependencyHold ? [request.dependencyHold] : []),
+			...(request.approvesMerge
+				? [
+						request.mergeWhenGreen
+							? `**Merge when green is on.** Open the PR also approves the squash of \`${request.sha.slice(0, 7)}\` once every check is green and no review thread is unresolved. A new commit voids that approval.`
+							: "**Merge when green is off.** The merge needs its own approval.",
+					]
+				: []),
+			...(request.mergeWhenGreen && request.dependencyHold ? [request.dependencyHold] : []),
 			`[Open the prepared creation page](${prepared.url})`,
 			...(prepared.pasteBody ? ["The creation page omits the body. Paste the supplied body."] : []),
 			...(request.coverageLeftToCi ? [COVERAGE_LEFT_TO_CI] : []),
@@ -14126,6 +14188,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		if (state === "done" && settled.kind === "pr") {
 			ensureWatch(request.requester, settled.url);
 			if (settled.mergeWhenGreen) await ensureMergeApproval(settled);
+			if (settled.mergeWhenGreen && settled.approvesMerge)
+				text += ` Its merge at ${settled.sha} is approved and runs once it is green with no unresolved review thread.`;
 		}
 		tellRequester(settled, text);
 		detach(() => redrawRequestCard(cfg, settled), "action card");
@@ -14213,7 +14277,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		let toast: string;
 		if (request.state === "running") toast = "That request is already running.";
 		else if (request.state !== "pending" && request.state !== "failed") toast = `That request is ${request.state}.`;
-		else if (action === "c") {
+		else if (action === "m" && request.kind === "pr" && request.approvesMerge && request.state === "pending") {
+			const switched = await changeRequest(request, { mergeWhenGreen: !request.mergeWhenGreen });
+			if (switched === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
+			else {
+				detach(() => redrawRequestCard(cfg, switched), "PR card");
+				toast = `Merge when green is ${switched.mergeWhenGreen ? "on" : "off"}.`;
+			}
+		} else if (action === "c") {
 			await settleActionRequest(
 				cfg,
 				request,
@@ -14376,6 +14447,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		await createApproval({
 			id: `${request.id}-merge`,
 			kind: "merge",
+			state: request.approvesMerge ? "armed" : "pending",
 			requester: request.requester,
 			...key,
 			sha: request.sha,
@@ -14417,6 +14489,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			stackHold: "",
 			dependencyHold: "",
 			dependencyBase: "",
+			threadHold: "",
 			mergeUuid: "",
 			...input,
 		};
@@ -14528,7 +14601,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		name: "approval",
 		label: "Approval Inbox",
 		description:
-			"Request non-blocking permission for a commit, a head-pinned merge, or a decision. Luca approves the exact request from the fleet inbox. Commit conditions are checked by the member. Merge conditions are checked by the poller. Use `retract` before permission is spent, or `list` to read the live inbox.",
+			"Request non-blocking permission for a commit, a head-pinned merge, or a decision. Luca approves the exact request from the fleet inbox. Commit conditions are checked by the member. Merge conditions are checked by the poller, which also waits until every review thread is resolved. Use `retract` before permission is spent, or `list` to read the live inbox.",
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -14693,7 +14766,18 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							{ text: `Launch on ${proposed.defaultName}`, callback_data: `u:${request.id}:d`, ...closed },
 						];
 			const notYet: InlineButton = { text: "Not yet", callback_data: `u:${request.id}:c`, ...closed };
-			return proposed === null ? [[...launches, notYet]] : [launches, [notYet]];
+			if (proposed !== null) return [launches, [notYet]];
+			const row = [...launches, notYet];
+			if (request.kind !== "pr" || !request.approvesMerge || request.state !== "pending") return [row];
+			return [
+				row,
+				[
+					{
+						text: `Turn ${request.mergeWhenGreen ? "off" : "on"} merge when green`,
+						callback_data: `u:${request.id}:m`,
+					},
+				],
+			];
 		}
 		if (!open) return [];
 		const cancel: InlineButton[] = [
@@ -14749,6 +14833,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				`**${request.kind} approval** · ${request.state}`,
 				request.summary,
 				request.state === "pending" || request.state === "armed" ? request.dependencyHold : "",
+				request.state === "armed" ? request.threadHold : "",
 				request.url,
 				request.sha,
 				request.worktree,
@@ -17506,7 +17591,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		name: "notify_pr",
 		label: "PR Proposal",
 		description:
-			"Propose one GitHub pull request through a Telegram card, without opening it until the user taps Open the PR. `action` is `propose` by default, or `retract` with the returned `id`. Propose requires `repo` as owner/name for the destination repository, `base` as its target branch, `head` as a pushed branch or owner:branch from a fork, `title`, the complete vetted `body`, and `labels` as an array, which may be empty. The card names the remote commit, repository templates and labels, marks shared repositories, and provides a prepared creation URL and copyable body. Bodies that exceed Telegram's message limit arrive as a Markdown document before the card. Prepared URLs over 6000 characters omit the body and require pasting it. Refuses repositories or heads GitHub cannot read, a head without a `coverage_check` result where the repository reports coverage and is listed under `github.coverageRequired`, unless `notify_push` proposed that commit as only moving the base, an already-open PR from the head, unavailable labels, a running proposal for the same requester/repository/head, and a header too large for Telegram. Correct those inputs and propose again. A new proposal supersedes this requester's pending or failed proposal for the same repository and head. Only the requester can retract a pending or failed card. After the tap the poller rechecks the head, opens the stored text without a checkout, reports the result and watches the PR for the requester. A moved head requires a new proposal. Failed cards offer retry. Cards expire after seven days. Follow the user's repository-opening rules before proposing, especially for shared repositories.",
+			"Propose one GitHub pull request through a Telegram card, without opening it until the user taps Open the PR. `action` is `propose` by default, or `retract` with the returned `id`. Propose requires `repo` as owner/name for the destination repository, `base` as its target branch, `head` as a pushed branch or owner:branch from a fork, `title`, the complete vetted `body`, and `labels` as an array, which may be empty. The card names the remote commit, repository templates and labels, marks shared repositories, and provides a prepared creation URL and copyable body. `mergeWhenGreen` defaults to true on the user's own repositories, where Open the PR also approves the merge of the proposed commit once it is green, and the card has a button to turn that off. On a shared repository it defaults to false, and true files a merge request that needs its own tap. Bodies that exceed Telegram's message limit arrive as a Markdown document before the card. Prepared URLs over 6000 characters omit the body and require pasting it. Refuses repositories or heads GitHub cannot read, a head without a `coverage_check` result where the repository reports coverage and is listed under `github.coverageRequired`, unless `notify_push` proposed that commit as only moving the base, an already-open PR from the head, unavailable labels, a running proposal for the same requester/repository/head, and a header too large for Telegram. Correct those inputs and propose again. A new proposal supersedes this requester's pending or failed proposal for the same repository and head. Only the requester can retract a pending or failed card. After the tap the poller rechecks the head, opens the stored text without a checkout, reports the result and watches the PR for the requester. A moved head requires a new proposal. Failed cards offer retry. Cards expire after seven days. Follow the user's repository-opening rules before proposing, especially for shared repositories.",
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -17614,7 +17699,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (labelError) return fail(labelError);
 				const template = await prTemplates(repo);
 				const shared = !(await ownsGithubRepository(cfg, owner));
-				const mergeWhenGreen = input.mergeWhenGreen === true;
+				const mergeWhenGreen = typeof input.mergeWhenGreen === "boolean" ? input.mergeWhenGreen : !shared;
 				const dependencyHold = mergeWhenGreen
 					? (await dependencyHoldOf(repo, base, { repo: await prHeadRepository(repo, branch), ref: branch, sha })).hold
 					: "";
@@ -17625,6 +17710,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					coverageLeftToCi,
 					coverageNotRequired,
 					mergeWhenGreen,
+					approvesMerge: !shared,
 					dependencyHold,
 					id: randomUUID(),
 					requester: sessionId,
@@ -17656,11 +17742,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				);
 			}
 			request.document =
-				parsedLength(toTelegramHtml(requestText({ ...request, state: "failed", error: "x".repeat(400) }))) >
-				TELEGRAM_TEXT_MAX;
+				parsedLength(
+					toTelegramHtml(requestText({ ...request, mergeWhenGreen: true, state: "failed", error: "x".repeat(400) })),
+				) > TELEGRAM_TEXT_MAX;
 			if (
-				parsedLength(toTelegramHtml(requestText({ ...request, state: "failed", error: "x".repeat(400) }))) >
-				TELEGRAM_TEXT_MAX
+				parsedLength(
+					toTelegramHtml(requestText({ ...request, mergeWhenGreen: true, state: "failed", error: "x".repeat(400) })),
+				) > TELEGRAM_TEXT_MAX
 			)
 				return fail(
 					"The PR header exceeds Telegram's message limit. Shorten the title or label list and propose again.",
