@@ -32617,6 +32617,202 @@ heading("conductor verdicts on the register");
 	);
 }
 
+heading("merge counts of a frozen plan");
+{
+	clockSkew = 0;
+	writeConfig();
+	const stateDir = join(root, "notify-telegram");
+	rmSync(join(stateDir, "poller.lock"), { force: true });
+	const tasksDir = join(stateDir, "tasks");
+	rmSync(tasksDir, { recursive: true, force: true });
+	mkdirSync(tasksDir, { recursive: true });
+	const ids = Object.fromEntries(
+		["conductor", "member", "outsider", "child"].map((name, i) => [
+			name,
+			`0d0e0c00-0000-7000-8000-00000000000${i + 1}`,
+		]),
+	);
+	const today = new Date().toISOString().slice(0, 10);
+	const pull = (number, branch) => ({
+		url: `https://github.com/acme/widget/pull/${number}`,
+		headRefName: branch,
+		mergedAt: `${today}T00:00:00Z`,
+	});
+	const mergedFile = join(root, "frozen-merged.json");
+	writeFileSync(
+		mergedFile,
+		JSON.stringify([pull(1, "plan/p-keys"), pull(2, "plan/p-keys-parity"), pull(3, "fix/typo"), pull(4, "fix/odd")]),
+	);
+	const bin = join(root, "frozen-bin");
+	mkdirSync(bin);
+	writeFileSync(
+		join(bin, "gh"),
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2), line = args.join(" ");
+const send = value => console.log(JSON.stringify(value));
+if (args[1] === "graphql") {
+ if (!fs.existsSync(${JSON.stringify(mergedFile)})) { console.error("GitHub is unavailable"); process.exit(1); }
+ if (line.includes("org:acme is:pr merged:${today}")) for (const pull of JSON.parse(fs.readFileSync(${JSON.stringify(mergedFile)}, "utf8"))) send(pull);
+} else if (args[1] === "user") console.log("acme");
+else if (line.includes("/branches/")) send({ commit: { sha: "a".repeat(40) } });
+else if (line.includes("/contents")) send([]);
+else if (args[0] === "api") send({ fork: false, default_branch: "main" });
+else send([]);
+`,
+		{ mode: 0o755 },
+	);
+	const savedPath = process.env.PATH;
+	process.env.PATH = `${bin}:${savedPath}`;
+	const plan = join(root, "frozen-plan.md");
+	writeFileSync(plan, "## Rows\n| `P-KEYS` | widget |\n| `P-DONE` | widget |\n## Later\n| `P-PARKED` | widget |\n");
+	const taskFile = join(tasksDir, "api.json");
+	writeFileSync(
+		taskFile,
+		JSON.stringify({
+			name: "API",
+			slug: "api",
+			brief: "b",
+			conductor: ids.conductor,
+			state: "live",
+			launchedAt: 0,
+			members: [{ session: ids.member, joinedAt: Date.now() }],
+			candidates: [],
+			led: [],
+			closing: false,
+			findings: [],
+			register: [],
+		}),
+	);
+	const task = () => JSON.parse(readFileSync(taskFile, "utf8"));
+	const conductor = spawn(ids.conductor, join(tasksDir, "api"));
+	await conductor.fire("session_start");
+	const member = spawn(ids.member, "/home/dev/work/member");
+	await member.fire("session_start");
+	const outsider = spawn(ids.outsider, "/home/dev/work/outsider");
+	await outsider.fire("session_start");
+	const conduct = (s, params) => s.tools.get("conductor").execute("s", params, undefined, undefined, s.ctx);
+	const requestsDir = join(stateDir, "graph/requests");
+	const requestOf = (id) => JSON.parse(readFileSync(join(requestsDir, `${id}.json`), "utf8"));
+	const cardOf = (id) =>
+		called("sendMessage").find((call) => JSON.stringify(call.body.reply_markup ?? "").includes(`u:${id}:`))?.body.text;
+	const launch = async (s, fields = {}) => {
+		const dir = mkdtempSync(join(root, "frozen-dir-"));
+		const answer = await s.tools
+			.get("notify_session")
+			.execute("s", { dir, title: "Work", prompt: "Do it.", ...fields }, undefined, undefined, s.ctx);
+		return { id: answer.details.id, text: answer.content[0].text, card: cardOf(answer.details.id) };
+	};
+	let heads = 0;
+	const propose = async (s, fields = {}) => {
+		const answer = await s.tools
+			.get("notify_pr")
+			.execute(
+				"s",
+				{ repo: "acme/widget", base: "main", head: `side-${heads++}`, title: "T", body: "B", labels: [], ...fields },
+				undefined,
+				undefined,
+				s.ctx,
+			);
+		return { id: answer.details?.id, text: answer.content[0].text, card: cardOf(answer.details?.id) };
+	};
+
+	check("a task without a freeze adds nothing to a launch card", !/plan/iu.test((await launch(member)).card));
+	const freeze = { action: "freeze", since: today, plans: [`${plan}#Rows`], org: "acme" };
+	check(
+		"only a conductor freezes a plan",
+		(await conduct(member, freeze)).content[0].text.includes("conducts no live task"),
+	);
+	const wrong = await conduct(conductor, { ...freeze, plans: [`${plan}#Nowhere`] });
+	check(
+		"a freeze over a plan without rows is refused",
+		wrong.isError && wrong.content[0].text.includes("Nowhere") && task().freeze === undefined,
+	);
+	check(
+		"a freeze without plans is refused",
+		(await conduct(conductor, { ...freeze, plans: undefined })).content[0].text.includes("`plans`"),
+	);
+	const several = readFileSync(mergedFile, "utf8");
+	writeFileSync(mergedFile, JSON.stringify([pull(1, "plan/p-keys"), pull(3, "fix/typo")]));
+	check(
+		"one merge of each kind reads in the singular",
+		(await conduct(conductor, freeze)).content[0].text.includes("1 plan merge and 1 other."),
+	);
+	writeFileSync(mergedFile, several);
+	const frozen = await conduct(conductor, freeze);
+	check(
+		"freezing a plan answers with its rows and the merges so far",
+		task().freeze.org === "acme" &&
+			frozen.content[0].text.includes("2 rows") &&
+			frozen.content[0].text.includes("2 plan merges and 2 others"),
+	);
+	const planned = await launch(member, { slice: "p-keys" });
+	check(
+		"a launch card names its plan row and the merges since the freeze",
+		planned.card.includes("Plan row <code>P-KEYS</code>") &&
+			planned.card.includes(`Since the freeze of ${today}, API has 2 plan merges and 2 others.`) &&
+			!planned.card.includes("Off-plan"),
+	);
+	const unnamed = await launch(member);
+	check(
+		"a launch without a plan row says off-plan on its card and to the session",
+		unnamed.card.includes("Off-plan") && unnamed.text.includes("Off-plan"),
+	);
+	const parked = await launch(conductor, { slice: "P-PARKED" });
+	check(
+		"a row outside the counted section is off-plan and still launches",
+		parked.card.includes("Off-plan") && parked.card.includes("P-PARKED") && requestOf(parked.id).state === "pending",
+	);
+	check("a session outside the task keeps its plain card", !/plan/iu.test((await launch(outsider)).card));
+
+	process.env.OMP_TELEGRAM_SESSION_REQUEST = planned.id;
+	const child = spawn(ids.child, "/home/dev/work/child");
+	await child.fire("session_start");
+	const inherited = await propose(child);
+	check("a pull request takes the row of the launch", inherited.card?.includes("Plan row <code>P-KEYS</code>"));
+	const named = await propose(child, { slice: "P-DONE" });
+	check("a pull request may name another row", named.card?.includes("Plan row <code>P-DONE</code>"));
+	const aside = await propose(child, { slice: "none", head: "plan/p-keys-aside" });
+	check("a pull request may name no row", aside.card?.includes("Off-plan"));
+	const branched = await propose(member, { head: "plan/p-done-two" });
+	check(
+		"a pull request without a recorded row shows the one its branch names",
+		branched.card?.includes("Plan row <code>P-DONE</code>"),
+	);
+	const opened = (id, number) =>
+		writeFileSync(
+			join(requestsDir, `${id}.json`),
+			JSON.stringify({ ...requestOf(id), state: "done", url: `https://github.com/acme/widget/pull/${number}` }),
+		);
+	opened(inherited.id, 4);
+	opened(aside.id, 2);
+	writeFileSync(mergedFile, JSON.stringify([...JSON.parse(readFileSync(mergedFile, "utf8")), pull(5, "plan/p-done")]));
+	check(
+		"the count reads the rows recorded on pull requests and the merges added since",
+		(await launch(member, { slice: "P-KEYS" })).card.includes("3 plan merges and 2 others"),
+	);
+	rmSync(mergedFile);
+	const offline = await launch(member, { slice: "P-KEYS" });
+	check(
+		"a launch card goes out without a count when GitHub does not answer",
+		offline.card.includes("Plan row <code>P-KEYS</code>") && offline.card.includes("GitHub is unavailable"),
+	);
+	check(
+		"a freeze is kept when GitHub does not answer its first count",
+		(await conduct(conductor, freeze)).content[0].text.includes("no merge count yet") && task().freeze.since === today,
+	);
+	rmSync(plan);
+	const planless = await launch(member, { slice: "P-KEYS" });
+	check(
+		"a launch card goes out when the plan file is gone",
+		planless.card.includes("frozen-plan.md") && requestOf(planless.id).state === "pending",
+	);
+	await conduct(conductor, { action: "freeze" });
+	check("a freeze without a date lifts it", task().freeze === undefined && !/plan/iu.test((await launch(member)).card));
+	for (const s of [child, outsider, member, conductor]) await s.fire("session_shutdown");
+	process.env.PATH = savedPath;
+}
+
 heading("member updates and the conductor's silence check");
 {
 	clockSkew = 0;
