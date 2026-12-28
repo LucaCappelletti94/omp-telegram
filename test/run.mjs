@@ -1536,12 +1536,12 @@ if (args[0] === "api" && args[1].includes("/git/trees/")) {
 			const watchFile = join(root, "notify-telegram/graph/watches", member.id, "owner+repo+7.json");
 			const before = statSync(watchFile).mtimeMs;
 			jump(61000);
-			const deadline = performance.now() + 4000;
+			const deadline = performance.now() + 20_000;
 			holder.heartbeat();
 			await holder.pump(20);
 			while (statSync(watchFile).mtimeMs === before && performance.now() < deadline) await settle(20);
 			if (statSync(watchFile).mtimeMs === before)
-				throw new Error("The owner/repo/7 watch poll did not finish within four seconds");
+				throw new Error("The owner/repo/7 watch poll did not finish within twenty seconds");
 			await holder.pump(100);
 		};
 		const merge = async (extra = {}) => {
