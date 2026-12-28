@@ -17390,6 +17390,66 @@ else if (args.startsWith("api graphql")) {
 		setPull("OPEN");
 	}
 
+	const onModel = await invoke({ ...afterFields("on-model"), model: modelFields.model, modelReason: "A rebase." });
+	await tap(onModel.details.id, "l");
+	await waitState(onModel.details.id, "armed");
+	await requester.pump(100);
+	check(
+		"a waiting session keeps the model chosen by the tap and its card names it",
+		requestOf(onModel.details.id).launchModel === modelFields.model &&
+			sessionEdit(onModel.details.id).text.includes("Approved on Qwen4 35B-A3B"),
+	);
+	await tap(onModel.details.id, "d");
+	check(
+		"a second launch tap leaves the waiting session and its model as they are",
+		lastCall("answerCallbackQuery").body.text.includes("already waits") &&
+			requestOf(onModel.details.id).state === "armed" &&
+			requestOf(onModel.details.id).launchModel === modelFields.model,
+	);
+	await invoke({ action: "retract", id: onModel.details.id });
+	setPull("CLOSED");
+	check(
+		"a session proposal refuses a closed pull request",
+		(await invoke(afterFields("after-closed"))).content[0].text.includes("is closed"),
+	);
+	setPull("OPEN", { unreadable: true });
+	check(
+		"a session proposal refuses a pull request GitHub does not answer for",
+		(await invoke(afterFields("after-unreadable"))).content[0].text.includes(`Could not read ${pullUrl}`),
+	);
+	setPull("OPEN");
+	const unfetched = await invoke({
+		...afterFields("unfetched"),
+		worktree: { clone: upstreamClone, base: "origin/main", branch: "unfetched" },
+	});
+	const beforeUnfetched = opened();
+	await tap(unfetched.details.id, "l");
+	await waitState(unfetched.details.id, "armed");
+	const fetchFailures = [
+		["fetch --no-tags", "Could not fetch origin"],
+		["remote", "Could not list the clone's remotes"],
+	];
+	setPull("MERGED");
+	for (const [index, [operation, reason]] of fetchFailures.entries()) {
+		writeFileSync(gitFailureFile, JSON.stringify([operation]));
+		if (index === 0) await poll();
+		else await tap(unfetched.details.id, "l");
+		const deadline = performance.now() + 4000;
+		while (!requestOf(unfetched.details.id).error.includes(reason) && performance.now() < deadline) await settle(30);
+		check(
+			`a session that cannot refresh its base fails instead of starting on an old one (git ${operation})`,
+			requestOf(unfetched.details.id).state === "failed" &&
+				requestOf(unfetched.details.id).error.includes(reason) &&
+				opened() === beforeUnfetched,
+		);
+	}
+	rmSync(gitFailureFile);
+	await tap(unfetched.details.id, "l");
+	await waitState(unfetched.details.id, "done");
+	check(
+		"a session whose base could not be refreshed launches on a retry",
+		requestOf(unfetched.details.id).state === "done" && opened() === beforeUnfetched + 1,
+	);
 	const damaged = await invoke(fields);
 	const valid = requestOf(damaged.details.id);
 	for (const [label, changes] of [
