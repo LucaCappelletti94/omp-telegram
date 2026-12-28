@@ -115,6 +115,16 @@ import {
 } from "./lease.ts";
 import { withFileLock, writeFileAtomic } from "./lock.ts";
 import { addedBranchDependencies, branchDependencies, describeHeldDependencies, gitRepositoryKey } from "./manifest.ts";
+import {
+	branchRow,
+	countMerges,
+	type Freeze,
+	freezeOf,
+	type Merge,
+	namedRow,
+	readMerges,
+	readPlans,
+} from "./merges.ts";
 import { bordaPoints, byPriority, cpuWeight } from "./priority.ts";
 import {
 	type AskOption,
@@ -321,6 +331,8 @@ const SYSTEM_ROOT = process.env.OMP_TELEGRAM_SYSTEM_ROOT ?? "";
 const WEIGHTED_SCOPES_DIR = join(STATE_DIR, "weighted-scopes");
 /** One file per task a conductor watches, and one folder per task that its conductor runs in. */
 const TASKS_DIR = join(STATE_DIR, "tasks");
+/** The merges read for each frozen task, one file per task. */
+const MERGES_DIR = join(STATE_DIR, "merges");
 /** Differs from a record's `boot` exactly when the machine restarted since that record was written. */
 const BOOT_ID = (() => {
 	try {
@@ -1335,6 +1347,8 @@ interface LaunchSpec {
 
 interface LedgerNode extends GraphNode {
 	launch?: LaunchSpec;
+	/** The plan row the session was launched for, or `none`, absent when its launch named neither. */
+	slice?: string;
 }
 
 interface CrashRecord {
@@ -1475,6 +1489,7 @@ interface LaunchRequest extends RequestBase, ModelChoice {
 
 type ActionRequestState =
 	| "pending"
+	| "armed"
 	| "running"
 	| "done"
 	| "failed"
@@ -1485,6 +1500,7 @@ type ActionRequestState =
 	| "expired";
 const ACTION_REQUEST_STATES: readonly ActionRequestState[] = [
 	"pending",
+	"armed",
 	"running",
 	"done",
 	"failed",
@@ -1496,7 +1512,7 @@ const ACTION_REQUEST_STATES: readonly ActionRequestState[] = [
 ];
 
 type RequestState = LaunchRequestState | ActionRequestState | ApprovalState;
-const REQUEST_STATES = new Set<RequestState>([...LAUNCH_REQUEST_STATES, ...ACTION_REQUEST_STATES, "approved", "armed"]);
+const REQUEST_STATES = new Set<RequestState>([...LAUNCH_REQUEST_STATES, ...ACTION_REQUEST_STATES, "approved"]);
 
 const COVERAGE_LEFT_TO_CI = "Coverage is left to CI because the push only moves the base.";
 const COVERAGE_NOT_REQUIRED = "Coverage is left to CI because this repository does not require a local run.";
@@ -1526,6 +1542,10 @@ interface PrRequest extends RequestBase {
 	approvesMerge?: boolean;
 	/** Why the merge of this head would be held, empty when nothing holds it. */
 	dependencyHold?: string;
+	/** The plan row the work is for, or `none`, absent when neither was named. */
+	slice?: string;
+	/** What the card says about the frozen plans of the requester's tasks. */
+	planLines?: string[];
 	state: ActionRequestState;
 	base: string;
 	branch: string;
@@ -1586,6 +1606,14 @@ interface SessionRequest extends RequestBase, ModelChoice {
 	document: boolean;
 	/** The launch created `dir` and the branch of `worktree`, so a failure removes both. */
 	created: boolean;
+	/** The URL of the pull request whose merge the launch waits for, empty when it waits for none. */
+	after: string;
+	/** Whether GitHub reported that pull request merged. */
+	merged: boolean;
+	/** The plan row the work is for, or `none`, absent when neither was named. */
+	slice?: string;
+	/** What the card says about the frozen plans of the requester's tasks. */
+	planLines?: string[];
 }
 
 interface ApprovalRequest extends RequestBase {
@@ -1636,9 +1664,7 @@ function parseApprovalRequest(raw: unknown): ApprovalRequest | null {
 		...base,
 	};
 	if (
-		(!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState) &&
-			request.state !== "approved" &&
-			request.state !== "armed") ||
+		(!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState) && request.state !== "approved") ||
 		request.state === "superseded"
 	)
 		return null;
@@ -1724,11 +1750,13 @@ function parsePushRequest(raw: unknown): PushRequest | null {
 }
 
 function parseSessionRequest(raw: unknown): SessionRequest | null {
-	const request = parseRequestBase(raw);
-	if (request === null) return null;
-	for (const key of ["title", "prompt", "dir", "tmux", "tab"]) if (typeof request[key] !== "string") return null;
+	const base = parseRequestBase(raw);
+	if (base === null) return null;
+	const request: typeof base = { after: "", merged: false, ...base };
+	for (const key of ["title", "prompt", "dir", "tmux", "tab", "after"])
+		if (typeof request[key] !== "string") return null;
 	if (!ACTION_REQUEST_STATES.includes(request.state as ActionRequestState)) return null;
-	if (typeof request.document !== "boolean" || typeof request.created !== "boolean") return null;
+	if (["document", "created", "merged"].some((key) => typeof request[key] !== "boolean")) return null;
 	if (request.worktree !== null) {
 		if (typeof request.worktree !== "object") return null;
 		const worktree = request.worktree as Record<string, unknown>;
@@ -1923,6 +1951,7 @@ function parseNode(raw: unknown): LedgerNode | null {
 		status: n.status as LedgerNode["status"],
 		note: text("note"),
 		pr: typeof n.pr === "string" ? n.pr : undefined,
+		slice: typeof n.slice === "string" ? n.slice : undefined,
 		edges: n.edges.filter(isEdge),
 		createdAt: n.createdAt,
 		updatedAt: n.updatedAt,
@@ -2873,6 +2902,50 @@ async function githubJson<T>(args: string[]): Promise<T> {
 	}
 }
 
+/** The pull requests of an organization merged on one day, given as 2026-01-31. */
+async function searchMerges(org: string, day: string): Promise<Merge[]> {
+	const query =
+		"query($q: String!, $endCursor: String) { search(query: $q, type: ISSUE, first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { url headRefName mergedAt } } } }";
+	const found = await run(
+		"gh",
+		[
+			"api",
+			"graphql",
+			"--paginate",
+			"-f",
+			`query=${query}`,
+			"-f",
+			`q=org:${org} is:pr merged:${day}`,
+			"--jq",
+			".data.search.nodes[]",
+		],
+		ACTION_REQUEST_TIMEOUT_MS,
+	);
+	if (!found.ok) throw new Error(clip(found.stderr, 200));
+	return found.stdout
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => {
+			const pull = JSON.parse(line) as { url: string; headRefName: string; mergedAt: string };
+			return { url: pull.url, branch: pull.headRefName, at: Date.parse(pull.mergedAt) };
+		});
+}
+
+/** How many merges since the freeze of a task were plan work, and how many were not. */
+async function mergeCounts(slug: string, freeze: Freeze, rows: string[]): Promise<string> {
+	mkdirSync(MERGES_DIR, { recursive: true, mode: 0o700 });
+	const merges = await readMerges(join(MERGES_DIR, `${slug}.json`), freeze, Date.now(), (day) =>
+		searchMerges(freeze.org, day),
+	);
+	const recorded = new Map<string, string>();
+	for (const request of allRequests()) {
+		if (request.kind === "pr" && request.url !== "" && request.slice !== undefined)
+			recorded.set(request.url.toLowerCase(), request.slice);
+	}
+	const { plan, other } = countMerges(merges, freeze, rows, recorded);
+	return `${plan} plan ${plan === 1 ? "merge" : "merges"} and ${other} ${other === 1 ? "other" : "others"}`;
+}
+
 async function invalidGithubLabels(repo: string, labels: string[]): Promise<string> {
 	const available = await githubJson<Array<{ name: string }>>([
 		"label",
@@ -3641,6 +3714,16 @@ async function openSessionWindow(
 		],
 		timeout,
 	);
+}
+
+/** Fetches the remote a worktree's base tracks, so the base holds what merged since the proposal. */
+async function fetchWorktreeBase({ clone, base }: SessionWorktree): Promise<string> {
+	const remotes = await run("git", ["-C", clone, "remote"], 10_000);
+	if (!remotes.ok) return `Could not list the clone's remotes. ${remotes.stderr}`;
+	const remote = remotes.stdout.split("\n").find((name) => name !== "" && base.startsWith(`${name}/`));
+	if (remote === undefined) return "";
+	const fetched = await run("git", ["-C", clone, "fetch", "--no-tags", remote], ACTION_REQUEST_TIMEOUT_MS);
+	return fetched.ok ? "" : `Could not fetch ${remote} for the base. ${fetched.stderr}`;
 }
 
 function sessionPromptPath(request: SessionRequest): string {
@@ -11546,7 +11629,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		name: "conductor",
 		label: "Conductor",
 		description:
-			"Coordinate the sessions of a task opened with `/conduct`. A member records its work in the task register before starting it: `action` `register` lists the entries, filtered by `filter` text; `claim` records a claim on a piece of work and `propose` a decision, each with a `title` and a `body`, and the answer lists the open entries first; `close` settles one of your own `entry` ids with `outcome` done or abandoned for a claim, or superseded with the replacing decision's id in `by`. An entry the conductor does not object to within ten minutes stands accepted. `update` tells the conductor in `text` what changed, such as a merged pull request, a changed plan or a blocker. A member of several tasks names one in `task`. The conductor's actions: `accept` a proposed `entry`, or `object` to it with a `reason`, which tells its author to hold off and sends the user a card to uphold or overrule the objection. A member silent past the task's limit reaches the conductor with its transcript lines since its last update, `checked` with that member's session id in `session` starts its silence clock again, and `silence` sets the limit in `hours`, 4 until set. `invite` proposes the live session named in `session`, by its badge emoji or tag, for the task this session conducts, and `reason` tells the user why it belongs. The user answers Join or Skip on a Telegram card, and the answer arrives as an aside written by no one. A session conducting a task, a member and a session the user skipped cannot be invited. `finding` sends the user one card about members named in `sessions`: `kind` is one of overlap, stacked-parent, dead-wait, duplicate, contradiction, lesson or completed, `text` says what you found, and `subject` is a short key such as `overlap:src/lease.ts`. A subject is raised once, and one the user settled is never raised again, so name a new subject when the situation changes. An optional `message` is what you propose to tell the sessions: the card offers to send it, or `tell` sends it at once, as a message from you. A `completed` finding names the one member that finished, and its card carries that member's close buttons.",
+			"Coordinate the sessions of a task opened with `/conduct`. A member records its work in the task register before starting it: `action` `register` lists the entries, filtered by `filter` text; `claim` records a claim on a piece of work and `propose` a decision, each with a `title` and a `body`, and the answer lists the open entries first; `close` settles one of your own `entry` ids with `outcome` done or abandoned for a claim, or superseded with the replacing decision's id in `by`. An entry the conductor does not object to within ten minutes stands accepted. `update` tells the conductor in `text` what changed, such as a merged pull request, a changed plan or a blocker. A member of several tasks names one in `task`. The conductor's actions: `accept` a proposed `entry`, or `object` to it with a `reason`, which tells its author to hold off and sends the user a card to uphold or overrule the objection. A member silent past the task's limit reaches the conductor with its transcript lines since its last update, `checked` with that member's session id in `session` starts its silence clock again, and `silence` sets the limit in `hours`, 4 until set. `freeze` records the scope freeze of the task's plan, with its date in `since`, the GitHub organization whose merges count in `org`, and in `plans` the absolute paths of the files whose tables list the rows, each with `#` and a heading when only that section counts. Launch cards then show the plan row and the merges since, and `freeze` without `since` lifts it. `invite` proposes the live session named in `session`, by its badge emoji or tag, for the task this session conducts, and `reason` tells the user why it belongs. The user answers Join or Skip on a Telegram card, and the answer arrives as an aside written by no one. A session conducting a task, a member and a session the user skipped cannot be invited. `finding` sends the user one card about members named in `sessions`: `kind` is one of overlap, stacked-parent, dead-wait, duplicate, contradiction, lesson or completed, `text` says what you found, and `subject` is a short key such as `overlap:src/lease.ts`. A subject is raised once, and one the user settled is never raised again, so name a new subject when the situation changes. An optional `message` is what you propose to tell the sessions: the card offers to send it, or `tell` sends it at once, as a message from you. A `completed` finding names the one member that finished, and its card carries that member's close buttons.",
 		approval: "read",
 		parameters: z.object({
 			action: z.string(),
@@ -11566,6 +11649,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			outcome: z.string().optional(),
 			by: z.string().optional(),
 			hours: z.number().optional(),
+			since: z.string().optional(),
+			plans: z.array(z.string()).optional(),
+			org: z.string().optional(),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const refuse = (text: string) => ({
@@ -11586,9 +11672,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (typeof p.action === "string" && ["register", "claim", "propose", "close", "update"].includes(p.action)) {
 				return memberAction(p, refuse);
 			}
-			if (!["invite", "finding", "accept", "object", "silence", "checked"].includes(String(p.action))) {
+			if (!["invite", "finding", "accept", "object", "silence", "freeze", "checked"].includes(String(p.action))) {
 				return refuse(
-					"`action` is one of `register`, `claim`, `propose`, `close`, `update`, `invite`, `finding`, `accept`, `object`, `silence` or `checked`.",
+					"`action` is one of `register`, `claim`, `propose`, `close`, `update`, `invite`, `finding`, `accept`, `object`, `silence`, `freeze` or `checked`.",
 				);
 			}
 			const conducted = listTasks(TASKS_DIR).find((task) => task.conductor === sessionId && task.state === "live");
@@ -11608,6 +11694,37 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				}));
 				return {
 					content: [{ type: "text" as const, text: `Members silent for ${hours} hours are now checked on.` }],
+					details: {},
+				};
+			}
+			if (p.action === "freeze") {
+				const words = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+				if (words(p.since) === "") {
+					await updateTask(TASKS_DIR, conducted.slug, ({ freeze: _lifted, ...task }) => ({ task, result: null }));
+					return {
+						content: [{ type: "text" as const, text: `The plan of "${conducted.name}" is no longer frozen.` }],
+						details: {},
+					};
+				}
+				let freeze: Freeze;
+				let rows: string[];
+				try {
+					freeze = freezeOf(words(p.since), Array.isArray(p.plans) ? p.plans.map(words) : [], words(p.org));
+					rows = readPlans(freeze.plans);
+				} catch (error) {
+					return refuse((error as Error).message);
+				}
+				await updateTask(TASKS_DIR, conducted.slug, (task) => ({ task: { ...task, freeze }, result: null }));
+				const counts = await mergeCounts(conducted.slug, freeze, rows).catch(
+					(error) => `no merge count yet, since GitHub did not answer. ${String(error)}`,
+				);
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `The plan of "${conducted.name}" is frozen since ${freeze.since} with ${rows.length} rows, and has ${counts}.`,
+						},
+					],
 					details: {},
 				};
 			}
@@ -13150,6 +13267,36 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
+	/** Launches the sessions waiting for a pull request once it merges, and closes their cards once it cannot. */
+	async function advanceWaitingSession(cfg: Config, request: SessionRequest, fetched: WatchFetch): Promise<void> {
+		if (fetched.data?.state === "OPEN" || (fetched.data === null && !fetched.gone)) return;
+		if (fetched.data?.state !== "MERGED") {
+			const error = `${request.after} ${fetched.gone ? "is gone" : "closed"} without merging.`;
+			await settleActionRequest(
+				cfg,
+				request,
+				"stale",
+				`Nothing launched for the fresh session "${request.title}". ${error}`,
+				{ error },
+			);
+			return;
+		}
+		if (request.state === "pending") {
+			const merged = await changeRequest(request, { merged: true });
+			if (merged !== null) await redrawRequestCard(cfg, merged);
+			return;
+		}
+		const running = await changeRequest(request, {
+			state: "running",
+			stateAt: Date.now(),
+			launchPid: process.pid,
+			merged: true,
+		});
+		if (running === null) return;
+		await redrawRequestCard(cfg, running);
+		await runSessionRequest(cfg, running);
+	}
+
 	/** Fetches watched pull requests and sends each new event once. */
 	async function pollWatches(): Promise<void> {
 		if (watchPollInFlight) return;
@@ -13177,7 +13324,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					watches.push({ session, entry, watch });
 				}
 			}
-			if (watches.length === 0) {
+			const waiting: { key: string; request: SessionRequest }[] = [];
+			for (const request of allRequests()) {
+				if (request.kind !== "session" || request.merged || !["pending", "armed"].includes(request.state)) continue;
+				const target = prWatchKeyOf(request.after);
+				if (target === null) continue;
+				const pr = { ...target, base: null };
+				const key = keyOf(pr);
+				if (!unique.has(key)) unique.set(key, pr);
+				waiting.push({ key, request });
+			}
+			if (unique.size === 0) {
 				sweepWatches();
 				return;
 			}
@@ -13215,6 +13372,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// The query can outlast a lock handover or a change to a watch, so only the holder writes, and only over
 			// the state it read before the query.
 			if (!ownsLock()) return;
+			const cfg = config;
+			if (cfg !== null)
+				detach(async () => {
+					// One at a time, since concurrent fetches in one clone fail on each other's ref locks.
+					for (const { key, request } of waiting) {
+						const got = byKey.get(key);
+						if (got !== undefined) await advanceWaitingSession(cfg, request, got);
+					}
+				}, "session launch after a merge");
 			let order = 0;
 			for (const { session, entry, watch } of watches) {
 				const current = prWatchOf(readJsonFile(join(WATCH_DIR, session, entry)));
@@ -13837,7 +14003,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		delete process.env[SESSION_REQUEST_ENV];
 		if (card !== undefined) {
 			const request = readRequest(card);
-			return request?.kind === "session" ? { requester: request.requester, how: "a launch" } : null;
+			if (request?.kind !== "session") return null;
+			const { slice } = request;
+			if (slice !== undefined)
+				saveOwnNode(ctx, (node) => {
+					node.slice = slice;
+				});
+			return { requester: request.requester, how: "a launch" };
 		}
 		if (id === undefined || !isStateToken(id)) return null;
 		const file = join(LAUNCHES_DIR, `${id}.json`);
@@ -13913,6 +14085,34 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
+	/**
+	 * What a card says about the frozen plans of this session's tasks, the row the work is for and, on a launch, the
+	 * merges so far. A plan or GitHub that does not answer is named on the card, which goes out all the same.
+	 */
+	async function planLines(slice: string | undefined, branch: string, counted: boolean): Promise<string[]> {
+		const lines: string[] = [];
+		for (const task of listTasks(TASKS_DIR)) {
+			const { freeze } = task;
+			if (freeze === undefined) continue;
+			if (task.conductor !== sessionId && !task.members.some((member) => member.session === sessionId)) continue;
+			try {
+				const rows = readPlans(freeze.plans);
+				const row = slice === undefined ? branchRow(branch, rows) : namedRow(slice, rows);
+				if (row !== null) lines.push(`Plan row \`${row}\``);
+				else if (slice === undefined) lines.push("⚠️ **Off-plan.** No plan row was named.");
+				else if (slice === "none") lines.push("⚠️ **Off-plan**");
+				else lines.push(`⚠️ **Off-plan.** \`${clip(slice, 60)}\` is no row of the frozen plan.`);
+				if (counted)
+					lines.push(
+						`Since the freeze of ${freeze.since}, ${task.name} has ${await mergeCounts(task.slug, freeze, rows)}.`,
+					);
+			} catch (error) {
+				lines.push(`The frozen plan of ${task.name} could not be checked. ${(error as Error).message}`);
+			}
+		}
+		return lines;
+	}
+
 	/** A request's age for a listing, as minutes, hours or days. */
 	function requestAge(at: number): string {
 		const min = Math.floor(Math.max(0, Date.now() - at) / 60_000);
@@ -13953,6 +14153,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					]
 				: []),
 			...(request.mergeWhenGreen && request.dependencyHold ? [request.dependencyHold] : []),
+			...(request.planLines ?? []),
 			`[Open the prepared creation page](${prepared.url})`,
 			...(prepared.pasteBody ? ["The creation page omits the body. Paste the supplied body."] : []),
 			...(request.coverageLeftToCi ? [COVERAGE_LEFT_TO_CI] : []),
@@ -14284,8 +14485,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		action: string,
 	): Promise<void> {
 		let toast: string;
+		const launches = action === "l" || (action === "d" && request.kind === "session" && request.model !== null);
 		if (request.state === "running") toast = "That request is already running.";
-		else if (request.state !== "pending" && request.state !== "failed") toast = `That request is ${request.state}.`;
+		else if (request.state === "armed" && action !== "c") toast = "That session already waits for its pull request.";
+		else if (!["pending", "armed", "failed"].includes(request.state)) toast = `That request is ${request.state}.`;
 		else if (action === "m" && request.kind === "pr" && request.approvesMerge && request.state === "pending") {
 			const switched = await changeRequest(request, { mergeWhenGreen: !request.mergeWhenGreen });
 			if (switched === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
@@ -14308,7 +14511,18 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					: request.kind === "push"
 						? "Not pushing."
 						: "Not opening the PR.";
-		} else if (action === "l" || (action === "d" && request.kind === "session" && request.model !== null)) {
+		} else if (launches && request.kind === "session" && request.after !== "" && !request.merged) {
+			const armed = await changeRequest(request, {
+				state: "armed",
+				stateAt: Date.now(),
+				launchModel: action === "l" && request.model !== null ? request.model.selector : "",
+			});
+			if (armed === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
+			else {
+				detach(() => redrawRequestCard(cfg, armed), "session card");
+				toast = "The session opens when the pull request merges.";
+			}
+		} else if (launches) {
 			const running = await changeRequest(request, {
 				state: "running",
 				stateAt: Date.now(),
@@ -14352,9 +14566,18 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				? `Opened in tmux \`${request.tab}\`${launched ? ` on ${launched}` : ""}.`
 				: request.state === "failed"
 					? `Failed. ${clip(request.error, 400)}`
-					: `State \`${request.state}\`.`;
+					: request.state === "stale"
+						? `Nothing launched. ${request.error}`
+						: request.state === "armed"
+							? `Approved${launched ? ` on ${launched}` : ""}. The session opens when ${request.after} merges.`
+							: request.state === "pending" && request.merged
+								? `${request.after} has merged, so Launch opens the session at once.`
+								: request.state === "pending" && request.after !== ""
+									? `Launch approves the session now, and it opens when ${request.after} merges.`
+									: `State \`${request.state}\`.`;
 		const proposed = request.model === null ? "" : `\nProposed model ${request.model.name}. ${request.model.reason}`;
-		return `🧭 **Fresh session proposal**\n${request.title}\n${location}${proposed}\n${state}\n\n${prompt}`;
+		const plan = (request.planLines ?? []).map((line) => `\n${line}`).join("");
+		return `🧭 **Fresh session proposal**\n${request.title}\n${location}${plan}${proposed}\n${state}\n\n${prompt}`;
 	}
 
 	async function runSessionRequest(cfg: Config, running: SessionRequest): Promise<void> {
@@ -14364,6 +14587,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		try {
 			const unreachable = await probeModelServer(request);
 			if (unreachable) throw new Error(unreachable);
+			if (request.after !== "" && request.worktree !== null) {
+				const unfetched = await fetchWorktreeBase(request.worktree);
+				if (unfetched) throw new Error(unfetched);
+			}
 			const refusal = await validateSessionDestination(request);
 			if (refusal) throw new Error(refusal);
 			const { worktree } = request;
@@ -14775,6 +15002,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							{ text: `Launch on ${proposed.defaultName}`, callback_data: `u:${request.id}:d`, ...closed },
 						];
 			const notYet: InlineButton = { text: "Not yet", callback_data: `u:${request.id}:c`, ...closed };
+			if (request.state === "armed") return [[{ text: "Not yet", callback_data: `u:${request.id}:c` }]];
 			if (proposed !== null) return [launches, [notYet]];
 			const row = [...launches, notYet];
 			if (request.kind !== "pr" || !request.approvesMerge || request.state !== "pending") return [row];
@@ -15204,10 +15432,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 								if (claimed !== null) await runPushRequest(cfg, claimed, true);
 							}
 						}, "proposal recovery");
-					} else if (
-						(request.state === "pending" || request.state === "failed") &&
-						now - request.at > REQUEST_EXPIRY_MS
-					) {
+					} else if (["pending", "armed", "failed"].includes(request.state) && now - request.at > REQUEST_EXPIRY_MS) {
 						detach(
 							() =>
 								settleActionRequest(
@@ -17305,7 +17530,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	registerTool({
 		name: "notify_session",
 		label: "Fresh Session Proposal",
-		description: `Propose a fresh omp session through a Telegram Launch or Not yet card. \`action\` defaults to \`propose\`, or use \`retract\` with the returned \`id\`. Propose requires a short \`title\` naming the tab and card, the complete first-message \`prompt\`, and exactly one of \`dir\` (an existing directory) or \`worktree\` with \`clone\` (a local git repository), \`base\` (a commit ref) and \`branch\` (a new branch). Worktrees open under ~/github/<clone basename>.worktrees/<branch with slashes replaced by hyphens>. Long prompts arrive as Markdown documents before the card. Launch rechecks the destination, creates the worktree when requested, and opens omp in the requester's tmux session with the prompt in a private excluded file. Refuses missing fields, invalid destinations or refs, existing branches or target paths, oversized card headers, unavailable Telegram, and replacement of a running proposal. Correct the input or wait for the running result before retrying. Only the requester can retract a pending or failed proposal. Proposals expire after seven days. ${MODEL_PROPOSAL}`,
+		description: `Propose a fresh omp session through a Telegram Launch or Not yet card. \`action\` defaults to \`propose\`, or use \`retract\` with the returned \`id\`. Propose requires a short \`title\` naming the tab and card, the complete first-message \`prompt\`, and exactly one of \`dir\` (an existing directory) or \`worktree\` with \`clone\` (a local git repository), \`base\` (a commit ref) and \`branch\` (a new branch). Worktrees open under ~/github/<clone basename>.worktrees/<branch with slashes replaced by hyphens>. \`after\` names an open pull request by URL. Launch then approves the session at once, and it opens when that pull request merges, with the remote of a base such as \`origin/main\` fetched first. If the pull request closes unmerged, nothing launches and the card says so. Long prompts arrive as Markdown documents before the card. Launch rechecks the destination, creates the worktree when requested, and opens omp in the requester's tmux session with the prompt in a private excluded file. Refuses missing fields, invalid destinations or refs, existing branches or target paths, oversized card headers, unavailable Telegram, and replacement of a running proposal. Correct the input or wait for the running result before retrying. Only the requester can retract a pending or failed proposal. Proposals expire after seven days. Under a task whose plan is frozen, name in \`slice\` the plan row the work is for, or \`none\`. The card shows that row or says off-plan, with the merges since the freeze, and the launched session's PRs take the row. ${MODEL_PROPOSAL}`,
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -17315,6 +17540,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			prompt: z.string().optional(),
 			dir: z.string().optional(),
 			worktree: z.object({ clone: z.string(), base: z.string(), branch: z.string() }).optional(),
+			after: z.string().optional(),
+			slice: z.string().optional(),
 			model: z.string().optional(),
 			modelReason: z.string().optional(),
 		}),
@@ -17326,6 +17553,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				prompt?: string;
 				dir?: string;
 				worktree?: { clone: string; base: string; branch: string };
+				after?: string;
+				slice?: string;
 				model?: string;
 				modelReason?: string;
 			};
@@ -17340,8 +17569,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (request === null || request.kind !== "session") return fail("Pass the id of a recorded session proposal.");
 				if (request.requester !== sessionId)
 					return fail("Only the requesting session can retract this proposal. Ask that session to retract it.");
-				if (request.state !== "pending" && request.state !== "failed")
-					return fail(`This proposal is ${request.state}. Only pending or failed proposals can retract.`);
+				if (!["pending", "armed", "failed"].includes(request.state))
+					return fail(`This proposal is ${request.state}. Only pending, waiting or failed proposals can retract.`);
 				const retracted = await changeRequest(request, { state: "retracted", stateAt: Date.now() });
 				if (retracted === null)
 					return fail("The proposal changed while retracting. Read its current card before retrying.");
@@ -17367,6 +17596,30 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					: join(homedir(), "github", `${basename(worktree.clone)}.worktrees`, worktree.branch.replaceAll("/", "-"));
 			const refusal = await validateSessionDestination({ dir: directory, worktree });
 			if (refusal) return fail(refusal);
+			const after = input.after?.trim() ?? "";
+			if (input.after !== undefined) {
+				const target = prWatchKeyOf(after);
+				if (target === null) return fail("Pass the GitHub URL of a pull request in after.");
+				try {
+					const pull = await githubJson<{ state: string }>([
+						"pr",
+						"view",
+						String(target.number),
+						"--repo",
+						`${target.owner}/${target.name}`,
+						"--json",
+						"state",
+					]);
+					if (pull.state !== "OPEN")
+						return fail(
+							pull.state === "MERGED"
+								? `${after} has already merged. Propose the session without after.`
+								: `${after} is closed. Name an open pull request in after.`,
+						);
+				} catch (error) {
+					return fail(`Could not read ${after}. ${String(error)}`);
+				}
+			}
 			const proposal = proposeModel(ctx, input.model, input.modelReason);
 			if (!proposal.ok) return fail(proposal.error);
 			const matching = () =>
@@ -17374,9 +17627,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					(request): request is SessionRequest =>
 						request.kind === "session" && request.requester === sessionId && request.dir === directory,
 				);
+			const slice = input.slice?.trim() || undefined;
+			const plan = await planLines(slice, worktree?.branch ?? "", true);
 			const now = Date.now();
 			const request: SessionRequest = {
 				kind: "session",
+				slice,
+				planLines: plan,
 				id: randomUUID(),
 				requester: sessionId,
 				owner: "",
@@ -17389,6 +17646,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				tab: "",
 				document: false,
 				created: false,
+				after,
+				merged: false,
 				model: proposal.model,
 				launchModel: "",
 				state: "pending",
@@ -17414,7 +17673,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const previous = matching();
 				if (previous.some((entry) => entry.state === "running")) return null;
 				writePrivateJson(REQUESTS_DIR, `${request.id}.json`, request);
-				const replaced = previous.filter((entry) => entry.state === "pending" || entry.state === "failed");
+				const replaced = previous.filter((entry) => ["pending", "armed", "failed"].includes(entry.state));
 				for (const entry of replaced)
 					writePrivateJson(REQUESTS_DIR, `${entry.id}.json`, { ...entry, state: "superseded", stateAt: now });
 				return replaced;
@@ -17464,7 +17723,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				content: [
 					{
 						type: "text",
-						text: `Nothing opened yet. Session proposal ${request.id} awaits Launch or Not yet on Telegram.`,
+						text: [
+							`Nothing opened yet. Session proposal ${request.id} awaits Launch or Not yet on Telegram.`,
+							...plan,
+						].join("\n"),
 					},
 				],
 				details: { id: request.id, state: "pending", card: sent.message_id },
@@ -17610,7 +17872,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		name: "notify_pr",
 		label: "PR Proposal",
 		description:
-			"Propose one GitHub pull request through a Telegram card, without opening it until the user taps Open the PR. `action` is `propose` by default, or `retract` with the returned `id`. Propose requires `repo` as owner/name for the destination repository, `base` as its target branch, `head` as a pushed branch or owner:branch from a fork, `title`, the complete vetted `body`, and `labels` as an array, which may be empty. The card names the remote commit, repository templates and labels, marks shared repositories, and provides a prepared creation URL and copyable body. `mergeWhenGreen` defaults to true on the user's own repositories, where Open the PR also approves the merge of the proposed commit once it is green, and the card has a button to turn that off. On a shared repository it defaults to false, and true files a merge request that needs its own tap. Bodies that exceed Telegram's message limit arrive as a Markdown document before the card. Prepared URLs over 6000 characters omit the body and require pasting it. Refuses repositories or heads GitHub cannot read, a head without a `coverage_check` result where the repository reports coverage and is listed under `github.coverageRequired`, unless `notify_push` proposed that commit as only moving the base or a Cargo repository's diff changes no `.rs` file, an already-open PR from the head, unavailable labels, a running proposal for the same requester/repository/head, and a header too large for Telegram. Correct those inputs and propose again. A new proposal supersedes this requester's pending or failed proposal for the same repository and head. Only the requester can retract a pending or failed card. After the tap the poller rechecks the head, opens the stored text without a checkout, reports the result and watches the PR for the requester. A moved head requires a new proposal. Failed cards offer retry. Cards expire after seven days. Follow the user's repository-opening rules before proposing, especially for shared repositories.",
+			"Propose one GitHub pull request through a Telegram card, without opening it until the user taps Open the PR. `action` is `propose` by default, or `retract` with the returned `id`. Propose requires `repo` as owner/name for the destination repository, `base` as its target branch, `head` as a pushed branch or owner:branch from a fork, `title`, the complete vetted `body`, and `labels` as an array, which may be empty. The card names the remote commit, repository templates and labels, marks shared repositories, and provides a prepared creation URL and copyable body. `mergeWhenGreen` defaults to true on the user's own repositories, where Open the PR also approves the merge of the proposed commit once it is green, and the card has a button to turn that off. On a shared repository it defaults to false, and true files a merge request that needs its own tap. Bodies that exceed Telegram's message limit arrive as a Markdown document before the card. Prepared URLs over 6000 characters omit the body and require pasting it. Refuses repositories or heads GitHub cannot read, a head without a `coverage_check` result where the repository reports coverage and is listed under `github.coverageRequired`, unless `notify_push` proposed that commit as only moving the base or a Cargo repository's diff changes no `.rs` file, an already-open PR from the head, unavailable labels, a running proposal for the same requester/repository/head, and a header too large for Telegram. Correct those inputs and propose again. Under a task whose plan is frozen, `slice` names the plan row the PR is for, or `none`. Without it the PR takes the row its session was launched for, else the one its branch is named after, and the card shows the row or says off-plan. A new proposal supersedes this requester's pending or failed proposal for the same repository and head. Only the requester can retract a pending or failed card. After the tap the poller rechecks the head, opens the stored text without a checkout, reports the result and watches the PR for the requester. A moved head requires a new proposal. Failed cards offer retry. Cards expire after seven days. Follow the user's repository-opening rules before proposing, especially for shared repositories.",
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -17622,6 +17884,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			body: z.string().optional(),
 			labels: z.array(z.string()).optional(),
 			mergeWhenGreen: z.boolean().optional(),
+			slice: z.string().optional(),
 			id: z.string().optional(),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -17733,9 +17996,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const dependencyHold = mergeWhenGreen
 					? (await dependencyHoldOf(repo, base, { repo: await prHeadRepository(repo, branch), ref: branch, sha })).hold
 					: "";
+				const slice = text("slice") || readNode(sessionId)?.slice;
+				const plan = await planLines(slice, branch, false);
 				const now = Date.now();
 				request = {
 					kind: "pr",
+					slice,
+					planLines: plan,
 					coverageApplicable,
 					coverageLeftToCi,
 					coverageNotRequired,
@@ -17839,7 +18106,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				content: [
 					{
 						type: "text",
-						text: `Nothing opened yet. PR proposal ${request.id} awaits Open the PR or Not yet on Telegram.${request.dependencyHold ? `\n${request.dependencyHold}` : ""}`,
+						text: `Nothing opened yet. PR proposal ${request.id} awaits Open the PR or Not yet on Telegram.${request.dependencyHold ? `\n${request.dependencyHold}` : ""}${(request.planLines as string[]).map((line) => `\n${line}`).join("")}`,
 					},
 				],
 				details: { id: request.id, state: "pending", card: sent.message_id },

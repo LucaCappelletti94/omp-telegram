@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { withFileLock, writeFileAtomic } from "./lock.ts";
+import { type Freeze, parseFreeze } from "./merges.ts";
 
 /** One overall task and the omp session that conducts it, kept in `tasks/<slug>.json`. */
 export interface Task {
@@ -36,6 +37,8 @@ export interface Task {
 	deadWaits: string[];
 	/** The members already led about as looking finished, each as `session state`, so each state leads once. */
 	finished: string[];
+	/** The scope freeze its plan is under, absent for none. */
+	freeze?: Freeze;
 }
 
 export interface Overlap {
@@ -195,6 +198,7 @@ function parseTask(raw: unknown, slug: string): Task | null {
 				typeof e.reason === "string",
 		)
 		.map((e) => ({ ...e, upheld: e.upheld === true }));
+	const freeze = parseFreeze(t.freeze);
 	return {
 		name: t.name,
 		slug,
@@ -216,6 +220,7 @@ function parseTask(raw: unknown, slug: string): Task | null {
 		),
 		deadWaits: (Array.isArray(t.deadWaits) ? t.deadWaits : []).filter((key): key is string => typeof key === "string"),
 		finished: (Array.isArray(t.finished) ? t.finished : []).filter((key): key is string => typeof key === "string"),
+		...(freeze === undefined ? {} : { freeze }),
 	};
 }
 

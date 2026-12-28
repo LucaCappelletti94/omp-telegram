@@ -17307,6 +17307,236 @@ process.exit(result.status ?? 1);
 	writeFileSync(unpairedPath, pairedConfig);
 	await unpaired.fire("session_shutdown");
 
+	const pullFile = join(root, "fresh-pull.json");
+	const pullUrl = "https://github.com/owner/repo/pull/31";
+	writeFileSync(
+		join(sessionBin, "gh"),
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2).join(" ");
+const pull = JSON.parse(fs.readFileSync(${JSON.stringify(pullFile)}, "utf8"));
+if (pull.unreadable) process.exit(1);
+if (args.startsWith("pr view")) console.log(JSON.stringify({ state: pull.state }));
+else if (args.startsWith("api graphql")) {
+ const aliases = [...args.matchAll(/(w\\d+): repository/g)].map((match) => match[1]);
+ console.log(JSON.stringify({
+  data: Object.fromEntries(aliases.map((alias) => [alias, { pullRequest: pull.gone ? null : pull }])),
+  errors: pull.gone ? aliases.map((alias) => ({ type: "NOT_FOUND", path: [alias], message: "No pull request" })) : [],
+ }));
+} else process.exit(1);
+`,
+		{ mode: 0o755 },
+	);
+	const setPull = (state, extra = {}) =>
+		writeFileSync(
+			pullFile,
+			JSON.stringify({
+				number: 31,
+				state,
+				isDraft: false,
+				headRefOid: "a".repeat(40),
+				baseRefName: "main",
+				baseRefOid: "b".repeat(40),
+				mergeable: "MERGEABLE",
+				reviews: { nodes: [] },
+				comments: { nodes: [] },
+				statusCheckRollup: null,
+				...extra,
+			}),
+		);
+	const afterFields = (branch) => ({
+		...worktreeFields,
+		after: pullUrl,
+		worktree: { ...worktreeFields.worktree, branch },
+	});
+	const poll = async () => {
+		jump(61000);
+		requester.heartbeat();
+		await requester.pump(400);
+	};
+	const sessionButtons = (requestId) =>
+		(sessionEdit(requestId) ?? cardOf(requestId)).reply_markup.inline_keyboard.flat().map((button) => button.text);
+	setPull("OPEN");
+	const opened = () => windowLines().length;
+	const waiting = await invoke(afterFields("after-merge"));
+	const waitingId = waiting.details.id;
+	check(
+		"a session card can name the pull request it waits for",
+		cardOf(waitingId).text.includes(pullUrl) && requestOf(waitingId).state === "pending",
+	);
+	const beforeMerge = opened();
+	await tap(waitingId, "l");
+	await waitState(waitingId, "armed");
+	await poll();
+	check(
+		"a tapped session waits while its pull request is open",
+		requestOf(waitingId).state === "armed" &&
+			opened() === beforeMerge &&
+			sessionButtons(waitingId).join() === "Not yet" &&
+			sessionEdit(waitingId).text.includes("opens when"),
+	);
+	setPull("OPEN", { unreadable: true });
+	await poll();
+	check("an unreadable pull request keeps the session waiting", requestOf(waitingId).state === "armed");
+	check(
+		"waiting for a pull request adds no watch for the requester",
+		!existsSync(join(root, "notify-telegram/graph/watches", requester.id, "owner+repo+31.json")),
+	);
+	setPull("OPEN");
+	const upstreamClone = join(sessionRoot, "upstream-clone");
+	execFileSync("git", ["clone", "-q", clone, upstreamClone]);
+	const fetching = await invoke({
+		...afterFields("after-fetch"),
+		worktree: { clone: upstreamClone, base: "origin/main", branch: "after-fetch" },
+	});
+	await tap(fetching.details.id, "l");
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Merged");
+	setPull("MERGED");
+	await poll();
+	await waitState(waitingId, "done");
+	await waitState(fetching.details.id, "done");
+	check(
+		"the session launches when its pull request merges",
+		requestOf(waitingId).state === "done" &&
+			existsSync(join(sessionRoot, "github/clone.worktrees/after-merge")) &&
+			opened() === beforeMerge + 2,
+	);
+	check(
+		"a session that waited starts from a base holding the merge",
+		execFileSync("git", ["-C", upstreamClone, "rev-parse", "after-fetch"], { encoding: "utf8" }).trim() ===
+			git("rev-parse", "main"),
+	);
+	await poll();
+	check("a launched session does not launch again", opened() === beforeMerge + 2);
+	check(
+		"a session proposal refuses a pull request that is not open",
+		(await invoke(afterFields("after-merged"))).content[0].text.includes("merged") &&
+			(await invoke({ ...afterFields("after-nothing"), after: "owner/repo#31" })).isError === true,
+	);
+	setPull("OPEN");
+	const early = await invoke(afterFields("merged-first"));
+	setPull("MERGED");
+	await poll();
+	check(
+		"a card whose pull request merges before the tap still needs the tap and says so",
+		requestOf(early.details.id).state === "pending" && sessionEdit(early.details.id).text.includes("has merged"),
+	);
+	writeFileSync(failureFile, "");
+	await tap(early.details.id, "l");
+	await waitState(early.details.id, "failed");
+	rmSync(failureFile);
+	await tap(early.details.id, "l");
+	await waitState(early.details.id, "done");
+	check("a tap after the merge launches at once and can be retried", requestOf(early.details.id).state === "done");
+	const beforeClosed = opened();
+	for (const [label, pull, tapped] of [
+		["closes unmerged after the tap", ["CLOSED"], true],
+		["closes unmerged before the tap", ["CLOSED"], false],
+		["disappears", ["OPEN", { gone: true }], true],
+	]) {
+		setPull("OPEN");
+		const closed = await invoke(afterFields("closed"));
+		if (tapped) {
+			await tap(closed.details.id, "l");
+			await waitState(closed.details.id, "armed");
+		}
+		setPull(...pull);
+		await poll();
+		await waitState(closed.details.id, "stale");
+		await requester.pump(100);
+		check(
+			`a session whose pull request ${label} never launches and its card says so`,
+			requestOf(closed.details.id).state === "stale" &&
+				sessionEdit(closed.details.id).text.includes("Nothing launched") &&
+				requester.customs.some((entry) => String(entry.message.content).includes("without merging")) &&
+				opened() === beforeClosed,
+		);
+	}
+	setPull("OPEN");
+	for (const outcome of ["declined", "retracted", "superseded", "expired"]) {
+		const cancelled = await invoke(afterFields("cancelled"));
+		await tap(cancelled.details.id, "l");
+		await waitState(cancelled.details.id, "armed");
+		if (outcome === "declined") await tap(cancelled.details.id, "c");
+		if (outcome === "retracted") await invoke({ action: "retract", id: cancelled.details.id });
+		if (outcome === "superseded") {
+			const replacement = await invoke(afterFields("cancelled"));
+			await invoke({ action: "retract", id: replacement.details.id });
+		}
+		if (outcome === "expired") {
+			store({ ...requestOf(cancelled.details.id), at: Date.now() - 8 * 86400000 });
+			requester.heartbeat();
+		}
+		await waitState(cancelled.details.id, outcome);
+		setPull("MERGED");
+		await poll();
+		check(
+			`a waiting session that is ${outcome} does not launch on the merge`,
+			requestOf(cancelled.details.id).state === outcome && opened() === beforeClosed,
+		);
+		setPull("OPEN");
+	}
+
+	const onModel = await invoke({ ...afterFields("on-model"), model: modelFields.model, modelReason: "A rebase." });
+	await tap(onModel.details.id, "l");
+	await waitState(onModel.details.id, "armed");
+	await requester.pump(100);
+	check(
+		"a waiting session keeps the model chosen by the tap and its card names it",
+		requestOf(onModel.details.id).launchModel === modelFields.model &&
+			sessionEdit(onModel.details.id).text.includes("Approved on Qwen4 35B-A3B"),
+	);
+	await tap(onModel.details.id, "d");
+	check(
+		"a second launch tap leaves the waiting session and its model as they are",
+		lastCall("answerCallbackQuery").body.text.includes("already waits") &&
+			requestOf(onModel.details.id).state === "armed" &&
+			requestOf(onModel.details.id).launchModel === modelFields.model,
+	);
+	await invoke({ action: "retract", id: onModel.details.id });
+	setPull("CLOSED");
+	check(
+		"a session proposal refuses a closed pull request",
+		(await invoke(afterFields("after-closed"))).content[0].text.includes("is closed"),
+	);
+	setPull("OPEN", { unreadable: true });
+	check(
+		"a session proposal refuses a pull request GitHub does not answer for",
+		(await invoke(afterFields("after-unreadable"))).content[0].text.includes(`Could not read ${pullUrl}`),
+	);
+	setPull("OPEN");
+	const unfetched = await invoke({
+		...afterFields("unfetched"),
+		worktree: { clone: upstreamClone, base: "origin/main", branch: "unfetched" },
+	});
+	const beforeUnfetched = opened();
+	await tap(unfetched.details.id, "l");
+	await waitState(unfetched.details.id, "armed");
+	const fetchFailures = [
+		["fetch --no-tags", "Could not fetch origin"],
+		["remote", "Could not list the clone's remotes"],
+	];
+	setPull("MERGED");
+	for (const [index, [operation, reason]] of fetchFailures.entries()) {
+		writeFileSync(gitFailureFile, JSON.stringify([operation]));
+		if (index === 0) await poll();
+		else await tap(unfetched.details.id, "l");
+		const deadline = performance.now() + 4000;
+		while (!requestOf(unfetched.details.id).error.includes(reason) && performance.now() < deadline) await settle(30);
+		check(
+			`a session that cannot refresh its base fails instead of starting on an old one (git ${operation})`,
+			requestOf(unfetched.details.id).state === "failed" &&
+				requestOf(unfetched.details.id).error.includes(reason) &&
+				opened() === beforeUnfetched,
+		);
+	}
+	rmSync(gitFailureFile);
+	await tap(unfetched.details.id, "l");
+	await waitState(unfetched.details.id, "done");
+	check(
+		"a session whose base could not be refreshed launches on a retry",
+		requestOf(unfetched.details.id).state === "done" && opened() === beforeUnfetched + 1,
+	);
 	const damaged = await invoke(fields);
 	const valid = requestOf(damaged.details.id);
 	for (const [label, changes] of [
@@ -32417,6 +32647,202 @@ heading("conductor verdicts on the register");
 			.slice(beforeDeparted)
 			.some((c) => c.body.reply_markup?.inline_keyboard.flat().some((b) => b.callback_data === `r:${ids.author}`)),
 	);
+}
+
+heading("merge counts of a frozen plan");
+{
+	clockSkew = 0;
+	writeConfig();
+	const stateDir = join(root, "notify-telegram");
+	rmSync(join(stateDir, "poller.lock"), { force: true });
+	const tasksDir = join(stateDir, "tasks");
+	rmSync(tasksDir, { recursive: true, force: true });
+	mkdirSync(tasksDir, { recursive: true });
+	const ids = Object.fromEntries(
+		["conductor", "member", "outsider", "child"].map((name, i) => [
+			name,
+			`0d0e0c00-0000-7000-8000-00000000000${i + 1}`,
+		]),
+	);
+	const today = new Date().toISOString().slice(0, 10);
+	const pull = (number, branch) => ({
+		url: `https://github.com/acme/widget/pull/${number}`,
+		headRefName: branch,
+		mergedAt: `${today}T00:00:00Z`,
+	});
+	const mergedFile = join(root, "frozen-merged.json");
+	writeFileSync(
+		mergedFile,
+		JSON.stringify([pull(1, "plan/p-keys"), pull(2, "plan/p-keys-parity"), pull(3, "fix/typo"), pull(4, "fix/odd")]),
+	);
+	const bin = join(root, "frozen-bin");
+	mkdirSync(bin);
+	writeFileSync(
+		join(bin, "gh"),
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2), line = args.join(" ");
+const send = value => console.log(JSON.stringify(value));
+if (args[1] === "graphql") {
+ if (!fs.existsSync(${JSON.stringify(mergedFile)})) { console.error("GitHub is unavailable"); process.exit(1); }
+ if (line.includes("org:acme is:pr merged:${today}")) for (const pull of JSON.parse(fs.readFileSync(${JSON.stringify(mergedFile)}, "utf8"))) send(pull);
+} else if (args[1] === "user") console.log("acme");
+else if (line.includes("/branches/")) send({ commit: { sha: "a".repeat(40) } });
+else if (line.includes("/contents")) send([]);
+else if (args[0] === "api") send({ fork: false, default_branch: "main" });
+else send([]);
+`,
+		{ mode: 0o755 },
+	);
+	const savedPath = process.env.PATH;
+	process.env.PATH = `${bin}:${savedPath}`;
+	const plan = join(root, "frozen-plan.md");
+	writeFileSync(plan, "## Rows\n| `P-KEYS` | widget |\n| `P-DONE` | widget |\n## Later\n| `P-PARKED` | widget |\n");
+	const taskFile = join(tasksDir, "api.json");
+	writeFileSync(
+		taskFile,
+		JSON.stringify({
+			name: "API",
+			slug: "api",
+			brief: "b",
+			conductor: ids.conductor,
+			state: "live",
+			launchedAt: 0,
+			members: [{ session: ids.member, joinedAt: Date.now() }],
+			candidates: [],
+			led: [],
+			closing: false,
+			findings: [],
+			register: [],
+		}),
+	);
+	const task = () => JSON.parse(readFileSync(taskFile, "utf8"));
+	const conductor = spawn(ids.conductor, join(tasksDir, "api"));
+	await conductor.fire("session_start");
+	const member = spawn(ids.member, "/home/dev/work/member");
+	await member.fire("session_start");
+	const outsider = spawn(ids.outsider, "/home/dev/work/outsider");
+	await outsider.fire("session_start");
+	const conduct = (s, params) => s.tools.get("conductor").execute("s", params, undefined, undefined, s.ctx);
+	const requestsDir = join(stateDir, "graph/requests");
+	const requestOf = (id) => JSON.parse(readFileSync(join(requestsDir, `${id}.json`), "utf8"));
+	const cardOf = (id) =>
+		called("sendMessage").find((call) => JSON.stringify(call.body.reply_markup ?? "").includes(`u:${id}:`))?.body.text;
+	const launch = async (s, fields = {}) => {
+		const dir = mkdtempSync(join(root, "frozen-dir-"));
+		const answer = await s.tools
+			.get("notify_session")
+			.execute("s", { dir, title: "Work", prompt: "Do it.", ...fields }, undefined, undefined, s.ctx);
+		return { id: answer.details.id, text: answer.content[0].text, card: cardOf(answer.details.id) };
+	};
+	let heads = 0;
+	const propose = async (s, fields = {}) => {
+		const answer = await s.tools
+			.get("notify_pr")
+			.execute(
+				"s",
+				{ repo: "acme/widget", base: "main", head: `side-${heads++}`, title: "T", body: "B", labels: [], ...fields },
+				undefined,
+				undefined,
+				s.ctx,
+			);
+		return { id: answer.details?.id, text: answer.content[0].text, card: cardOf(answer.details?.id) };
+	};
+
+	check("a task without a freeze adds nothing to a launch card", !/plan/iu.test((await launch(member)).card));
+	const freeze = { action: "freeze", since: today, plans: [`${plan}#Rows`], org: "acme" };
+	check(
+		"only a conductor freezes a plan",
+		(await conduct(member, freeze)).content[0].text.includes("conducts no live task"),
+	);
+	const wrong = await conduct(conductor, { ...freeze, plans: [`${plan}#Nowhere`] });
+	check(
+		"a freeze over a plan without rows is refused",
+		wrong.isError && wrong.content[0].text.includes("Nowhere") && task().freeze === undefined,
+	);
+	check(
+		"a freeze without plans is refused",
+		(await conduct(conductor, { ...freeze, plans: undefined })).content[0].text.includes("`plans`"),
+	);
+	const several = readFileSync(mergedFile, "utf8");
+	writeFileSync(mergedFile, JSON.stringify([pull(1, "plan/p-keys"), pull(3, "fix/typo")]));
+	check(
+		"one merge of each kind reads in the singular",
+		(await conduct(conductor, freeze)).content[0].text.includes("1 plan merge and 1 other."),
+	);
+	writeFileSync(mergedFile, several);
+	const frozen = await conduct(conductor, freeze);
+	check(
+		"freezing a plan answers with its rows and the merges so far",
+		task().freeze.org === "acme" &&
+			frozen.content[0].text.includes("2 rows") &&
+			frozen.content[0].text.includes("2 plan merges and 2 others"),
+	);
+	const planned = await launch(member, { slice: "p-keys" });
+	check(
+		"a launch card names its plan row and the merges since the freeze",
+		planned.card.includes("Plan row <code>P-KEYS</code>") &&
+			planned.card.includes(`Since the freeze of ${today}, API has 2 plan merges and 2 others.`) &&
+			!planned.card.includes("Off-plan"),
+	);
+	const unnamed = await launch(member);
+	check(
+		"a launch without a plan row says off-plan on its card and to the session",
+		unnamed.card.includes("Off-plan") && unnamed.text.includes("Off-plan"),
+	);
+	const parked = await launch(conductor, { slice: "P-PARKED" });
+	check(
+		"a row outside the counted section is off-plan and still launches",
+		parked.card.includes("Off-plan") && parked.card.includes("P-PARKED") && requestOf(parked.id).state === "pending",
+	);
+	check("a session outside the task keeps its plain card", !/plan/iu.test((await launch(outsider)).card));
+
+	process.env.OMP_TELEGRAM_SESSION_REQUEST = planned.id;
+	const child = spawn(ids.child, "/home/dev/work/child");
+	await child.fire("session_start");
+	const inherited = await propose(child);
+	check("a pull request takes the row of the launch", inherited.card?.includes("Plan row <code>P-KEYS</code>"));
+	const named = await propose(child, { slice: "P-DONE" });
+	check("a pull request may name another row", named.card?.includes("Plan row <code>P-DONE</code>"));
+	const aside = await propose(child, { slice: "none", head: "plan/p-keys-aside" });
+	check("a pull request may name no row", aside.card?.includes("Off-plan"));
+	const branched = await propose(member, { head: "plan/p-done-two" });
+	check(
+		"a pull request without a recorded row shows the one its branch names",
+		branched.card?.includes("Plan row <code>P-DONE</code>"),
+	);
+	const opened = (id, number) =>
+		writeFileSync(
+			join(requestsDir, `${id}.json`),
+			JSON.stringify({ ...requestOf(id), state: "done", url: `https://github.com/acme/widget/pull/${number}` }),
+		);
+	opened(inherited.id, 4);
+	opened(aside.id, 2);
+	writeFileSync(mergedFile, JSON.stringify([...JSON.parse(readFileSync(mergedFile, "utf8")), pull(5, "plan/p-done")]));
+	check(
+		"the count reads the rows recorded on pull requests and the merges added since",
+		(await launch(member, { slice: "P-KEYS" })).card.includes("3 plan merges and 2 others"),
+	);
+	rmSync(mergedFile);
+	const offline = await launch(member, { slice: "P-KEYS" });
+	check(
+		"a launch card goes out without a count when GitHub does not answer",
+		offline.card.includes("Plan row <code>P-KEYS</code>") && offline.card.includes("GitHub is unavailable"),
+	);
+	check(
+		"a freeze is kept when GitHub does not answer its first count",
+		(await conduct(conductor, freeze)).content[0].text.includes("no merge count yet") && task().freeze.since === today,
+	);
+	rmSync(plan);
+	const planless = await launch(member, { slice: "P-KEYS" });
+	check(
+		"a launch card goes out when the plan file is gone",
+		planless.card.includes("frozen-plan.md") && requestOf(planless.id).state === "pending",
+	);
+	await conduct(conductor, { action: "freeze" });
+	check("a freeze without a date lifts it", task().freeze === undefined && !/plan/iu.test((await launch(member)).card));
+	for (const s of [child, outsider, member, conductor]) await s.fire("session_shutdown");
+	process.env.PATH = savedPath;
 }
 
 heading("member updates and the conductor's silence check");
