@@ -1258,6 +1258,8 @@ heading("approval inbox");
 			member.ctx,
 		);
 		await tap(commit.details.id, "l");
+		const approvalDeadline = performance.now() + 5000;
+		while (requestOf(commit.details.id).state !== "approved" && performance.now() < approvalDeadline) await settle(10);
 		check("commit inbox tap grants exactly one approval", requestOf(commit.details.id).state === "approved");
 		await tap(commit.details.id, "l");
 		check(
@@ -15509,6 +15511,7 @@ heading("coverage_check");
 	mkdirSync(binary);
 	const commandLog = join(root, "coverage-command.json");
 	const githubResponse = join(root, "coverage-github-response");
+	const changedFiles = join(root, "coverage-changed-files.json");
 	writeFileSync(
 		join(binary, "cargo"),
 		`#!/usr/bin/env node
@@ -15527,7 +15530,7 @@ fs.writeFileSync(args[args.indexOf("--output-path") + 1], "SF:" + process.cwd() 
 		`#!/usr/bin/env node
 const args = process.argv.slice(2);
 const send = value => console.log(JSON.stringify(value));
-if (args[0] === "api" && args[1].includes("/compare/")) send({ merge_base_commit: { sha: ${JSON.stringify(base)} } });
+if (args[0] === "api" && args[1].includes("/compare/")) send({ merge_base_commit: { sha: ${JSON.stringify(base)} }, files: require("node:fs").existsSync(${JSON.stringify(changedFiles)}) ? JSON.parse(require("node:fs").readFileSync(${JSON.stringify(changedFiles)}, "utf8")) : undefined });
 else if (args[0] === "api" && args[1].includes("/commits/")) send({ parents: args[1].endsWith(${JSON.stringify(base)}) ? [{ sha: ${JSON.stringify(ancestor)} }] : [] });
 else if (args[0] === "api" && args[1].includes("/branches/")) send({ commit: { sha: require("node:child_process").execFileSync("git", ["-C", ${JSON.stringify(directory)}, "rev-parse", "HEAD"], { encoding: "utf8" }).trim() } });
 else if (args[0] === "api" && args[1].includes("/forks")) send([[{ full_name: "fork/renamed", owner: { login: "fork" } }]]);
@@ -15929,6 +15932,35 @@ process.exit(result.status ?? 1);
 					await refuses("notify_push", relocated),
 				);
 				check("a PR from a rewritten resolution requires coverage", await refuses("notify_pr", relocatedPull));
+				const noRust = "Coverage is left to CI because the diff changes no Rust file.";
+				const script = { ...push, branch: "script" };
+				const exempts = async (tool, params) => {
+					const proposed = await invoke(tool, params);
+					return !proposed.isError && lastCall("sendMessage").body.text.includes(noRust);
+				};
+				git("-C", directory, "checkout", "-b", "script", conflictingMain);
+				writeFileSync(join(directory, "setup.sh"), "true\n");
+				git("-C", directory, "add", ".");
+				git("-C", directory, "commit", "-m", "Script only");
+				check("a push without Rust changes leaves coverage to CI", await exempts("notify_push", script));
+				git("-C", directory, "mv", "lib.rs", "lib.txt");
+				git("-C", directory, "commit", "-m", "Rename Rust away");
+				check("a push renaming a Rust file requires coverage", await refuses("notify_push", script));
+				const scriptPull = { ...pull, head: "script" };
+				for (const [label, files, accepted] of [
+					["without Rust changes leaves coverage to CI", [{ filename: "setup.sh" }], true],
+					["with a Rust change requires coverage", [{ filename: "setup.sh" }, { filename: "src/lib.rs" }], false],
+					["renaming a Rust file requires coverage", [{ filename: "lib.txt", previous_filename: "lib.rs" }], false],
+					[
+						"whose file list GitHub cut at 300 requires coverage",
+						Array.from({ length: 300 }, (_, index) => ({ filename: `${index}.sh` })),
+						false,
+					],
+				]) {
+					writeFileSync(changedFiles, JSON.stringify(files));
+					check(`a PR ${label}`, await (accepted ? exempts : refuses)("notify_pr", scriptPull));
+				}
+				unlinkSync(changedFiles);
 				git("-C", directory, "checkout", "feature");
 			}
 			git("-C", directory, "remote", "add", "upstream", "https://github.com/Account/Upstream.git");

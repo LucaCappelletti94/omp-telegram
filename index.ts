@@ -1516,6 +1516,9 @@ const REQUEST_STATES = new Set<RequestState>([...LAUNCH_REQUEST_STATES, ...ACTIO
 
 const COVERAGE_LEFT_TO_CI = "Coverage is left to CI because the push only moves the base.";
 const COVERAGE_NOT_REQUIRED = "Coverage is left to CI because this repository does not require a local run.";
+const COVERAGE_WITHOUT_RUST = "Coverage is left to CI because the diff changes no Rust file.";
+/** The most files GitHub lists in a comparison, so a list this long may be cut. */
+const COMPARISON_FILES_MAX = 300;
 const ACTION_REQUEST_TIMEOUT_MS = 60_000;
 /** Bounds a checkout that hangs. A large repository on a loaded machine takes minutes. */
 const WORKTREE_ADD_TIMEOUT_MS = 15 * 60_000;
@@ -1532,6 +1535,8 @@ interface PrRequest extends RequestBase {
 	coverageLeftToCi?: boolean;
 	/** CI measures coverage and the repository is off the `coverageRequired` list. */
 	coverageNotRequired?: boolean;
+	/** The diff changes no Rust file, so `cargo llvm-cov` has no line of it to measure. */
+	coverageWithoutRust?: boolean;
 	mergeWhenGreen?: boolean;
 	/** The card says that opening the PR also approves its merge, which older cards do not. */
 	approvesMerge?: boolean;
@@ -1563,6 +1568,8 @@ interface PushRequest extends RequestBase {
 	coverageLeftToCi?: boolean;
 	/** CI measures coverage and the repository is off the `coverageRequired` list. */
 	coverageNotRequired?: boolean;
+	/** The diff changes no Rust file, so `cargo llvm-cov` has no line of it to measure. */
+	coverageWithoutRust?: boolean;
 	state: ActionRequestState;
 	worktree: string;
 	remote: string;
@@ -14151,6 +14158,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			...(prepared.pasteBody ? ["The creation page omits the body. Paste the supplied body."] : []),
 			...(request.coverageLeftToCi ? [COVERAGE_LEFT_TO_CI] : []),
 			...(request.coverageNotRequired ? [COVERAGE_NOT_REQUIRED] : []),
+			...(request.coverageWithoutRust ? [COVERAGE_WITHOUT_RUST] : []),
 			status,
 			request.document
 				? "The PR body is in the Markdown document sent before this card."
@@ -14317,6 +14325,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				: []),
 			...(request.coverageLeftToCi ? [COVERAGE_LEFT_TO_CI] : []),
 			...(request.coverageNotRequired ? [COVERAGE_NOT_REQUIRED] : []),
+			...(request.coverageWithoutRust ? [COVERAGE_WITHOUT_RUST] : []),
 			`Next: ${request.next}`,
 			status,
 		].join("\n");
@@ -17293,7 +17302,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		name: "notify_push",
 		label: "Push Proposal",
 		description:
-			"Propose a GitHub push of `branch` from the checkout at `worktree`. `action` defaults to `propose`, or use `retract` with the returned `id`. A proposal requires `worktree`, the absolute path of the checkout holding the branch, `branch`, the branch to push, and `next`, one nonempty line describing what follows the push. `remote` defaults to `origin`. The card records the checkout, commit, remote tip, the commits the push adds and, for a force push, the commits it removes, marks shared repositories and force pushes, and waits for Push or Not yet. The result names the repository, branch, commit, counts and force flag. Retract the proposal when they differ from the push you meant. Push rechecks the remote and sends the recorded commit, using a force lease only when the card warned of a force push. Refuses an unpaired Telegram account, a relative or non-worktree path, invalid remote or branch, non-GitHub destination, the remote default branch, a remote without a default branch, missing history, unreadable Git state, a commit without a `coverage_check` result where the repository reports coverage and is listed under `github.coverageRequired`, unless the push only merges or rebases onto the default branch and leaves the branch's own changes as they were at the remote tip, a push adding no commits, an oversized card, and another running proposal for this destination. Retraction requires a pending or failed proposal belonging to this session. Remote movement makes the card stale, and push failures allow retry.",
+			"Propose a GitHub push of `branch` from the checkout at `worktree`. `action` defaults to `propose`, or use `retract` with the returned `id`. A proposal requires `worktree`, the absolute path of the checkout holding the branch, `branch`, the branch to push, and `next`, one nonempty line describing what follows the push. `remote` defaults to `origin`. The card records the checkout, commit, remote tip, the commits the push adds and, for a force push, the commits it removes, marks shared repositories and force pushes, and waits for Push or Not yet. The result names the repository, branch, commit, counts and force flag. Retract the proposal when they differ from the push you meant. Push rechecks the remote and sends the recorded commit, using a force lease only when the card warned of a force push. Refuses an unpaired Telegram account, a relative or non-worktree path, invalid remote or branch, non-GitHub destination, the remote default branch, a remote without a default branch, missing history, unreadable Git state, a commit without a `coverage_check` result where the repository reports coverage and is listed under `github.coverageRequired`, unless the push only merges or rebases onto the default branch and leaves the branch's own changes as they were at the remote tip or a Cargo repository's diff changes no `.rs` file, a push adding no commits, an oversized card, and another running proposal for this destination. Retraction requires a pending or failed proposal belonging to this session. Remote movement makes the card stale, and push failures allow retry.",
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -17355,9 +17364,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const remoteSha = remoteState.sha;
 				const base = remoteSha || remoteState.defaultSha;
 				await pushGit(worktree, ["cat-file", "-e", `${base}^{commit}`]);
-				const coverageApplicable = (await pushCoverageRunner(worktree, sha)) !== null;
+				const runner = await pushCoverageRunner(worktree, sha);
+				const coverageApplicable = runner !== null;
 				let coverageLeftToCi = false;
 				let coverageNotRequired = false;
+				let coverageWithoutRust = false;
 				if (coverageApplicable && readCoverageResult(STATE_DIR, `${owner}/${name}`, sha) === null) {
 					const reported = await remoteCoverageTarget(`${owner}/${name}`, remoteState.defaultSha);
 					if (reported.reported && !cfg.github.coverageRequired.includes(`${owner}/${name}`.toLowerCase())) {
@@ -17371,7 +17382,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						});
 						if (target.reported) {
 							coverageLeftToCi = await movesOnlyBase(worktree, fetchedBase, remoteSha, mergeBase, sha);
-							if (!coverageLeftToCi) return fail("Run `coverage_check` for this commit before proposing its push.");
+							coverageWithoutRust =
+								!coverageLeftToCi &&
+								runner === "cargo" &&
+								!(await pushGit(worktree, ["diff", "--name-only", "--no-renames", "-z", mergeBase, sha, "--"]))
+									.split("\0")
+									.some((file) => file.endsWith(".rs"));
+							if (!coverageLeftToCi && !coverageWithoutRust)
+								return fail("Run `coverage_check` for this commit before proposing its push.");
 						}
 					}
 				}
@@ -17401,6 +17419,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					coverageApplicable,
 					coverageLeftToCi,
 					coverageNotRequired,
+					coverageWithoutRust,
 					id: randomUUID(),
 					requester: sessionId,
 					owner,
@@ -17853,7 +17872,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		name: "notify_pr",
 		label: "PR Proposal",
 		description:
-			"Propose one GitHub pull request through a Telegram card, without opening it until the user taps Open the PR. `action` is `propose` by default, or `retract` with the returned `id`. Propose requires `repo` as owner/name for the destination repository, `base` as its target branch, `head` as a pushed branch or owner:branch from a fork, `title`, the complete vetted `body`, and `labels` as an array, which may be empty. The card names the remote commit, repository templates and labels, marks shared repositories, and provides a prepared creation URL and copyable body. `mergeWhenGreen` defaults to true on the user's own repositories, where Open the PR also approves the merge of the proposed commit once it is green, and the card has a button to turn that off. On a shared repository it defaults to false, and true files a merge request that needs its own tap. Bodies that exceed Telegram's message limit arrive as a Markdown document before the card. Prepared URLs over 6000 characters omit the body and require pasting it. Refuses repositories or heads GitHub cannot read, a head without a `coverage_check` result where the repository reports coverage and is listed under `github.coverageRequired`, unless `notify_push` proposed that commit as only moving the base, an already-open PR from the head, unavailable labels, a running proposal for the same requester/repository/head, and a header too large for Telegram. Correct those inputs and propose again. Under a task whose plan is frozen, `slice` names the plan row the PR is for, or `none`. Without it the PR takes the row its session was launched for, else the one its branch is named after, and the card shows the row or says off-plan. A new proposal supersedes this requester's pending or failed proposal for the same repository and head. Only the requester can retract a pending or failed card. After the tap the poller rechecks the head, opens the stored text without a checkout, reports the result and watches the PR for the requester. A moved head requires a new proposal. Failed cards offer retry. Cards expire after seven days. Follow the user's repository-opening rules before proposing, especially for shared repositories.",
+			"Propose one GitHub pull request through a Telegram card, without opening it until the user taps Open the PR. `action` is `propose` by default, or `retract` with the returned `id`. Propose requires `repo` as owner/name for the destination repository, `base` as its target branch, `head` as a pushed branch or owner:branch from a fork, `title`, the complete vetted `body`, and `labels` as an array, which may be empty. The card names the remote commit, repository templates and labels, marks shared repositories, and provides a prepared creation URL and copyable body. `mergeWhenGreen` defaults to true on the user's own repositories, where Open the PR also approves the merge of the proposed commit once it is green, and the card has a button to turn that off. On a shared repository it defaults to false, and true files a merge request that needs its own tap. Bodies that exceed Telegram's message limit arrive as a Markdown document before the card. Prepared URLs over 6000 characters omit the body and require pasting it. Refuses repositories or heads GitHub cannot read, a head without a `coverage_check` result where the repository reports coverage and is listed under `github.coverageRequired`, unless `notify_push` proposed that commit as only moving the base or a Cargo repository's diff changes no `.rs` file, an already-open PR from the head, unavailable labels, a running proposal for the same requester/repository/head, and a header too large for Telegram. Correct those inputs and propose again. Under a task whose plan is frozen, `slice` names the plan row the PR is for, or `none`. Without it the PR takes the row its session was launched for, else the one its branch is named after, and the card shows the row or says off-plan. A new proposal supersedes this requester's pending or failed proposal for the same repository and head. Only the requester can retract a pending or failed card. After the tap the poller rechecks the head, opens the stored text without a checkout, reports the result and watches the PR for the requester. A moved head requires a new proposal. Failed cards offer retry. Cards expire after seven days. Follow the user's repository-opening rules before proposing, especially for shared repositories.",
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -17932,14 +17951,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (typeof repository.fork !== "boolean")
 					return fail("GitHub did not find that repository. Check repo and gh authentication.");
 				const sha = await prHeadSha(repo, branch);
-				const coverageApplicable = (await prCoverageRunner(repo, branch, sha)) !== null;
+				const runner = await prCoverageRunner(repo, branch, sha);
+				const coverageApplicable = runner !== null;
 				let coverageLeftToCi = false;
 				let coverageNotRequired = false;
+				let coverageWithoutRust = false;
 				if (coverageApplicable && readCoverageResult(STATE_DIR, repo.toLowerCase(), sha) === null) {
-					const comparison = await githubJson<{ merge_base_commit?: { sha: string } }>([
-						"api",
-						`repos/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(branch)}`,
-					]);
+					const comparison = await githubJson<{
+						merge_base_commit?: { sha: string };
+						files?: { filename: string; previous_filename?: string }[];
+					}>(["api", `repos/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(branch)}`]);
 					if (comparison.merge_base_commit?.sha) {
 						const target = await remoteCoverageTarget(repo, comparison.merge_base_commit.sha);
 						if (target.reported && !cfg.github.coverageRequired.includes(repo.toLowerCase())) {
@@ -17952,7 +17973,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 									entry.sha === sha &&
 									`${entry.owner}/${entry.name}`.toLowerCase() === repo.toLowerCase(),
 							);
-							if (!coverageLeftToCi) return fail("Run `coverage_check` for this commit before proposing its PR.");
+							coverageWithoutRust =
+								!coverageLeftToCi &&
+								runner === "cargo" &&
+								comparison.files !== undefined &&
+								comparison.files.length < COMPARISON_FILES_MAX &&
+								!comparison.files.some(
+									(file) => file.filename.endsWith(".rs") || file.previous_filename?.endsWith(".rs"),
+								);
+							if (!coverageLeftToCi && !coverageWithoutRust)
+								return fail("Run `coverage_check` for this commit before proposing its PR.");
 						}
 					}
 				}
@@ -17976,6 +18006,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					coverageApplicable,
 					coverageLeftToCi,
 					coverageNotRequired,
+					coverageWithoutRust,
 					mergeWhenGreen,
 					approvesMerge: !shared,
 					dependencyHold,
