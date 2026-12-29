@@ -28863,9 +28863,10 @@ case "$2" in
   repos/someorg/widget/actions/runs/*/jobs*) file=jobs.json ;;
   *) exit 1 ;;
 esac
-if [ -f "${answers}/$file" ]; then cat "${answers}/$file"; code=0; else echo "HTTP 502" 1>&2; code=1; fi
 echo "$file" >> ${ghLog}
-exit $code
+tries=0
+while [ -f "${answers}/hold-$file" ] && [ $tries -lt 200 ]; do sleep 0.05; tries=$((tries + 1)); done
+if [ -f "${answers}/$file" ]; then cat "${answers}/$file"; else echo "HTTP 502" 1>&2; exit 1; fi
 `,
 		{ mode: 0o755 },
 	);
@@ -28940,6 +28941,30 @@ exit $code
 	check("a failed query and a green run send nothing", (await poll(second)) && alerts().length === 2);
 	setRuns(run(4, "completed", "timed_out"), run(3, "completed", "success"), run(2, "completed", "failure"));
 	check("the next red run is reported once", (await poll(second)) && (await poll(second)) && alerts().length === 3);
+
+	setRuns(run(5, "completed", "failure"));
+	const redRunsAnswer = readFileSync(join(answers, "runs.json"));
+	writeFileSync(join(answers, "runs.json"), "<html>");
+	check("an answer that is not JSON sends nothing", (await poll(second)) && alerts().length === 3);
+	writeFileSync(join(answers, "runs.json"), redRunsAnswer);
+	for (const [file, what] of [
+		["runs.json", "its runs"],
+		["jobs.json", "its jobs"],
+	]) {
+		const hold = join(answers, `hold-${file}`);
+		writeFileSync(hold, "");
+		await poll(second);
+		const reads = runReads();
+		jump(301_000);
+		second.heartbeat();
+		await settle(400);
+		check(`no second poll starts while one still reads ${what}`, runReads() === reads);
+		rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+		rmSync(hold);
+		await settle(600);
+		check(`a poller that lost the lock while reading ${what} sends nothing`, alerts().length === 3);
+	}
+	check("the next poll of the lock holder reports that run", (await poll(second)) && alerts().length === 4);
 
 	await second.fire("session_shutdown");
 	writeConfig();

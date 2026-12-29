@@ -287,6 +287,8 @@ heading("red workflow runs");
 			unread({ message: "Not Found" }) &&
 			unread({ workflow_runs: [null] }) &&
 			unread({ workflow_runs: [{ ...run(1, "completed", "failure", day(1)), html_url: undefined }] }) &&
+			unread({ workflow_runs: [{ ...run(1, "completed", "failure", day(1)), conclusion: 1 }] }) &&
+			unread({ workflow_runs: [{ ...run(1, "completed", "failure", day(1)), created_at: "yesterday" }] }) &&
 			unread({ workflow_runs: [{ ...run(1, "completed", "failure", day(1)), updated_at: "yesterday" }] }),
 	);
 	const jobs = (...entries) => ({ jobs: entries.map(([name, conclusion]) => ({ name, conclusion })) });
@@ -298,7 +300,8 @@ heading("red workflow runs");
 			failedJobsOf(jobs(["server", "cancelled"], ["client", "skipped"]))?.join(",") === "server" &&
 			failedJobsOf(jobs())?.length === 0 &&
 			failedJobsOf({ message: "Not Found" }) === null &&
-			failedJobsOf({ jobs: [{ conclusion: "failure" }] }) === null,
+			failedJobsOf({ jobs: [{ conclusion: "failure" }] }) === null &&
+			failedJobsOf({ jobs: [null] }) === null,
 	);
 	const workflow = { owner: "a", name: "b", file: "nightly.yml" };
 	const red = { id: 1, status: "completed", conclusion: "failure", createdAt: "", updatedAt: "", url: url(1) };
