@@ -350,3 +350,86 @@ export function describeFilter(filter: OpeningFilter): string {
 export function describeRequires(requires: Requires): string {
 	return requires.req === null ? `a dependency on ${requires.crate}` : `${requires.crate} ${requires.req}`;
 }
+
+/** A GitHub Actions workflow whose red runs on `main` are reported, `file` being its name under `.github/workflows`. */
+export interface AlertWorkflow {
+	owner: string;
+	name: string;
+	file: string;
+}
+
+export interface WorkflowRun {
+	id: number;
+	status: string;
+	/** Null until the run completes. */
+	conclusion: string | null;
+	createdAt: string;
+	updatedAt: string;
+	url: string;
+}
+
+/** The runs of a GitHub workflow runs answer, or null when it is not one. */
+export function workflowRunsOf(body: unknown): WorkflowRun[] | null {
+	const runs = (body as { workflow_runs?: unknown } | null)?.workflow_runs;
+	if (!Array.isArray(runs)) return null;
+	const out: WorkflowRun[] = [];
+	for (const entry of runs) {
+		const run = (entry ?? {}) as Record<string, unknown>;
+		const { id, status, conclusion, created_at: createdAt, updated_at: updatedAt, html_url: url } = run;
+		if (typeof id !== "number" || typeof status !== "string" || typeof url !== "string") return null;
+		if (conclusion !== null && typeof conclusion !== "string") return null;
+		if (typeof createdAt !== "string" || Number.isNaN(Date.parse(createdAt))) return null;
+		if (typeof updatedAt !== "string" || Number.isNaN(Date.parse(updatedAt))) return null;
+		out.push({ id, status, conclusion, createdAt, updatedAt, url });
+	}
+	return out;
+}
+
+/**
+ * The completed runs to report, oldest first. Every conclusion but `success` is red, except that of a cancelled run a
+ * newer one superseded. A cancelled run nobody superseded may have run past its time limit.
+ */
+export function redRuns(runs: readonly WorkflowRun[], reported: ReadonlySet<number>): WorkflowRun[] {
+	const superseded = (run: WorkflowRun): boolean =>
+		runs.some((other) => other.id > run.id && Date.parse(other.createdAt) <= Date.parse(run.updatedAt));
+	return runs
+		.filter(
+			(run) =>
+				run.status === "completed" &&
+				run.conclusion !== "success" &&
+				!reported.has(run.id) &&
+				!(run.conclusion === "cancelled" && superseded(run)),
+		)
+		.sort((a, b) => a.id - b.id);
+}
+
+const FAILED_JOB_CONCLUSIONS: readonly unknown[] = ["failure", "timed_out", "startup_failure"];
+
+/** The names of the failed jobs, or of the cancelled ones when none failed. Null when `body` is no jobs answer. */
+export function failedJobsOf(body: unknown): string[] | null {
+	const jobs = (body as { jobs?: unknown } | null)?.jobs;
+	if (!Array.isArray(jobs)) return null;
+	const failed: string[] = [];
+	const cancelled: string[] = [];
+	for (const entry of jobs) {
+		const { name, conclusion } = (entry ?? {}) as Record<string, unknown>;
+		if (typeof name !== "string") return null;
+		if (FAILED_JOB_CONCLUSIONS.includes(conclusion)) failed.push(name);
+		else if (conclusion === "cancelled") cancelled.push(name);
+	}
+	return failed.length > 0 ? failed : cancelled;
+}
+
+/** The most jobs a red run's message names. */
+const NAMED_JOBS_MAX = 10;
+
+/** The Telegram message for a red run. */
+export function redRunText(workflow: AlertWorkflow, run: WorkflowRun, jobs: readonly string[]): string {
+	const named = jobs.slice(0, NAMED_JOBS_MAX).map((job) => `- \`${job.replaceAll("`", "'")}\``);
+	if (jobs.length > named.length) named.push(`- ${jobs.length - named.length} more`);
+	return [
+		`\u{1F534} **${workflow.owner}/${workflow.name}** \`${workflow.file}\` on \`main\` ended with \`${run.conclusion}\`.`,
+		named.length === 0 ? "No job reports a failure." : named.join("\n"),
+		`[Open the run](${run.url})`,
+	].join("\n\n");
+}

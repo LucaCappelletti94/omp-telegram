@@ -28885,6 +28885,131 @@ echo done >> ${sghLog}
 	globalThis.fetch = fetchBefore;
 	process.env.PATH = savedPath;
 }
+heading("red workflow runs");
+{
+	const savedPath = process.env.PATH;
+	rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+	const bin = join(root, "workflow-bin");
+	const answers = join(root, "workflow-answers");
+	mkdirSync(bin, { recursive: true });
+	mkdirSync(answers, { recursive: true });
+	const ghLog = join(root, "workflow-gh.log");
+	writeFileSync(ghLog, "");
+	writeFileSync(
+		join(bin, "gh"),
+		`#!/bin/sh
+case "$2" in
+  repos/someorg/widget/actions/workflows/Nightly.yml/runs*branch=main*) file=runs.json ;;
+  repos/someorg/widget/actions/runs/*/jobs*) file=jobs.json ;;
+  *) exit 1 ;;
+esac
+echo "$file" >> ${ghLog}
+tries=0
+while [ -f "${answers}/hold-$file" ] && [ $tries -lt 200 ]; do sleep 0.05; tries=$((tries + 1)); done
+if [ -f "${answers}/$file" ]; then cat "${answers}/$file"; else echo "HTTP 502" 1>&2; exit 1; fi
+`,
+		{ mode: 0o755 },
+	);
+	process.env.PATH = `${bin}:${savedPath}`;
+	writeConfig({ github: { alertWorkflows: ["someorg/widget/Nightly.yml", "not a workflow", "a/../x.yml", 7] } });
+	const run = (id, status, conclusion) => ({
+		id,
+		status,
+		conclusion,
+		created_at: "2026-12-29T02:17:00Z",
+		updated_at: "2026-12-29T03:17:00Z",
+		html_url: `https://github.com/someorg/widget/actions/runs/${id}`,
+	});
+	const setRuns = (...runs) => writeFileSync(join(answers, "runs.json"), JSON.stringify({ workflow_runs: runs }));
+	const setJobs = (...jobs) =>
+		writeFileSync(
+			join(answers, "jobs.json"),
+			JSON.stringify({ jobs: jobs.map(([name, conclusion]) => ({ name, conclusion })) }),
+		);
+	const alerts = () => called("sendMessage").filter((c) => String(c.body.text).includes("Nightly.yml"));
+	const runReads = () =>
+		readFileSync(ghLog, "utf8")
+			.split("\n")
+			.filter((line) => line === "runs.json").length;
+	// One poll, awaited through the list request it makes, then given time to send what it found.
+	const poll = async (holder) => {
+		const before = runReads();
+		jump(301_000);
+		holder.heartbeat();
+		const deadline = performance.now() + 10_000;
+		while (runReads() === before && performance.now() < deadline) await settle(50);
+		await settle(400);
+		return runReads() === before + 1;
+	};
+
+	const first = spawn("0e1c0001-0000-7000-8000-000000000001", "/home/dev/work/w1");
+	await first.fire("session_start");
+	setRuns(run(2, "in_progress", null), run(1, "completed", "failure"));
+	setJobs(["Rust tests / server", "failure"], ["Rust tests / client", "success"], ["Rust tests / files", "failure"]);
+	check("the first poll reports no run that had already ended", (await poll(first)) && alerts().length === 0);
+
+	setRuns(run(2, "completed", "failure"), run(1, "completed", "failure"));
+	const jobsAnswer = readFileSync(join(answers, "jobs.json"));
+	rmSync(join(answers, "jobs.json"));
+	check("a red run whose jobs cannot be read waits for the next poll", (await poll(first)) && alerts().length === 0);
+	writeFileSync(join(answers, "jobs.json"), jobsAnswer);
+	api.failMethods = ["sendMessage"];
+	await poll(first);
+	const refused = alerts().length;
+	api.failMethods = [];
+	await poll(first);
+	const text = String(alerts().at(-1)?.body.text);
+	check(
+		"a red run whose message Telegram refused is sent at the next poll, naming its failed jobs and linking it",
+		refused === 1 &&
+			alerts().length === 2 &&
+			text.includes("Rust tests / server") &&
+			text.includes("Rust tests / files") &&
+			!text.includes("Rust tests / client") &&
+			text.includes("https://github.com/someorg/widget/actions/runs/2") &&
+			alerts().at(-1).body.disable_notification !== true,
+	);
+	check("a reported run is not reported again", (await poll(first)) && alerts().length === 2);
+	await first.fire("session_shutdown");
+
+	const second = spawn("0e1c0002-0000-7000-8000-000000000002", "/home/dev/work/w2");
+	await second.fire("session_start");
+	check("nor by the poller that takes over after a restart", (await poll(second)) && alerts().length === 2);
+	rmSync(join(answers, "runs.json"));
+	await poll(second);
+	setRuns(run(3, "completed", "success"), run(2, "completed", "failure"), run(1, "completed", "failure"));
+	check("a failed query and a green run send nothing", (await poll(second)) && alerts().length === 2);
+	setRuns(run(4, "completed", "timed_out"), run(3, "completed", "success"), run(2, "completed", "failure"));
+	check("the next red run is reported once", (await poll(second)) && (await poll(second)) && alerts().length === 3);
+
+	setRuns(run(5, "completed", "failure"));
+	const redRunsAnswer = readFileSync(join(answers, "runs.json"));
+	writeFileSync(join(answers, "runs.json"), "<html>");
+	check("an answer that is not JSON sends nothing", (await poll(second)) && alerts().length === 3);
+	writeFileSync(join(answers, "runs.json"), redRunsAnswer);
+	for (const [file, what] of [
+		["runs.json", "its runs"],
+		["jobs.json", "its jobs"],
+	]) {
+		const hold = join(answers, `hold-${file}`);
+		writeFileSync(hold, "");
+		await poll(second);
+		const reads = runReads();
+		jump(301_000);
+		second.heartbeat();
+		await settle(400);
+		check(`no second poll starts while one still reads ${what}`, runReads() === reads);
+		rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
+		rmSync(hold);
+		await settle(600);
+		check(`a poller that lost the lock while reading ${what} sends nothing`, alerts().length === 3);
+	}
+	check("the next poll of the lock holder reports that run", (await poll(second)) && alerts().length === 4);
+
+	await second.fire("session_shutdown");
+	writeConfig();
+	process.env.PATH = savedPath;
+}
 // ---------------------------------------------------------- pane state for the bar
 heading("pane state for the tmux bar");
 {
