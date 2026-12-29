@@ -17770,19 +17770,28 @@ else if (args.startsWith("api graphql")) {
 		requestOf(slow.details.id).error,
 	);
 
-	// The escaped process outlives the group and holds the checkout's stderr open.
-	git("config", "filter.slow.smudge", `setsid sleep 20 </dev/null >/dev/null & : > '${smudgeStarted}'; sleep 30; cat`);
+	// The escaped process outlives the group and holds the checkout's stderr open. It reports its own start, so the
+	// stop never comes before it has left the group.
+	git(
+		"config",
+		"filter.slow.smudge",
+		`setsid sh -c 'echo $$ > "$1"; exec sleep 20' sh '${smudgeStarted}' </dev/null >/dev/null & sleep 30; cat`,
+	);
 	const escaped = await invoke({ ...worktreeFields, worktree: { clone, base: "slow", branch: "escaped" } });
 	const escapedCheckout = await launchHeldCheckout(escaped.details.id);
 	escapedCheckout.expire();
 	await waitState(escaped.details.id, "failed", 12_000);
+	const escapedPid = Number(readFileSync(smudgeStarted, "utf8"));
+	const escapeHeld = existsSync(`/proc/${escapedPid}`);
 	check(
 		"a stopped checkout settles while a process that left its group holds its output",
-		requestOf(escaped.details.id).error.includes("stopped after 15 minutes") &&
+		escapeHeld &&
+			requestOf(escaped.details.id).error.includes("stopped after 15 minutes") &&
 			!existsSync(requestOf(escaped.details.id).dir) &&
 			!git("branch", "--list", "escaped"),
 		requestOf(escaped.details.id).error,
 	);
+	if (escapeHeld) process.kill(escapedPid);
 
 	const obstructed = join(sessionRoot, "obstructed");
 	execFileSync("git", ["clone", "--quiet", clone, obstructed], { stdio: "ignore" });
