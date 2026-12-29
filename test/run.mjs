@@ -2811,13 +2811,11 @@ heading("quiet conductor");
 			findings: [{ ...finding, text: "Closed task finding" }],
 		}),
 	);
-	conductor.heartbeat();
-	await conductor.pump(150);
-	const findingBoard = JSON.parse(readFileSync(join(root, "notify-telegram/dashboard.json"), "utf8")).text;
-	check(
-		"told findings occupy one tagged line for live tasks only",
-		findingBoard.includes("quiet · lesson · Fixture line continued") && !findingBoard.includes("Closed task finding"),
-	);
+	// A heartbeat draws nothing while the previous board is still being sent.
+	await waitForBatch("told findings occupy one tagged line for live tasks only", () => {
+		const board = JSON.parse(readFileSync(join(root, "notify-telegram/dashboard.json"), "utf8")).text;
+		return board.includes("quiet · lesson · Fixture line continued") && !board.includes("Closed task finding");
+	});
 	rmSync(closedTaskPath, { force: true });
 	rmSync(taskPath, { force: true });
 	await nightMember.fire("session_shutdown");
