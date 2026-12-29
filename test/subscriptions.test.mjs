@@ -4,13 +4,17 @@ import {
 	buildOpeningQuery,
 	crateDependenciesOf,
 	crateVersionsOf,
+	failedJobsOf,
 	filterMatches,
 	meetsRequires,
 	nextOpening,
 	nextRelease,
 	parseOpeningQuery,
 	parseReleaseQuery,
+	redRuns,
+	redRunText,
 	subscriptionId,
+	workflowRunsOf,
 } from "../subscriptions.ts";
 
 let fails = 0;
@@ -234,6 +238,82 @@ heading("subscription ids");
 	check(
 		"the same filter gives the same id, a different one another",
 		first === again && first !== subscriptionId(["a", "b"], ["x", null]),
+	);
+}
+
+heading("red workflow runs");
+{
+	const url = (id) => `https://github.com/a/b/actions/runs/${id}`;
+	const run = (id, status, conclusion, created, updated = created) => ({
+		id,
+		status,
+		conclusion,
+		created_at: `2026-12-${created}Z`,
+		updated_at: `2026-12-${updated}Z`,
+		html_url: url(id),
+	});
+	const reds = (runs, reported = []) =>
+		redRuns(workflowRunsOf({ workflow_runs: runs }), new Set(reported))
+			.map(({ id }) => id)
+			.join(",");
+	const day = (n) => `${String(n).padStart(2, "0")}T02:17:00`;
+	check(
+		"every conclusion but success is red, oldest first, and a run still going is not",
+		reds([
+			run(9, "queued", null, day(29)),
+			run(8, "in_progress", null, day(28)),
+			run(7, "completed", "success", day(27)),
+			run(6, "completed", "startup_failure", day(26)),
+			run(5, "completed", "timed_out", day(25)),
+			run(4, "completed", "failure", day(24)),
+		]) === "4,5,6",
+	);
+	check(
+		"a run already reported is not red again",
+		reds([run(2, "completed", "failure", day(2)), run(1, "completed", "failure", day(1))], [1]) === "2",
+	);
+	check(
+		"a cancelled run is red unless a newer run was there before it ended",
+		reds([run(2, "in_progress", null, "10T03:00:00"), run(1, "completed", "cancelled", day(10), "10T03:00:01")]) ===
+			"" &&
+			reds([run(2, "completed", "success", day(11)), run(1, "completed", "cancelled", day(10), "10T03:17:00")]) ===
+				"1" &&
+			reds([run(1, "completed", "cancelled", day(10))]) === "1",
+	);
+	const unread = (body) => workflowRunsOf(body) === null;
+	check(
+		"an answer that lists no runs, or one with a field missing, is no list of runs",
+		unread(null) &&
+			unread({ message: "Not Found" }) &&
+			unread({ workflow_runs: [null] }) &&
+			unread({ workflow_runs: [{ ...run(1, "completed", "failure", day(1)), html_url: undefined }] }) &&
+			unread({ workflow_runs: [{ ...run(1, "completed", "failure", day(1)), updated_at: "yesterday" }] }),
+	);
+	const jobs = (...entries) => ({ jobs: entries.map(([name, conclusion]) => ({ name, conclusion })) });
+	check(
+		"the failed jobs are named, the cancelled ones only when none failed",
+		failedJobsOf(
+			jobs(["server", "failure"], ["client", "success"], ["rest", "cancelled"], ["files", "timed_out"]),
+		)?.join(",") === "server,files" &&
+			failedJobsOf(jobs(["server", "cancelled"], ["client", "skipped"]))?.join(",") === "server" &&
+			failedJobsOf(jobs())?.length === 0 &&
+			failedJobsOf({ message: "Not Found" }) === null &&
+			failedJobsOf({ jobs: [{ conclusion: "failure" }] }) === null,
+	);
+	const workflow = { owner: "a", name: "b", file: "nightly.yml" };
+	const red = { id: 1, status: "completed", conclusion: "failure", createdAt: "", updatedAt: "", url: url(1) };
+	const many = redRunText(
+		workflow,
+		red,
+		Array.from({ length: 12 }, (_, i) => `job ${i}`),
+	);
+	check(
+		"the message names ten jobs and counts the rest",
+		many.includes("`job 9`") && !many.includes("`job 10`") && many.includes("2 more") && many.includes(url(1)),
+	);
+	check(
+		"a run that failed before any job says so",
+		redRunText(workflow, { ...red, conclusion: "startup_failure" }, []).includes("No job reports a failure"),
 	);
 }
 

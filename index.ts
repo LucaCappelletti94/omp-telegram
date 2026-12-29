@@ -165,6 +165,7 @@ import {
 } from "./restore.ts";
 import { speechChunks, speechText } from "./speech.ts";
 import {
+	type AlertWorkflow,
 	buildOpeningQuery,
 	buildReleaseQuery,
 	type CrateDependency,
@@ -172,6 +173,7 @@ import {
 	crateVersionsOf,
 	describeFilter,
 	describeRequires,
+	failedJobsOf,
 	filterMatches,
 	meetsRequires,
 	newestPublication,
@@ -191,7 +193,10 @@ import {
 	type RepositoryQueryAnswer,
 	type RepositoryQueryEntry,
 	type Requires,
+	redRuns,
+	redRunText,
 	subscriptionId,
+	workflowRunsOf,
 } from "./subscriptions.ts";
 import {
 	changeTask,
@@ -636,8 +641,11 @@ interface Config {
 	userName: string | null;
 	/** Limits heavy commands are admitted under, the defaults with whatever numbers `leases` overrides. */
 	leases: LeasePolicy;
-	/** `coverageRequired` names the repositories whose proposals need a local coverage result. */
-	github: { ownOwners: string[]; coverageRequired: string[] };
+	/**
+	 * `coverageRequired` names the repositories whose proposals need a local coverage result, and `alertWorkflows` the
+	 * workflows whose red runs on `main` are reported.
+	 */
+	github: { ownOwners: string[]; coverageRequired: string[]; alertWorkflows: AlertWorkflow[] };
 	/** The OpenAI-compatible speech server voice notes come from, null while voice notes are off. */
 	tts: { url: string; voice: string } | null;
 	/** The OpenAI-compatible transcription server voice notes are heard by, null while they arrive as files. */
@@ -1241,6 +1249,10 @@ const RELEASE_WATCH_DIR = join(GRAPH_DIR, "release-watches");
 /** One folder per session, each holding its subscriptions to the next matching pull request opened on a repository. */
 const OPENING_WATCH_DIR = join(GRAPH_DIR, "opening-watches");
 const RELEASE_POLL_MS = 5 * 60_000;
+/** One file per workflow of `github.alertWorkflows`, holding the runs not to report again. */
+const WORKFLOW_RUN_DIR = join(GRAPH_DIR, "workflow-runs");
+/** Newest run ids kept per workflow, well past the twenty a poll lists. */
+const REPORTED_RUNS_MAX = 100;
 const CRATES_API = "https://crates.io/api/v1";
 /** crates.io asks every client to name itself and a contact in its `User-Agent`. */
 const CRATES_USER_AGENT = "omp-telegram release_watch (https://github.com/LucaCappelletti94/omp-telegram)";
@@ -1307,6 +1319,7 @@ const PUSHED_BRANCH_LINK = /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/n
 const OWNER_PART = /^[A-Za-z0-9][A-Za-z0-9-]*$/u;
 /** A GitHub repository name, which may start with a dot, as `.github` does, but is never `.` or `..`. */
 const NAME_PART = /^(?!\.{1,2}$)[\w.-]+$/u;
+const WORKFLOW_FILE = /^[\w.-]+\.ya?ml$/u;
 
 /** The validated owner, name and number of a pull request URL, for a watch file name. */
 function prWatchKeyOf(url: string): { owner: string; name: string; number: number } | null {
@@ -2479,6 +2492,7 @@ function loadConfig(): Config | null {
 		github: {
 			ownOwners: lowercaseNames(raw.github, "ownOwners") ?? [],
 			coverageRequired: lowercaseNames(raw.github, "coverageRequired") ?? ["connetto-rs/connetto-rs"],
+			alertWorkflows: alertWorkflowsOf(raw.github),
 		},
 		tts: ttsOf(raw.tts),
 		stt: sttOf(raw.stt),
@@ -2508,6 +2522,17 @@ function voiceModeOn(): boolean {
 	} catch {
 		return false;
 	}
+}
+
+/** The valid `owner/name/file.yml` entries of `alertWorkflows`. A workflow file keeps its case, which GitHub compares. */
+function alertWorkflowsOf(raw: unknown): AlertWorkflow[] {
+	const entries = (raw as { alertWorkflows?: unknown } | null | undefined)?.alertWorkflows;
+	if (!Array.isArray(entries)) return [];
+	return entries.flatMap((entry) => {
+		const [owner = "", name = "", file = "", ...rest] = typeof entry === "string" ? entry.trim().split("/") : [];
+		const valid = OWNER_PART.test(owner) && NAME_PART.test(name) && WORKFLOW_FILE.test(file) && rest.length === 0;
+		return valid ? [{ owner, name, file }] : [];
+	});
 }
 
 /** The lowercased nonempty strings of the array under `key`, null when there is no array. */
@@ -9954,6 +9979,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	let openingPollInFlight = false;
 	let lastReleasePoll = 0;
 	let releasePollInFlight = false;
+	let workflowPollInFlight = false;
 	/** The release check or release card step running now, so the next one waits for it. */
 	let updateWork: Promise<void> | null = null;
 	let lastPriorityTick = 0;
@@ -10604,8 +10630,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		return `Opening the conductor of ${title} failed: ${clip(opened.error, 300)}`;
 	}
 
-	async function sendTaskMessage(cfg: Config, text: string, keyboard: InlineButton[][] = []): Promise<void> {
-		await callTelegram(
+	async function sendTaskMessage(
+		cfg: Config,
+		text: string,
+		keyboard: InlineButton[][] = [],
+	): Promise<TelegramMessage | null> {
+		return callTelegram<TelegramMessage>(
 			cfg,
 			"sendMessage",
 			{
@@ -12995,6 +13025,75 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
+	/** The runs of a workflow not to report again, or null before its first poll. */
+	function reportedRunsOf(entry: string): Set<number> | null {
+		const reported = (readJsonFile(join(WORKFLOW_RUN_DIR, entry)) as { reported?: unknown } | null)?.reported;
+		return Array.isArray(reported) ? new Set(reported.filter((id): id is number => typeof id === "number")) : null;
+	}
+
+	function writeReportedRuns(entry: string, reported: Iterable<number>): void {
+		const newest = [...reported].sort((a, b) => b - a).slice(0, REPORTED_RUNS_MAX);
+		writePrivateJson(WORKFLOW_RUN_DIR, entry, { reported: newest });
+	}
+
+	/** A GitHub API answer as `parse` reads it, null with a warning when there is none. */
+	async function workflowAnswer<T>(path: string, parse: (body: unknown) => T | null): Promise<T | null> {
+		const answer = await run("gh", ["api", path], 60_000);
+		let parsed: T | null = null;
+		try {
+			parsed = answer.ok ? parse(JSON.parse(answer.stdout)) : null;
+		} catch {}
+		if (parsed === null) {
+			pi.logger.warn("notify-telegram: a workflow run query failed, so its workflow waits for the next poll", {
+				path,
+				stderr: clip(answer.stderr, 200),
+			});
+		}
+		return parsed;
+	}
+
+	/**
+	 * Sends one message for each run of a configured workflow on `main` that ended red. The first poll of a workflow
+	 * only records the runs that had already ended.
+	 */
+	async function pollWorkflowRuns(): Promise<void> {
+		const cfg = config;
+		if (workflowPollInFlight || cfg === null) return;
+		workflowPollInFlight = true;
+		try {
+			for (const workflow of cfg.github.alertWorkflows) {
+				const repo = `repos/${workflow.owner}/${workflow.name}/actions`;
+				const entry = `${workflow.owner}+${workflow.name}+${workflow.file}.json`;
+				const runs = await workflowAnswer(
+					`${repo}/workflows/${workflow.file}/runs?branch=main&per_page=20`,
+					workflowRunsOf,
+				);
+				if (runs === null) continue;
+				// A fetch or a send can outlast a lock handover, so only the holder sends and writes.
+				if (!ownsLock()) return;
+				const known = reportedRunsOf(entry);
+				if (known === null) {
+					writeReportedRuns(
+						entry,
+						runs.filter((ended) => ended.status === "completed").map((ended) => ended.id),
+					);
+					continue;
+				}
+				for (const red of redRuns(runs, known)) {
+					const jobs = await workflowAnswer(`${repo}/runs/${red.id}/jobs?per_page=100`, failedJobsOf);
+					if (jobs === null) continue;
+					if (!ownsLock()) return;
+					// Recorded once Telegram has the message, so a crash in between repeats it rather than losing it.
+					if ((await sendTaskMessage(cfg, redRunText(workflow, red, jobs))) === null) continue;
+					known.add(red.id);
+					writeReportedRuns(entry, known);
+				}
+			}
+		} finally {
+			workflowPollInFlight = false;
+		}
+	}
+
 	/** Calls GitHub's asynchronous merge API for the request's pull request. */
 	function callMergeAsync(request: ApprovalRequest, method: "GET" | "PUT", rest: string[] = []): Promise<RunResult> {
 		const path = `repos/${request.owner}/${request.name}/pulls/${request.number}/merge-async`;
@@ -13488,6 +13587,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		if (now - lastReleasePoll >= RELEASE_POLL_MS) {
 			lastReleasePoll = now;
 			detach(() => pollReleases(), "release poll");
+			detach(() => pollWorkflowRuns(), "workflow run poll");
 		}
 	}
 
