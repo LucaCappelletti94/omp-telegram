@@ -24205,7 +24205,7 @@ const vsRetire = (id) =>
 	vsSet("pane_dead", "0");
 	vsLogReset();
 	vsPoller.heartbeat();
-	for (let i = 0; i < 40 && !vsLog().includes("send-keys"); i++) await settle(100);
+	for (let i = 0; i < 40 && !vsLog().includes("send-keys -t %11 Enter"); i++) await settle(100);
 	const log = vsLog();
 	check(
 		"a pane whose process is the parent of the session is found and driven with send-keys",
@@ -24245,7 +24245,7 @@ const vsRetire = (id) =>
 	for (let i = 0; i < 40 && !existsSync(vsMarker(stale.id)); i++) await settle(100);
 	await settle(300);
 	const quiet = !vsLog().includes("send-keys") && late.exitCode === null;
-	for (let i = 0; i < 60 && !vsLog().includes("send-keys"); i++) await settle(100);
+	for (let i = 0; i < 60 && !vsLog().includes("send-keys -t %11 Enter"); i++) await settle(100);
 	const log = vsLog();
 	check(
 		"a send-keys restart types nothing while the old process still runs and types the resume once it has exited",
