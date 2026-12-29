@@ -7665,6 +7665,38 @@ rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
 	await session.fire("session_shutdown");
 	rmSync(join(root, "notify-telegram/throttle.json"), { force: true });
 }
+for (const [shape, extra] of [
+	["status", { urgency: "green", remaining: [], effect: "none" }],
+	["question", { urgency: "red", options: opts("Agent will continue", "Agent will wait") }],
+]) {
+	// The user moves on while the first refused send still waits out its `retry_after`.
+	const session = spawn(crypto.randomUUID(), `/home/dev/work/outdated-${shape}`);
+	await session.fire("session_start");
+	api.failMethods = ["sendMessage"];
+	api.failStatus = 429;
+	api.failRetryAfter = 1;
+	api.failDescription = "Too Many Requests: retry after 1";
+	const summary = `Outdated ${shape}.`;
+	const attempts = () => called("sendMessage").filter((c) => String(c.body.text).includes(summary)).length;
+	await session.tools
+		.get("notify_status")
+		.execute(`outdated-${shape}`, { summary, ...extra }, undefined, undefined, session.ctx);
+	await session.fire("session_stop");
+	await settle(500);
+	const attemptsAtInput = attempts();
+	await session.fire("input");
+	api.failMethods = [];
+	api.failStatus = undefined;
+	api.failRetryAfter = undefined;
+	api.failDescription = undefined;
+	await settle(2000);
+	check(
+		`a throttled ${shape} the user has moved past is not retried`,
+		attemptsAtInput === 1 && attempts() === attemptsAtInput,
+	);
+	await session.fire("session_shutdown");
+	rmSync(join(root, "notify-telegram/throttle.json"), { force: true });
+}
 {
 	// A refusal that is not a throttle or a server error would be repeated word for word, so it is final.
 	const session = spawn(crypto.randomUUID(), "/home/dev/work/status-refused");

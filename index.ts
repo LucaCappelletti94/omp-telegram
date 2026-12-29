@@ -2617,6 +2617,8 @@ interface TelegramEnvelope {
 const agentWaiting = new AsyncLocalStorage<true>();
 /** Set for work nobody waits on, such as the board, crash cards and unpin retries, which yields to everything else. */
 const backgroundWork = new AsyncLocalStorage<true>();
+/** Tells whether the message `deliverUntilTaken` is sending is still current. An outdated one is not sent again. */
+const stillCurrent = new AsyncLocalStorage<() => boolean>();
 /** Telegram's deadline and the pacing that follows it, shared by every omp process. */
 const THROTTLE_FILE = join(STATE_DIR, "throttle.json");
 /** Held for the instant a process reads and rewrites `THROTTLE_FILE`, so two claims never book one slot. */
@@ -2701,9 +2703,9 @@ function outageNote(): string {
 
 /**
  * Waits until a non-exempt call may go, and returns null, or returns the time that holds it back when it must be
- * refused instead. After a 429 every waiting send would fire in the same instant the deadline passes and earn the
- * next 429, so until `paceUntil` each takes a slot one `PACE_GAP_MS` after the last. Background work takes only a
- * slot nobody has booked ahead of it, so answers, cards and turn ends go first.
+ * refused instead, as an outdated message always is. After a 429 every waiting send would fire in the same instant
+ * the deadline passes and earn the next 429, so until `paceUntil` each takes a slot one `PACE_GAP_MS` after the
+ * last. Background work takes only a slot nobody has booked ahead of it, so answers, cards and turn ends go first.
  */
 async function admit(lifetime?: AbortSignal): Promise<number | null> {
 	const agent = agentWaiting.getStore() === true;
@@ -2713,6 +2715,7 @@ async function admit(lifetime?: AbortSignal): Promise<number | null> {
 		const state = readThrottle();
 		const now = Date.now();
 		const ending = lifetime?.aborted === true;
+		if (stillCurrent.getStore()?.() === false) return Math.max(state.until, now);
 		if (now < state.until) {
 			if (ending || (agent && state.until - now > AGENT_THROTTLE_WAIT_MS)) return state.until;
 			// A new 429 voids the slot, which was booked against the old deadline.
@@ -4090,10 +4093,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	/**
 	 * A rejected detached promise is fatal in omp; the token never reaches the log. The work starts outside any tool's
-	 * mark, because nothing waits on it, so a throttle holds it back instead of refusing it.
+	 * mark, because nothing waits on it, so a throttle holds it back instead of refusing it, and outside any delivery's,
+	 * because it does not end with that delivery's message.
 	 */
 	function detach(start: () => Promise<unknown>, label: string): void {
-		agentWaiting.exit(start).catch((error) => {
+		const work = agentWaiting.exit(() => stillCurrent.exit(start));
+		work.catch((error) => {
 			const raw = error instanceof Error ? error.message : String(error);
 			pi.logger.warn(`notify-telegram: ${label} failed`, {
 				error: config === null ? raw : raw.split(config.token).join("<token>"),
@@ -4103,7 +4108,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 	/** Keeps turn-end delivery and registration alive through a machine shutdown. */
 	function detachTurnEnd(start: () => Promise<unknown>, label: string): void {
-		const work = agentWaiting.exit(start);
+		const work = agentWaiting.exit(() => stillCurrent.exit(start));
 		turnEndDeliveries.add(work);
 		detach(async () => {
 			try {
@@ -8553,9 +8558,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			let failed = false;
 			let sent: TelegramMessage | null = null;
 			try {
-				sent = await send((failure) => {
-					refused.failure = failure;
-				});
+				sent = await stillCurrent.run(current, () =>
+					send((failure) => {
+						refused.failure = failure;
+					}),
+				);
 			} catch (error) {
 				failed = true;
 				pi.logger.warn("notify-telegram: a send Telegram must take failed", {
