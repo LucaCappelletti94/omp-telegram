@@ -323,7 +323,14 @@ const check = (label, ok) => {
 	console.log(`${ok ? "PASS" : "FAIL"}  ${label}`);
 	if (!ok) fails++;
 };
-const settle = (ms = 90) => new Promise((r) => setTimeout(r, ms));
+/** Waits in slices of 25 ms that count for at most 50, so a machine that freezes does not use up the whole wait. */
+const settle = async (ms = 90) => {
+	for (let left = ms; left > 0; ) {
+		const began = performance.now();
+		await new Promise((resolve) => setTimeout(resolve, Math.min(left, 25)));
+		left -= Math.min(performance.now() - began, 50);
+	}
+};
 /** Walks the clock the extension reads, forward only: a stamp from the future would read as fresh. */
 const baseNow = Date.now;
 let clockSkew = 0;
@@ -7640,7 +7647,8 @@ rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
 			session.ctx,
 		);
 	await session.fire("session_stop");
-	await settle(2000);
+	// Between the retries at 1 s and 2 s, so none is under way when the input arrives.
+	await settle(1500);
 	await session.fire("input");
 	api.failMethods = [];
 	api.failStatus = undefined;
