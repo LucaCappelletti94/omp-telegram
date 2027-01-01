@@ -3820,15 +3820,24 @@ async function claimWorktree({ clone, base, branch }: SessionWorktree, directory
 	return `git branch failed. ${created.stderr}`;
 }
 
+/** The file beside a push request that holds what git and its pre-push hook printed. */
+function pushLogName(id: string): string {
+	return `${id}.push.log`;
+}
+
 /**
  * Runs a git command that starts processes of its own, such as a checkout or a hook. A timeout signals the whole
- * process group, and the result waits for every process of it.
+ * process group. The result waits for every process of it, or for git alone when stderr goes to the file `log`, which
+ * lets the command keep printing after this process dies.
  */
 async function runGitGroup(
 	args: string[],
 	timeout: number,
+	log?: string,
 ): Promise<{ ok: boolean; stopped: boolean; stderr: string }> {
-	const child = spawn("git", args, { cwd: homedir(), detached: true, stdio: ["ignore", "ignore", "pipe"] });
+	const output = log === undefined ? "pipe" : openSync(log, "w", 0o600);
+	const child = spawn("git", args, { cwd: homedir(), detached: true, stdio: ["ignore", "ignore", output] });
+	if (typeof output === "number") closeSync(output);
 	const { promise, resolve } = Promise.withResolvers<{ ok: boolean; stopped: boolean; stderr: string }>();
 	let stderr = "";
 	let stopped = false;
@@ -3846,20 +3855,22 @@ async function runGitGroup(
 		signalGroup("SIGTERM");
 		killTimer = setTimeout(() => {
 			signalGroup("SIGKILL");
-			child.stderr.destroy();
+			child.stderr?.destroy();
 		}, GIT_STOP_GRACE_MS);
 	}, timeout);
-	child.stderr.setEncoding("utf8");
-	child.stderr.on("data", (chunk: string) => {
+	child.stderr?.setEncoding("utf8");
+	child.stderr?.on("data", (chunk: string) => {
 		stderr += chunk;
 	});
 	child.once("error", (error) => resolve({ ok: false, stopped, stderr: error.message }));
-	child.once("close", (code) =>
-		resolve({ ok: code === 0 && !stopped, stopped, stderr: stderr.trim() || `git exited with code ${code}` }),
-	);
+	child.once("close", (code) => {
+		if (log !== undefined) stderr = readFileSync(log, "utf8");
+		resolve({ ok: code === 0 && !stopped, stopped, stderr: stderr.trim() || `git exited with code ${code}` });
+	});
 	const result = await promise;
 	clearTimeout(stopTimer);
-	clearTimeout(killTimer);
+	// With a log, a stopped hook may still be using its grace after git has exited.
+	if (log === undefined) clearTimeout(killTimer);
 	return result;
 }
 
@@ -13809,7 +13820,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (now - launch.at > GRAPH_RETENTION_MS) rmSync(join(LAUNCHES_DIR, `${launch.id}.json`), { force: true });
 		}
 		for (const request of allRequests()) {
-			if (now - request.at > GRAPH_RETENTION_MS) removeStatePath(REQUESTS_DIR, `${request.id}.json`);
+			if (now - request.at <= GRAPH_RETENTION_MS) continue;
+			removeStatePath(REQUESTS_DIR, `${request.id}.json`);
+			removeStatePath(REQUESTS_DIR, pushLogName(request.id));
 		}
 	}
 
@@ -14663,6 +14676,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	async function runPushRequest(cfg: Config, request: PushRequest, recover = false): Promise<void> {
+		const log = join(REQUESTS_DIR, pushLogName(request.id));
 		try {
 			const remoteUrl = await pushGit(request.worktree, ["config", "--get", `remote.${request.remote}.url`]);
 			if (remoteUrl !== request.remoteUrl) throw new Error("Remote URL changed. Propose the destination again.");
@@ -14672,12 +14686,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const currentSha = remoteState.sha;
 			if (recover) {
 				if (currentSha === request.sha) await settleActionRequest(cfg, request, "done", `Pushed ${request.sha}.`);
-				else
-					await settleActionRequest(cfg, request, "failed", "Push interrupted. Retry the proposal.", {
-						error: "Interrupted before the recorded commit reached the remote.",
+				else {
+					const printed = existsSync(log) ? clipEnd(readFileSync(log, "utf8").trim(), 300) : "";
+					const last = printed && ` Last output:\n${printed}`;
+					await settleActionRequest(cfg, request, "failed", `Push interrupted. Retry the proposal.${last}`, {
+						error: `Interrupted before the recorded commit reached the remote.${last}`,
 					});
+				}
 				return;
 			}
+			// A retry that dies before git starts must not report the output of the attempt before it.
+			rmSync(log, { force: true });
 			if (currentSha !== request.remoteSha) {
 				await settleActionRequest(
 					cfg,
@@ -14691,7 +14710,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const refusal = defaultBranchRefusal(remoteState, request.branch);
 			if (refusal !== null) throw new Error(refusal);
 			await pushGit(request.worktree, ["cat-file", "-e", `${request.sha}^{commit}`]);
-			const pushed = await runGitGroup(pushArguments(request), PUSH_TIMEOUT_MS);
+			const pushed = await runGitGroup(pushArguments(request), PUSH_TIMEOUT_MS, log);
 			if (pushed.stopped) {
 				const error = `git push was stopped after ${PUSH_TIMEOUT_MS / 60_000} minutes. Last output:\n${clipEnd(pushed.stderr, 300)}`;
 				await settleActionRequest(cfg, request, "failed", `Push failed. ${error}`, { error });
