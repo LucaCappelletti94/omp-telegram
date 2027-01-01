@@ -14640,11 +14640,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return null;
 		}
 		for (const entry of entries) {
-			if (!/^\d+$/u.test(entry)) continue;
 			try {
 				if (readFileSync(`/proc/${entry}/cmdline`, "utf8") === commandLine) return Number(entry);
 			} catch {
-				// The process has exited.
+				// The entry is no process, or the process has exited.
 			}
 		}
 		return null;
@@ -14656,11 +14655,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		if (group !== null) {
 			const overdue = Date.now() - request.stateAt - PUSH_TIMEOUT_MS;
 			if (overdue < 0) return;
-			try {
-				process.kill(-group, overdue < ACTION_REQUEST_TIMEOUT_MS ? "SIGTERM" : "SIGKILL");
-			} catch {
-				// The group has already exited.
-			}
+			await run("kill", ["-s", overdue < ACTION_REQUEST_TIMEOUT_MS ? "TERM" : "KILL", "--", `-${group}`]);
 			return;
 		}
 		const claimed = await changeRequest(request, { launchPid: process.pid, stateAt: Date.now() });

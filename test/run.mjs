@@ -17096,13 +17096,37 @@ heading("notify_push");
 		survived.state === "done" && remoteFeature() === survived.sha,
 		survived.error,
 	);
-	const overdue = await orphanPush("Overdue push", 1_900_000);
-	const overdueHook = Number(readFileSync(hookStarted, "utf8"));
-	const cut = await recoverPush(overdue);
+	for (const [signal, age] of [
+		["TERM", 1_810_000],
+		["KILL", 1_900_000],
+	]) {
+		const overdue = await orphanPush(`Overdue push ${signal}`, age);
+		const overdueHook = Number(readFileSync(hookStarted, "utf8"));
+		const cut = await recoverPush(overdue);
+		check(
+			`a push that outlives its poller is stopped at its bound with ${signal}`,
+			cut.state === "failed" && !existsSync(`/proc/${overdueHook}`) && remoteFeature() === cut.remoteSha,
+			cut.error,
+		);
+	}
+	const unlisted = requestOf((await invoke()).details.id);
+	writeFileSync(
+		join(requests, `${unlisted.id}.json`),
+		JSON.stringify({ ...unlisted, state: "running", stateAt: Date.now() - 200_000, launchPid: 999_999_999 }),
+	);
+	const realReaddirSync = fs.readdirSync;
+	fs.readdirSync = (path, ...rest) => {
+		if (path === "/proc") throw new Error("no /proc");
+		return realReaddirSync(path, ...rest);
+	};
+	syncBuiltinESMExports();
+	const withoutProc = await recoverPush(unlisted.id);
+	fs.readdirSync = realReaddirSync;
+	syncBuiltinESMExports();
 	check(
-		"a push that outlives its poller is stopped at its bound",
-		cut.state === "failed" && !existsSync(`/proc/${overdueHook}`) && remoteFeature() === cut.remoteSha,
-		cut.error,
+		"a system without /proc settles an interrupted push from the remote",
+		withoutProc.state === "failed" && withoutProc.error.startsWith("Interrupted before"),
+		withoutProc.error,
 	);
 	writeFileSync(hookReleased, "");
 	unlinkSync(hook);
