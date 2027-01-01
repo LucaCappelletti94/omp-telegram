@@ -2554,6 +2554,52 @@ heading("waiting requests");
 			settledToast === "That request is declined." && cards(api.calls).length === closed,
 		);
 
+		const twins = [await decide("Choose twin one"), await decide("Choose twin two")].sort();
+		const sameTime = requestOf(older).at + 500;
+		for (const identifier of twins) save({ ...requestOf(identifier), at: sameTime });
+		const twinCard = requestOf(twins[0]).messageId;
+		const paired = await pending(() => requestOf(twins[0]).messageId !== twinCard);
+		const pairedIds = cards(api.calls.slice(api.calls.indexOf(paired[0]))).map((card) => card.result.message_id);
+		check(
+			"requests filed at the same time keep the order of the board",
+			pairedIds.length === 3 &&
+				[older, twins[1], twins[0]].every((identifier, index) => requestOf(identifier).messageId === pairedIds[index]),
+		);
+
+		/** Runs `meanwhile` while the next card is on its way. */
+		const duringSend = async (meanwhile) => {
+			let release;
+			const from = called("sendMessage").length;
+			const previous = requestOf(older).messageId;
+			api.sendMessageGate = new Promise((resolve) => {
+				release = resolve;
+			});
+			const sending = pending(
+				() => existsSync(join(requests, `${older}.json`)) && requestOf(older).messageId !== previous,
+			);
+			while (called("sendMessage").length === from) await settle(20);
+			meanwhile();
+			api.sendMessageGate = null;
+			release();
+			await sending;
+			await settle(200);
+			return cards(called("sendMessage").slice(from));
+		};
+		const unsettled = await duringSend(() => {
+			for (const identifier of twins) save({ ...requestOf(identifier), state: "declined" });
+		});
+		check(
+			"a request settled before its turn is not sent again",
+			unsettled.length === 1 && unsettled[0].body.text.includes("Choose storage"),
+		);
+		const rewritten = await duringSend(() => unlinkSync(join(requests, `${older}.json`)));
+		check(
+			"a request whose record is lost while its card is sent stays answerable on the new card",
+			rewritten.length === 1 &&
+				requestOf(older).state === "pending" &&
+				requestOf(older).messageId === rewritten[0].result.message_id,
+		);
+
 		// The requester retracts while the new card is on its way.
 		let open;
 		const third = requestOf(older).messageId;
@@ -20531,6 +20577,22 @@ esac
 		await settle(1_500);
 		delete process.env.GH_SLOW;
 		check("the slow launch settles as launched", requestOf(slowId).state === "launched");
+		await deliver();
+
+		const lost = await launchTool("z2b", { repo: "someorg/lost", document: "req.md", problem: "lost record" });
+		const lostId = lost.details?.id;
+		const lostCard = requestOf(lostId).messageId;
+		process.env.GH_SLOW = "1";
+		await tap(lostId, "l");
+		unlinkSync(join(requestsDir, `${lostId}.json`));
+		await settle(1_900);
+		delete process.env.GH_SLOW;
+		check(
+			"a launch whose record is lost while it runs still settles on its card",
+			requestOf(lostId).state === "launched" &&
+				requestOf(lostId).messageId === lostCard &&
+				String(lastEdit(lostCard)?.text).includes("Upstream launched"),
+		);
 		await deliver();
 	}
 
