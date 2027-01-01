@@ -734,9 +734,17 @@ else process.exit(1);
 			"commit wait identifies the checkout requiring permission",
 			called("sendMessage").some((call) => call.body.text.includes(`commit approval for ${worktree}`)),
 		);
+		/** Taps `l` on a commit request and waits until the Git checks behind it have decided the request. */
+		const tapCommit = async (id) => {
+			const toast = await tap(id, "l");
+			for (const deadline = performance.now() + 4000; requestOf(id).state === "pending"; await settle(20))
+				if (performance.now() > deadline) break;
+			return toast;
+		};
 		check(
 			"unborn checkout can receive initial commit permission",
-			(await tap(unborn.details.id, "l")) === "Request approved.",
+			(await tapCommit(unborn.details.id)) === "Checking the worktree." &&
+				requestOf(unborn.details.id).state === "approved",
 		);
 		const commitFixture = () =>
 			execFileSync("git", [
@@ -758,10 +766,10 @@ else process.exit(1);
 			if (unavailable) renameSync(worktree, `${worktree}-moved`);
 			else commitFixture();
 			try {
-				const toast = await tap(proposal.details.id, "l");
+				const toast = await tapCommit(proposal.details.id);
 				check(
 					`callback rejects ${unavailable ? "unavailable" : "moved"} checkout`,
-					toast === "The worktree head changed." &&
+					toast === "Checking the worktree." &&
 						requestOf(proposal.details.id).state === "stale" &&
 						requestOf(proposal.details.id).error.includes("Request approval again"),
 				);
@@ -988,13 +996,15 @@ heading("inbox card errors");
 					check(
 						`${kind} full card ${failure ?? "success"} preserves pending consent`,
 						pending.state === "pending" &&
-							toast === (failure ? "The request card could not be sent." : "Request card opened.") &&
+							toast === "Sending the request card." &&
 							(failure ? pending.messageId === oldMessage : pending.messageId !== oldMessage),
 					);
 					if (failure === "sendDocument") {
 						check(
 							`${kind} failed document publishes no incomplete action card`,
-							called("sendMessage").length === beforeMessage,
+							called("sendMessage")
+								.slice(beforeMessage)
+								.every((call) => call.body.reply_markup === undefined),
 						);
 					} else if (document) {
 						const uploaded = called("sendDocument")
@@ -2555,7 +2565,9 @@ heading("waiting requests");
 		const toast = await tap(`u:${older}:v`, 77001);
 		check(
 			"opening a request from the board leaves one live card",
-			toast === "Request card opened." && requestOf(older).messageId !== second && removed(api.calls).includes(second),
+			toast === "Sending the request card." &&
+				requestOf(older).messageId !== second &&
+				removed(api.calls).includes(second),
 		);
 		const closed = cards(api.calls).length;
 		const settledToast = await tap(`u:${settled}:v`, 77001);
@@ -3285,7 +3297,7 @@ heading("quiet conductor");
 	check(
 		"night button acknowledges the same batch request",
 		called("answerCallbackQuery").some(
-			(call) => call.body.callback_query_id === "night-button" && call.body.text === "Overnight requests sent.",
+			(call) => call.body.callback_query_id === "night-button" && call.body.text === "Sending the overnight requests.",
 		),
 	);
 	const timeoutCards = inboxCalls().length;
@@ -3689,10 +3701,10 @@ heading("review documents");
 }
 /**
  * A fake of the OpenAI transcription API: answers `replies` in order, a string as the transcript and anything else as
- * the whole body, and refuses with `statuses` first.
+ * the whole body, and refuses with `statuses` first. Every answer waits for `gate`.
  */
 const transcriptionServer = () => {
-	const state = { requests: [], replies: [], statuses: [] };
+	const state = { requests: [], replies: [], statuses: [], gate: null };
 	const server = createServer((request, response) => {
 		const chunks = [];
 		request.on("data", (chunk) => chunks.push(chunk));
@@ -3706,6 +3718,7 @@ const transcriptionServer = () => {
 			}).formData();
 			const file = form.get("file");
 			state.requests.push({ model: form.get("model"), file: await file.text(), type: file.type });
+			await state.gate;
 			const status = state.statuses.shift() ?? 200;
 			if (status !== 200) {
 				response
@@ -15134,13 +15147,10 @@ const ownedStatusId = api.nextMessage;
 await fb.fire("session_stop");
 await settle(50);
 const ownedReaction = react(9025, ownedStatusId, ["\u{1F44E}"]);
-const offsetBeforeOwnedReaction = JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset;
+const keptUpdate = (id) => existsSync(join(root, `notify-telegram/updates/${id}.json`));
 api.queued = [ownedReaction];
 await ownershipPoller.pump(250);
-check(
-	"a reaction awaiting its sent record does not advance the offset",
-	JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset === offsetBeforeOwnedReaction,
-);
+check("a reaction awaiting its sent record is kept", keptUpdate(9025));
 releaseOwnedSend();
 api.sendMessageGate = null;
 await settle(50);
@@ -15344,14 +15354,9 @@ check(
 		JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset > offsetBeforeUnrelatedReaction,
 );
 const uploadReaction = react(9029, uploadedMessageId, ["\u{1F44D}"]);
-const offsetBeforeUploadReaction = JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset;
 api.queued = [uploadReaction];
 await ownershipPoller.pump(250);
-check(
-	"a reaction awaiting an upload record does not advance the offset",
-
-	JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset === offsetBeforeUploadReaction,
-);
+check("a reaction awaiting an upload record is kept", keptUpdate(9029));
 releaseUpload();
 api.uploadGate = null;
 await uploadWork;
@@ -15868,14 +15873,13 @@ writeFileSync(routeLockFile, JSON.stringify({ token: "held", pid: process.pid })
 // The suite's clock runs ahead of the filesystem's, and a fence older than it reads as a dead process's.
 utimesSync(routeLockFile, new Date(Date.now()), new Date(Date.now()));
 const routeRaceReaction = react(9038, routeRaceMessageId, ["\u{1F44E}"]);
-const routeRaceOffset = JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset;
 api.queued = [routeRaceReaction];
 await ownershipPoller.pump(250);
 check(
-	"a held owner lock leaves the reaction transaction and offset pending",
+	"a held owner lock leaves the reaction transaction and its update pending",
 	JSON.parse(readFileSync(routeLockFile, "utf8")).token === "held" &&
 		existsSync(join(root, "notify-telegram/reaction-pending/9038.json")) &&
-		JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset === routeRaceOffset,
+		keptUpdate(9038),
 );
 const pendingRetryWarnings = ownershipPoller.warns.length;
 api.queued = [routeRaceReaction];
@@ -15883,7 +15887,7 @@ await ownershipPoller.pump(250);
 check(
 	"a locked persisted transaction remains retryable",
 	existsSync(join(root, "notify-telegram/reaction-pending/9038.json")) &&
-		ownershipPoller.warns.length === pendingRetryWarnings + 1 &&
+		ownershipPoller.warns.length > pendingRetryWarnings &&
 		ownershipPoller.warns.at(-1).m.includes("finish a reaction transaction"),
 );
 const routeRaceShutdown = routeRaceSession.fire("session_shutdown");
@@ -15994,14 +15998,12 @@ check(
 
 const corruptEditMarker = join(sentMarkerDir, `edit-${statusId}-corrupt`);
 writeFileSync(corruptEditMarker, "{");
-const corruptMarkerOffset = JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset;
 const feedbackBeforeCorruptMarker = feedbackLines().length;
 api.queued = [react(9042, statusId, ["\u{1F44D}"])];
 await ownershipPoller.pump(250);
 check(
 	"a corrupt active edit marker defers its reaction",
-	JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset === corruptMarkerOffset &&
-		feedbackLines().length === feedbackBeforeCorruptMarker,
+	keptUpdate(9042) && feedbackLines().length === feedbackBeforeCorruptMarker,
 );
 rmSync(corruptEditMarker, { force: true });
 
@@ -16011,29 +16013,35 @@ api.queued = [react(9043, statusId, ["\u{1F44D}"])];
 await ownershipPoller.pump(250);
 check("a non-record edit marker also defers its reaction", feedbackLines().length === feedbackBeforeCorruptMarker);
 rmSync(nullEditMarker, { force: true });
+await ownershipPoller.pump(250);
+check(
+	"deferred reactions are graded in order once the marker is gone",
+	feedbackLines()
+		.slice(feedbackBeforeCorruptMarker)
+		.map((line) => line.updateId)
+		.join() === "9042,9043",
+);
 
 const feedbackBackup = `${feedbackFile}.coverage`;
 renameSync(feedbackFile, feedbackBackup);
 mkdirSync(feedbackFile);
-const unreadableFeedbackOffset = JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset;
 const unreadableFeedbackWarnings = ownershipPoller.warns.length;
 api.queued = [react(9044, statusId, ["\u{1F44D}"])];
 await ownershipPoller.pump(250);
 check(
 	"an unreadable feedback log defers rather than duplicates a reaction",
-	JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset === unreadableFeedbackOffset &&
-		ownershipPoller.warns.length === unreadableFeedbackWarnings + 1 &&
+	keptUpdate(9044) &&
+		ownershipPoller.warns.length > unreadableFeedbackWarnings &&
 		ownershipPoller.warns.at(-1).m.includes("reaction history"),
 );
 rmSync(feedbackFile, { recursive: true, force: true });
 renameSync(feedbackBackup, feedbackFile);
 
-const invalidUpdateFeedback = feedbackLines().length;
 api.queued = [react(0, statusId, ["\u{1F44D}"])];
 await ownershipPoller.pump(250);
 check(
 	"an invalid reaction update id never reaches feedback storage",
-	feedbackLines().length === invalidUpdateFeedback && ownershipPoller.warns.at(-1).m.includes("invalid update id"),
+	feedbackLines().every((line) => line.updateId !== 0) && ownershipPoller.warns.at(-1).m.includes("invalid update id"),
 );
 
 await fb.tools
@@ -19731,8 +19739,8 @@ else if (args[0] === "pr" && args[1] === "create") {
 		() => rmSync(join(requests, `${removedDuringTap.details.id}.json`)),
 	);
 	check(
-		"removed proposal answers a waiting approval as closed",
-		lastCall("answerCallbackQuery").body.text.includes("closed") &&
+		"a proposal removed behind a waiting tap is not opened and its card says it is gone",
+		settledAs(lastCall("editMessageReplyMarkup"), "Request gone") &&
 			!commandLog().some((args) => args[1] === "create" && args.includes("removed-during-tap")),
 	);
 	const racedRetraction = await invoke({ ...fields, head: "retract-race" });
@@ -20850,7 +20858,7 @@ esac
 		await up.pump(400);
 		await settle(600);
 		check("the first Launch tap toasts", toasts().includes("Starting it."));
-		check("the second Launch tap is refused", toasts().includes("That request is already starting."));
+		check("the second Launch tap is refused", toasts().includes("Your first tap is still being handled."));
 		check(
 			"only one window opens for two Launch taps",
 			(tmuxText().match(/new-window/g) ?? []).length === 1,
@@ -26285,10 +26293,12 @@ heading("shutdown commands and progress cards");
 	api.sendMessageGate = null;
 	await settle(200);
 	check(
-		"a lost poller ignores remaining commands and callbacks in its fetched batch",
+		"a lost poller leaves the commands it has not handled to the next one and has answered every tap",
 		readPlan()?.kind === "poweroff" &&
-			!called("answerCallbackQuery").some((call) => call.body.callback_query_id === "shutdown-lost-poller"),
+			readdirSync(join(stateDir, "updates")).join() === `${seq - 1}.json` &&
+			called("answerCallbackQuery").some((call) => call.body.callback_query_id === "shutdown-lost-poller"),
 	);
+	rmSync(join(stateDir, `updates/${seq - 1}.json`), { force: true });
 	rmSync(planFile, { force: true });
 	rmSync(join(stateDir, "poller.lock"), { force: true });
 	await tick();
@@ -32082,8 +32092,7 @@ heading("conductor invites and members");
 	await settle(400);
 	check(
 		"a tap whose invitation was withdrawn while it waited joins nobody",
-		lastCall("answerCallbackQuery").body.text.includes("no longer open") &&
-			!task().members.some((m) => m.session === racer.id),
+		!task().members.some((m) => m.session === racer.id),
 	);
 	check(
 		"the card of a withdrawn invitation is settled by the tap",
@@ -33175,8 +33184,10 @@ heading("conductor findings reach Luca as cards");
 	rmSync(taskLock);
 	await settle(400);
 	check(
-		"a tap whose finding vanished while it waited changes nothing",
-		lastCall("answerCallbackQuery").body.text.includes("no longer"),
+		"a tap whose finding vanished while it waited settles its card",
+		called("editMessageReplyMarkup").some(
+			(call) => call.body.message_id === pending.messageId && settledAs(call, "No longer open"),
+		),
 	);
 }
 
@@ -35970,6 +35981,363 @@ heading("release checks on Telegram");
 	await successor.fire("session_shutdown");
 	for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
 	Object.assign(process.env, savedEnv);
+	writeConfig();
+	clockSkew = 0;
+}
+
+heading("a tap is answered before its work");
+{
+	clockSkew = 0;
+	writeConfig();
+	const stateDir = join(root, "notify-telegram");
+	rmSync(join(stateDir, "poller.lock"), { force: true });
+	const tasksDir = join(stateDir, "tasks");
+	const requests = join(stateDir, "graph/requests");
+	const updates = join(stateDir, "updates");
+	rmSync(tasksDir, { recursive: true, force: true });
+	rmSync(requests, { recursive: true, force: true });
+	mkdirSync(tasksDir, { recursive: true });
+	mkdirSync(requests, { recursive: true });
+	const fakeBin = join(root, "tap-bin");
+	const tmuxLog = join(root, "tap-tmux.log");
+	mkdirSync(fakeBin);
+	writeFileSync(tmuxLog, "");
+	writeFileSync(
+		join(fakeBin, "tmux"),
+		`#!/bin/sh\necho "$*" >> "${tmuxLog}"\n[ "$1" = new-window ] && echo "work:7"\nexit 0\n`,
+		{ mode: 0o755 },
+	);
+	const savedPath = process.env.PATH;
+	process.env.PATH = `${fakeBin}:${savedPath}`;
+	const windowsOpened = () =>
+		readFileSync(tmuxLog, "utf8")
+			.split("\n")
+			.filter((line) => line.startsWith("new-window")).length;
+	const identifier = (index) => `0d0e0f00-0000-7000-8000-00000000000${index}`;
+	const poller = spawn(identifier(1), "/home/dev/work/taps");
+	await poller.fire("session_start");
+	const conductor = spawn(identifier(2), join(tasksDir, "docs"));
+	await conductor.fire("session_start");
+	const member = spawn(identifier(3), "/home/dev/work/tapped-member");
+	await member.fire("session_start");
+
+	let update = 960_000;
+	/** Queues every tap in one batch and answers a function reading the toast of each, `undefined` while unanswered. */
+	const tapAll = (...taps) => {
+		const ids = taps.map(([data, messageId]) => {
+			const id = `instant-${++update}`;
+			api.queued.push({
+				update_id: update,
+				callback_query: {
+					id,
+					data,
+					from: { id: CHAT },
+					message: { message_id: messageId, chat: { id: CHAT } },
+				},
+			});
+			return id;
+		});
+		return () =>
+			ids.map((id) => called("answerCallbackQuery").find((call) => call.body.callback_query_id === id)?.body.text);
+	};
+	const keyboardOf = (messageId) =>
+		called("editMessageReplyMarkup")
+			.findLast((call) => call.body.message_id === messageId)
+			?.body.reply_markup.inline_keyboard.flat()
+			.map((button) => button.text)
+			.join();
+
+	const finding = (id, messageId) => ({
+		id,
+		kind: "overlap",
+		sessions: [member.id],
+		subject: id,
+		text: "Both edit one file.",
+		suggested: "Wait for the other.",
+		messageId,
+		state: "open",
+	});
+	const writeTask = (slug, fields) =>
+		writeFileSync(
+			join(tasksDir, `${slug}.json`),
+			JSON.stringify({
+				name: slug,
+				slug,
+				brief: "b",
+				conductor: "",
+				state: "live",
+				launchedAt: 0,
+				members: [],
+				candidates: [],
+				led: [],
+				closing: false,
+				findings: [],
+				register: [],
+				...fields,
+			}),
+		);
+	const readTaskFile = (slug) => JSON.parse(readFileSync(join(tasksDir, `${slug}.json`), "utf8"));
+	writeTask("idle", {});
+	writeTask("docs", {
+		conductor: conductor.id,
+		candidates: [{ session: member.id, card: "card0001", state: "proposed" }],
+		findings: [finding("find0001", 96_011), finding("find0002", 96_012), finding("find0003", 96_015)],
+		register: [
+			{
+				id: "entry001",
+				kind: "claim",
+				author: member.id,
+				title: "Rename it",
+				body: "",
+				status: "objected",
+				supersedes: "",
+				proposedAt: 1,
+				decidedAt: 1,
+				reason: "Shared.",
+				upheld: false,
+			},
+		],
+	});
+	const before = readFileSync(join(tasksDir, "docs.json"), "utf8");
+	const tasksLock = join(tasksDir, "tasks.lock");
+	holdFreshLock(tasksLock);
+	const conducting = tapAll(
+		["t:idle", 96_010],
+		["j:card0001:y", 96_013],
+		["f:find0001:t", 96_011],
+		["f:find0002:r", 96_012],
+		["f:find0003:n", 96_015],
+		["v:entry001:u", 96_014],
+		["v:entry001:o", 96_014],
+	);
+	await poller.pump(250);
+	check(
+		"every conductor card says what a tap does while the task file is locked",
+		JSON.stringify(conducting()) ===
+			JSON.stringify([
+				"Opening its conductor in a new tmux window.",
+				"Joined.",
+				"Sending it to the sessions.",
+				"Resolved.",
+				"Not a problem.",
+				"Upheld.",
+				"Your first tap is still being handled.",
+			]) &&
+			readFileSync(join(tasksDir, "docs.json"), "utf8") === before &&
+			windowsOpened() === 0,
+	);
+	rmSync(tasksLock, { force: true });
+	await poller.pump(600);
+	const settled = readTaskFile("docs");
+	check(
+		"the work of each tap follows, and the tap sent on top of another changes nothing",
+		settled.members.some((entry) => entry.session === member.id) &&
+			settled.findings.map((entry) => entry.state).join() === "told,resolved,rejected" &&
+			settled.register[0].upheld === true &&
+			settled.register[0].status === "objected" &&
+			windowsOpened() === 1 &&
+			keyboardOf(96_012) === "\u2713 Resolved" &&
+			keyboardOf(96_014) === "\u2713 Uphold",
+	);
+
+	const requestOf = (id) => JSON.parse(readFileSync(join(requests, `${id}.json`), "utf8"));
+	const store = (id, messageId, fields) =>
+		writeFileSync(
+			join(requests, `${id}.json`),
+			JSON.stringify({
+				id,
+				requester: member.id,
+				owner: "fixture",
+				name: "project",
+				messageId,
+				at: Date.now(),
+				stateAt: 1,
+				error: "",
+				head: "Review it",
+				launchPid: 0,
+				state: "pending",
+				...fields,
+			}),
+		);
+	const pull = {
+		kind: "pr",
+		base: "main",
+		branch: "reviewed",
+		title: "Reviewed",
+		body: "Body",
+		labels: [],
+		sha: "a".repeat(40),
+		currentSha: "",
+		fork: false,
+		shared: false,
+		document: false,
+		template: "",
+		url: "",
+		approvesMerge: true,
+		mergeWhenGreen: false,
+	};
+	const session = {
+		kind: "session",
+		title: "Next slice",
+		prompt: "Work on it.",
+		dir: root,
+		worktree: null,
+		tmux: "",
+		tab: "",
+		created: false,
+		model: null,
+		document: false,
+		after: "https://github.com/fixture/project/pull/7",
+		merged: false,
+	};
+	const cases = [
+		["tap-merge", 96_021, pull, "m", "Merge when green is on."],
+		["tap-open", 96_022, pull, "l", "Rechecking the head before opening."],
+		["tap-drop", 96_023, pull, "c", "Not opening the PR."],
+		["tap-after", 96_024, session, "l", "The session opens when the pull request merges."],
+	];
+	for (const [id, messageId, fields] of cases) store(id, messageId, fields);
+	const decided = await member.tools
+		.get("approval")
+		.execute(
+			"instant",
+			{ kind: "decision", question: "Choose storage", context: "Keep it local", options: ["SQLite", "Files"] },
+			undefined,
+			undefined,
+			member.ctx,
+		);
+	const decision = decided.details.id;
+	const requestsLock = join(requests, "proposals.lock");
+	holdFreshLock(requestsLock);
+	const requested = tapAll(...cases.map(([id, messageId, , action]) => [`u:${id}:${action}`, messageId]), [
+		`u:${decision}:o0`,
+		requestOf(decision).messageId,
+	]);
+	await poller.pump(250);
+	check(
+		"every request card says what a tap does while the requests are locked",
+		JSON.stringify(requested()) === JSON.stringify([...cases.map(([, , , , toast]) => toast), "Request approved."]) &&
+			cases.every(([id]) => requestOf(id).state === "pending") &&
+			requestOf(decision).state === "pending",
+	);
+	for (const [id] of cases)
+		writeFileSync(
+			join(requests, `${id}.json`),
+			JSON.stringify({ ...requestOf(id), state: "retracted", stateAt: Date.now() }),
+		);
+	rmSync(requestsLock, { force: true });
+	await poller.pump(600);
+	check("the decision is recorded once the lock is free", requestOf(decision).state === "approved");
+	check(
+		"a request another session retracted after the toast stays retracted and its card says so",
+		cases.every(
+			([id, messageId]) =>
+				requestOf(id).state === "retracted" &&
+				/retracted/i.test(
+					JSON.stringify(called("editMessageText").findLast((call) => call.body.message_id === messageId)?.body ?? ""),
+				),
+		),
+	);
+
+	store("tap-view", 96_031, pull);
+	let releaseSends;
+	api.sendMessageGate = new Promise((resolve) => {
+		releaseSends = resolve;
+	});
+	const viewed = tapAll(["u:tap-view:v", 96_030]);
+	await poller.pump(250);
+	check(
+		"opening a request from the inbox is answered before the card is sent",
+		viewed()[0] === "Sending the request card.",
+	);
+	api.sendMessageGate = null;
+	releaseSends();
+	await poller.pump(200);
+	let releaseEdits;
+	api.editMessageGate = new Promise((resolve) => {
+		releaseEdits = resolve;
+	});
+	const paged = tapAll(["ib:0", 96_032], ["ib:0", 96_032]);
+	await poller.pump(250);
+	check(
+		"each page tap is answered while an earlier page is still being drawn",
+		paged().every((toast) => toast?.startsWith("Page 1 of ")),
+	);
+	api.editMessageGate = null;
+	releaseEdits();
+	await poller.pump(200);
+
+	const stt = transcriptionServer();
+	await stt.ready;
+	writeConfig({ stt: { url: stt.url() } });
+	poller.heartbeat();
+	await settle(60);
+	stt.replies.push("First by voice.");
+	let releaseTranscript;
+	stt.gate = new Promise((resolve) => {
+		releaseTranscript = resolve;
+	});
+	const target = (session, messageId) => {
+		const path = join(sessionsDir, `${session.id}.json`);
+		const current = JSON.parse(readFileSync(path, "utf8"));
+		writeFileSync(path, JSON.stringify({ ...current, recent: [...current.recent, messageId] }));
+	};
+	const typed = (text) => ({
+		update_id: ++update,
+		message: {
+			message_id: update,
+			date: 1,
+			chat: { id: CHAT },
+			text,
+			reply_to_message: { message_id: 96_040 },
+		},
+	});
+	target(member, 96_040);
+	const spoken = typed("");
+	delete spoken.message.text;
+	spoken.message.voice = { file_id: "slow", mime_type: "audio/ogg" };
+	api.queued.push(spoken, typed("Then typed."));
+	const during = tapAll(["x", 96_041]);
+	await poller.pump(300);
+	const offset = JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).offset;
+	check(
+		"a tap is answered while a voice note is being transcribed",
+		stt.requests.length === 1 && during()[0] === "That card is closed." && offset === update + 1,
+	);
+	check(
+		"the voice note and the message after it are kept on disk until they are handled",
+		readdirSync(updates).length === 2 && !member.steers.some((steer) => steerText(steer).includes("Then typed.")),
+	);
+	releaseTranscript();
+	await poller.pump(300);
+	await member.pump(300);
+	const heard = member.steers.map(steerText);
+	check(
+		"messages reach the session in the order they were sent",
+		heard.findIndex((text) => text.includes("First by voice.")) >= 0 &&
+			heard.findIndex((text) => text.includes("First by voice.")) <
+				heard.findIndex((text) => text.includes("Then typed.")) &&
+			readdirSync(updates).length === 0,
+	);
+
+	target(member, 96_040);
+	const left = typed("Left by a stopped poller.");
+	writeFileSync(join(updates, `${left.update_id}.json`), JSON.stringify(left));
+	writeFileSync(join(updates, `${++update}.json`), "{ torn");
+	await poller.pump(300);
+	await member.pump(300);
+	check(
+		"the next poller handles what a stopped one left, and a torn file holds up nothing",
+		member.steers.some((steer) => steerText(steer).includes("Left by a stopped poller.")) &&
+			readdirSync(updates).length === 0,
+	);
+
+	await stt.close();
+	for (const each of [member, conductor, poller]) await each.fire("session_shutdown");
+	process.env.PATH = savedPath;
+	rmSync(tasksDir, { recursive: true, force: true });
+	rmSync(requests, { recursive: true, force: true });
+	rmSync(join(stateDir, "poller.lock"), { force: true });
 	writeConfig();
 	clockSkew = 0;
 }
