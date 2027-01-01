@@ -8606,7 +8606,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		);
 		// The record carries the settled look, so a later edit cannot bring the retired buttons back.
 		const current = readSentRecord(messageId);
-		if (!taken || current === null) return;
+		if (!taken) return;
+		// A card that still offers a button can be settled by a later tap.
+		if (inline_keyboard.flat().some((button) => button.callback_data !== SETTLED_CALLBACK))
+			settledMessages.delete(messageId);
+		if (current === null) return;
 		recordSent(messageId, current.kind, current.text, current.session, current.payload, { inline_keyboard });
 	}
 
@@ -11010,6 +11014,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						};
 					});
 		if (settled === null) {
+			settleStaleTap(messageId);
 			await callTelegram(
 				cfg,
 				"answerCallbackQuery",
@@ -11025,24 +11030,35 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				card: `\u{1F3BC} **${title}** joined the task **${task.name}**.`,
 				lead: `The user joined ${title} to the task. It reads the member instruction from its next turn on.`,
 				toast: "Joined.",
+				keyboard: chosenKeyboard(["Join"]),
 			},
 			skipped: {
 				card: `\u{1F3BC} **${title}** was skipped for the task **${task.name}** and will not be proposed again.`,
 				lead: `The user skipped ${title}, so it will not be proposed again.`,
 				toast: "Skipped.",
+				keyboard: chosenKeyboard(["Skip"]),
 			},
 			gone: {
 				card: `\u{1F3BC} **${title}** closed before joining the task **${task.name}**, so nobody joined.`,
 				lead: `${title} closed before the user's Join, so nobody joined. Invite it again once it is resumed.`,
 				toast: "That session has closed, so nobody joined.",
+				keyboard: closedKeyboard("Session closed"),
 			},
 		}[outcome];
 		sendLead(task, wording.lead);
-		await callTelegram(
-			cfg,
-			"editMessageText",
-			{ chat_id: cfg.chatId, message_id: messageId, text: toTelegramHtml(wording.card), parse_mode: "HTML" },
-			15_000,
+		const body = {
+			chat_id: cfg.chatId,
+			message_id: messageId,
+			text: toTelegramHtml(wording.card),
+			parse_mode: "HTML",
+			reply_markup: { inline_keyboard: wording.keyboard },
+		};
+		detach(
+			() =>
+				settleMessage(messageId, (onRefused) =>
+					callTelegramRaw<TelegramMessage>(cfg, "editMessageText", body, 15_000, onRefused),
+				),
+			"invitation settle",
 		);
 		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callbackId, text: wording.toast }, 10_000);
 	}
@@ -11057,13 +11073,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	function findingButtons(finding: Finding): InlineButton[][] {
-		const tell: InlineButton[] =
-			finding.state === "open" && finding.suggested !== ""
-				? [{ text: "Tell the sessions", callback_data: `f:${finding.id}:t`, style: "primary" }]
-				: [];
+		const label = "Tell the sessions";
+		const tell: InlineButton =
+			finding.state === "open"
+				? { text: label, callback_data: `f:${finding.id}:t`, style: "primary" }
+				: deadButton(`\u2713 ${label}`);
 		return [
 			[
-				...tell,
+				...(finding.suggested === "" ? [] : [tell]),
 				{ text: "Resolved", callback_data: `f:${finding.id}:r`, style: "success" },
 				{ text: "Not a problem", callback_data: `f:${finding.id}:n` },
 			],
@@ -11238,7 +11255,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						return { task: { ...task, findings }, result: { task, finding } };
 					});
 		let toast = "That finding is no longer open.";
-		if (settled !== null) {
+		if (settled === null) {
+			const current = listTasks(TASKS_DIR)
+				.flatMap((task) => task.findings)
+				.find((f) => f.id === id);
+			if (current?.state === "told")
+				detach(() => settleKeyboard(messageId, findingButtons(current)), "told finding card");
+			else if (current?.state === "open") toast = "Nothing was done, because the conductor is not running.";
+			else settleStaleTap(messageId);
+		} else {
 			const { task, finding } = settled;
 			if (finding.state === "told" && conductor !== null) {
 				const from = {
@@ -11264,14 +11289,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				toast = `${chosen}.`;
 				detach(() => settleKeyboard(messageId, chosenKeyboard([chosen])), "finding settle");
 			}
-			if (finding.state === "told") {
-				await callTelegram(
-					cfg,
-					"editMessageReplyMarkup",
-					{ chat_id: cfg.chatId, message_id: messageId, reply_markup: { inline_keyboard: findingButtons(finding) } },
-					15_000,
-				);
-			}
+			if (finding.state === "told")
+				detach(() => settleKeyboard(messageId, findingButtons(finding)), "told finding card");
 		}
 		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callbackId, text: toast }, 10_000);
 	}
@@ -11362,7 +11381,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						return { task: { ...task, register }, result: { task, target } };
 					});
 		let toast = "That objection is no longer open.";
-		if (settled !== null) {
+		if (settled === null) settleStaleTap(messageId);
+		else {
 			const { task, target } = settled;
 			const chosen = answer === "o" ? "Overrule" : "Uphold";
 			if (task.members.some((m) => m.session === target.author)) {
