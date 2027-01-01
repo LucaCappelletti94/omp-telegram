@@ -1444,6 +1444,10 @@ interface RequestBase {
 	head: string;
 	/** The pid running the card's action, whatever its kind. */
 	launchPid: number;
+	/** The action of the button Luca tapped last, as in its callback data, absent before a tap. */
+	tapped?: string;
+	/** What the dead button of a card that closed without a tap says, when its state alone does not tell. */
+	ended?: string;
 }
 
 /** A model the requesting agent proposed for the session a card launches, resolved when it asked. */
@@ -8542,10 +8546,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	/** The latest settlement of each message still being sent, so an older one gives way to it. */
 	const settlements = new Map<number, number>();
 	let settlementSeq = 0;
+	/** The last settlement started for each message, which the next one waits for. */
+	const settling = new Map<number, Promise<boolean>>();
 
 	/**
 	 * Sends the edit that settles a message until Telegram takes it or refuses it for good, as for a deleted
-	 * message. A newer settlement of the same message or the session ending stops it.
+	 * message. A newer settlement of the same message or the session ending stops it. The newer one waits for an
+	 * edit already on its way, so Telegram never applies the older look last.
 	 */
 	async function settleMessage(
 		messageId: number,
@@ -8554,11 +8561,19 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		settlementSeq += 1;
 		const generation = settlementSeq;
 		settlements.set(messageId, generation);
+		const current = (): boolean => settlements.get(messageId) === generation;
+		const earlier = settling.get(messageId);
+		const attempt = (async (): Promise<boolean> => {
+			if (earlier !== undefined) await earlier;
+			const taken = current() ? await deliverUntilTaken(edit, current) : null;
+			return taken !== null && current();
+		})();
+		settling.set(messageId, attempt);
 		try {
-			const taken = await deliverUntilTaken(edit, () => settlements.get(messageId) === generation);
-			return taken !== null && settlements.get(messageId) === generation;
+			return await attempt;
 		} finally {
-			if (settlements.get(messageId) === generation) settlements.delete(messageId);
+			if (current()) settlements.delete(messageId);
+			if (settling.get(messageId) === attempt) settling.delete(messageId);
 		}
 	}
 
@@ -13446,7 +13461,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 		if (request.state === "pending") {
 			const merged = await changeRequest(request, { merged: true });
-			if (merged !== null) await redrawRequestCard(cfg, merged);
+			if (merged !== null) detach(() => redrawRequestCard(cfg, merged), "session card");
 			return;
 		}
 		const running = await changeRequest(request, {
@@ -13456,7 +13471,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			merged: true,
 		});
 		if (running === null) return;
-		await redrawRequestCard(cfg, running);
+		detach(() => redrawRequestCard(cfg, running), "session card");
 		await runSessionRequest(cfg, running);
 	}
 
@@ -14652,8 +14667,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const launches = action === "l" || (action === "d" && request.kind === "session" && request.model !== null);
 		if (request.state === "running") toast = "That request is already running.";
 		else if (request.state === "armed" && action !== "c") toast = "That session already waits for its pull request.";
-		else if (!["pending", "armed", "failed"].includes(request.state)) toast = `That request is ${request.state}.`;
-		else if (action === "m" && request.kind === "pr" && request.approvesMerge && request.state === "pending") {
+		else if (!["pending", "armed", "failed"].includes(request.state)) {
+			settleStaleRequestTap(cfg, callback.message?.message_id, request);
+			toast = `That request is ${request.state}.`;
+		} else if (action === "m" && request.kind === "pr" && request.approvesMerge && request.state === "pending") {
 			const switched = await changeRequest(request, { mergeWhenGreen: !request.mergeWhenGreen });
 			if (switched === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
 			else {
@@ -14668,6 +14685,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				request.kind === "session"
 					? `The fresh session proposal "${request.title}" was declined.`
 					: `The ${request.kind === "push" ? "push" : "PR"} proposal for ${request.owner}/${request.name} was declined.`,
+				{ tapped: action },
 			);
 			toast =
 				request.kind === "session"
@@ -14677,6 +14695,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						: "Not opening the PR.";
 		} else if (launches && request.kind === "session" && request.after !== "" && !request.merged) {
 			const armed = await changeRequest(request, {
+				tapped: action,
 				state: "armed",
 				stateAt: Date.now(),
 				launchModel: action === "l" && request.model !== null ? request.model.selector : "",
@@ -14692,14 +14711,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				stateAt: Date.now(),
 				launchPid: process.pid,
 				error: "",
+				tapped: action,
 				...(request.kind === "session"
 					? { created: false, launchModel: action === "l" && request.model !== null ? request.model.selector : "" }
 					: {}),
 			});
 			if (running === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
 			else {
+				detach(() => redrawRequestCard(cfg, running), "action card");
 				detach(async () => {
-					await redrawRequestCard(cfg, running);
 					if (running.kind === "push") await runPushRequest(cfg, running);
 					else if (running.kind === "session") await runSessionRequest(cfg, running);
 					else await runPrRequest(cfg, running);
@@ -14848,6 +14868,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			id: `${request.id}-merge`,
 			kind: "merge",
 			state: request.approvesMerge ? "armed" : "pending",
+			...(request.approvesMerge ? { tapped: "l" } : {}),
 			requester: request.requester,
 			...key,
 			sha: request.sha,
@@ -14938,7 +14959,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	): Promise<ApprovalRequest | null> {
 		const state = approvalTransition(request.kind, request.state, event);
 		if (state === request.state) return null;
-		const updated = await changeRequest(request, { ...changes, state, stateAt: Date.now() });
+		const choice = changes.choice ?? null;
+		const tapped = event === "decline" ? "c" : event !== "approve" ? undefined : choice === null ? "l" : `o${choice}`;
+		const updated = await changeRequest(request, {
+			...changes,
+			...(tapped === undefined ? {} : { tapped }),
+			...(state === "stale" && event === "closed" ? { ended: "PR closed" } : {}),
+			...(state === "done" && event === "merged" ? { ended: "Merged" } : {}),
+			state,
+			stateAt: Date.now(),
+		});
 		if (updated === null) return null;
 		if (!(event === "expire" && request.state === "approved"))
 			tellRequester(
@@ -14947,7 +14977,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			);
 		if (config !== null && !(updated.kind === "merge" && event === "approve" && state === "running")) {
 			const cfg = config;
-			detach(() => redrawRequestCard(cfg, updated), "approval card");
+			if (event === "retract") detach(() => deleteRequestCard(cfg, updated), "retracted approval card");
+			else detach(() => redrawRequestCard(cfg, updated), "approval card");
 		}
 		return updated;
 	}
@@ -14988,10 +15019,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						const armed = await changeRequest(updated, { state: "armed", stateAt: Date.now() });
 						if (armed !== null) {
 							ensureWatch(armed.requester, armed.url);
-							await redrawRequestCard(cfg, armed);
+							detach(() => redrawRequestCard(cfg, armed), "approval card");
 						}
 					}
-				}
+				} else settleStaleRequestTap(cfg, callback.message?.message_id, readRequest(request.id));
 			}
 		}
 		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text: toast }, 10_000);
@@ -15121,13 +15152,49 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		},
 	});
 
-	/** The card's buttons while its request waits on a tap. A running launch shows none until it settles. */
+	/** The buttons of a request's card, live while it waits for a tap and settled on the tap or the reason after. */
 	function requestButtons(request: RequestCard): InlineButton[][] {
-		const open = request.state === "pending" || request.state === "failed";
+		const offered = offeredRequestButtons(request);
+		if (requestStanding(request.state) === "waiting") return offered;
+		const buttonOf = (action: string): InlineButton | undefined =>
+			offered.flat().find((button) => button.callback_data === `u:${request.id}:${action}`);
+		const reason = endedWithoutTap(request);
+		const tapped = request.tapped === undefined ? undefined : buttonOf(request.tapped);
+		const named =
+			request.ended ?? `${request.state.charAt(0).toUpperCase()}${request.state.slice(1)}`.replace("-", " ");
+		const settled =
+			reason === "" && tapped !== undefined ? chosenKeyboard([tapped.text]) : closedKeyboard(reason || named);
+		const decline = buttonOf("c");
+		return request.state === "armed" && decline !== undefined ? [...settled, [decline]] : settled;
+	}
+
+	/** Why a request closed by itself, empty when it did not. */
+	function endedWithoutTap(request: RequestCard): string {
+		switch (request.state) {
+			case "superseded":
+				return "Superseded";
+			case "retracted":
+				return "Retracted";
+			case "expired":
+				return "Expired";
+			case "stale":
+				if (request.ended !== undefined) return request.ended;
+				return request.kind === "commit"
+					? "Worktree moved"
+					: request.kind === "push"
+						? "Remote moved"
+						: request.kind === "session"
+							? "PR closed"
+							: "Head moved";
+			default:
+				return "";
+		}
+	}
+
+	/** The buttons a request's card offers while it waits for a tap. */
+	function offeredRequestButtons(request: RequestCard): InlineButton[][] {
 		if (isApproval(request)) {
-			if (!open && request.state !== "armed") return [];
 			const decline = { text: "Not yet", callback_data: `u:${request.id}:c` };
-			if (request.state === "armed") return [[decline]];
 			if (request.kind === "decision")
 				return [
 					...request.options.map((option, index) => [{ text: option, callback_data: `u:${request.id}:o${index}` }]),
@@ -15145,28 +15212,24 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 		const proposed = request.kind === "launch" || request.kind === "session" ? request.model : null;
 		if (request.kind !== "launch") {
-			const closed = !open ? { disabled: {} } : {};
 			const launches: InlineButton[] =
 				proposed === null
 					? [
 							{
 								text: request.kind === "push" ? "Push" : request.kind === "session" ? "Launch" : "Open the PR",
 								callback_data: `u:${request.id}:l`,
-								style: open ? "success" : undefined,
-								...closed,
+								style: "success",
 							},
 						]
 					: [
 							{
 								text: `Launch on ${proposed.name}`,
 								callback_data: `u:${request.id}:l`,
-								style: open ? "success" : undefined,
-								...closed,
+								style: "success",
 							},
-							{ text: `Launch on ${proposed.defaultName}`, callback_data: `u:${request.id}:d`, ...closed },
+							{ text: `Launch on ${proposed.defaultName}`, callback_data: `u:${request.id}:d` },
 						];
-			const notYet: InlineButton = { text: "Not yet", callback_data: `u:${request.id}:c`, ...closed };
-			if (request.state === "armed") return [[{ text: "Not yet", callback_data: `u:${request.id}:c` }]];
+			const notYet: InlineButton = { text: "Not yet", callback_data: `u:${request.id}:c` };
 			if (proposed !== null) return [launches, [notYet]];
 			const row = [...launches, notYet];
 			if (request.kind !== "pr" || !request.approvesMerge || request.state !== "pending") return [row];
@@ -15180,7 +15243,6 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				],
 			];
 		}
-		if (!open) return [];
 		const cancel: InlineButton[] = [
 			{ text: "Cancel", callback_data: `u:${request.id}:c` },
 			{ text: "Upstreaming has already started", callback_data: `u:${request.id}:a` },
@@ -15271,16 +15333,26 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		};
 	}
 
-	/** Edits the request's card to its current state. */
+	/** Edits the request's card to its current state, which a later redraw of the card replaces. */
 	async function redrawRequestCard(cfg: Config, request: RequestCard): Promise<void> {
 		const messageId = request.messageId;
 		if (messageId === null) return;
-		await callTelegram(
-			cfg,
-			"editMessageText",
-			{ chat_id: cfg.chatId, message_id: messageId, ...requestMessage(request) },
-			15_000,
+		await settleMessage(messageId, (onRefused) =>
+			callTelegramRaw<TelegramMessage>(
+				cfg,
+				"editMessageText",
+				{ chat_id: cfg.chatId, message_id: messageId, ...requestMessage(request) },
+				15_000,
+				onRefused,
+			),
 		);
+	}
+
+	/** Shows a request's current state again on the card whose tap it no longer takes, and nothing on the board. */
+	function settleStaleRequestTap(cfg: Config, messageId: number | undefined, request: RequestCard | null): void {
+		if (messageId === undefined || messageId === readDashboard()?.messageId) return;
+		if (request === null) detach(() => settleKeyboard(messageId, closedKeyboard("Request gone")), "gone request card");
+		else if (request.messageId === messageId) detach(() => redrawRequestCard(cfg, request), "stale request card");
 	}
 
 	/**
@@ -15307,9 +15379,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			writePrivateJson(REQUESTS_DIR, `${request.id}.json`, { ...stored, messageId });
 			return stored;
 		});
-		if (current.messageId !== null) await retireRequestCopy(cfg, current.messageId);
+		const older = current.messageId;
+		if (older !== null) detach(() => retireRequestCopy(cfg, older), "older request card");
 		if (JSON.stringify(requestMessage(current)) !== JSON.stringify(message))
-			await redrawRequestCard(cfg, { ...current, messageId });
+			detach(() => redrawRequestCard(cfg, { ...current, messageId }), "request card");
 		return true;
 	}
 
@@ -15317,12 +15390,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	async function retireRequestCopy(cfg: Config, messageId: number): Promise<void> {
 		const target = { chat_id: cfg.chatId, message_id: messageId };
 		if ((await callTelegram<boolean>(cfg, "deleteMessage", target, 10_000)) === true) return;
-		await callTelegram(
-			cfg,
-			"editMessageReplyMarkup",
-			{ ...target, reply_markup: { inline_keyboard: closedKeyboard("Sent again below") } },
-			10_000,
-		);
+		await settleKeyboard(messageId, closedKeyboard("Sent again below"));
 	}
 
 	/** Sends every request waiting for a tap again, the newest last so it ends at the bottom of the chat. */
@@ -15482,8 +15550,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const request = readRequest(sep === -1 ? rest : rest.slice(0, sep));
 		const action = sep === -1 ? "" : rest.slice(sep + 1);
 		if (request === null) {
-			const messageId = callback.message?.message_id;
-			if (typeof messageId === "number") detach(() => stripKeyboard(messageId), "launch card retire");
+			settleStaleRequestTap(cfg, callback.message?.message_id, null);
 			await callTelegram(
 				cfg,
 				"answerCallbackQuery",
@@ -15522,8 +15589,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const open = request.state === "pending" || request.state === "failed";
 		const launches = action === "l" || (action === "d" && request.model !== null);
 		if (!open || (!launches && action !== "c" && action !== "a")) {
-			const messageId = callback.message?.message_id;
-			if (typeof messageId === "number") detach(() => stripKeyboard(messageId), "launch card retire");
+			settleStaleRequestTap(cfg, callback.message?.message_id, request);
 			await callTelegram(
 				cfg,
 				"answerCallbackQuery",
@@ -15537,6 +15603,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// The state write lands before the launch runs, so a tap queued behind it sees `launching`.
 			const launching: LaunchRequest = {
 				...request,
+				tapped: action,
 				state: "launching",
 				stateAt: now,
 				launchPid: process.pid,
@@ -15550,7 +15617,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		const state: LaunchRequestState = action === "c" ? "cancelled" : "already-started";
-		const settled: LaunchRequest = { ...request, state, stateAt: now, error: "" };
+		const settled: LaunchRequest = { ...request, tapped: action, state, stateAt: now, error: "" };
 		writePrivateJson(REQUESTS_DIR, `${request.id}.json`, settled);
 		tellRequester(
 			settled,
@@ -15684,19 +15751,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	async function deleteRequestCard(cfg: Config, request: RequestCard): Promise<void> {
 		const messageId = request.messageId;
 		if (messageId === null) return;
-		let refusal = "";
-		const deleted = await callTelegramRaw(
-			cfg,
-			"deleteMessage",
-			{ chat_id: cfg.chatId, message_id: messageId },
-			10_000,
-			(failure) => {
-				refusal = failure.description;
-				pi.logger.warn("telegram call failed", { ...failure });
-			},
-		);
-		if (deleted !== null || editVerdict(refusal) !== "gone") return;
-		await redrawRequestCard(cfg, request);
+		const target = { chat_id: cfg.chatId, message_id: messageId };
+		if ((await callTelegram<boolean>(cfg, "deleteMessage", target, 10_000)) === true) return;
+		detach(() => redrawRequestCard(cfg, request), "retracted request card");
 	}
 
 	const EDGE_WORDS: Record<EdgeType, string> = {

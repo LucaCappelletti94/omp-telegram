@@ -2635,9 +2635,123 @@ heading("waiting requests");
 					(call) =>
 						call.body.message_id === latest.messageId &&
 						call.body.text.includes("retracted") &&
-						call.body.reply_markup.inline_keyboard.length === 0,
+						settledAs(call, "Retracted"),
 				) &&
 				removed(api.calls).includes(third),
+		);
+
+		// Every state of every request kind, redrawn by a tap its card no longer takes.
+		const model = { selector: "x/astra", name: "Astra", reason: "It fits.", baseUrl: "", defaultName: "Opus" };
+		const fields = {
+			...latest,
+			...Object.fromEntries(
+				[
+					...["branch", "sha", "remote", "remoteUrl", "destination", "remoteSha", "currentSha", "next", "base"],
+					...["title", "body", "template", "prompt", "dir", "tmux", "tab", "slug", "problem", "doc", "docPath"],
+				].map((key) => [key, key]),
+			),
+			...{ commits: [], removed: [], count: 1, removedCount: 0, force: false, shared: false, labels: [], fork: false },
+			...{ document: false, created: false, worktree: "/tmp", tmuxWindow: null, launchModel: "", model: null },
+			...{ state: "done", error: "", launchPid: process.pid, launch: "", clone: "", choice: null, url: "", after: "" },
+		};
+		delete fields.tapped;
+		let card = 88_000;
+		const shownAfterTap = async (record) => {
+			const messageId = ++card;
+			const identifier = `look-${messageId}`;
+			save({ ...fields, at: Date.now(), stateAt: Date.now(), ...record, id: identifier, messageId });
+			await tap(`u:${identifier}:${record.kind === "decision" ? "o0" : "l"}`, messageId);
+			unlinkSync(join(requests, `${identifier}.json`));
+			return called("editMessageText")
+				.filter((call) => call.body.message_id === messageId)
+				.at(-1);
+		};
+		const session = { kind: "session", worktree: null };
+		for (const [record, label] of [
+			[{ kind: "push", tapped: "l" }, "\u2713 Push"],
+			[{ kind: "push", state: "declined", tapped: "c" }, "\u2713 Not yet"],
+			[{ kind: "push", state: "stale", tapped: "l" }, "Remote moved"],
+			[{ kind: "push", state: "superseded" }, "Superseded"],
+			[{ kind: "push", state: "expired", tapped: "l" }, "Expired"],
+			[{ kind: "push" }, "Done"],
+			[{ kind: "pr", tapped: "l" }, "\u2713 Open the PR"],
+			[{ kind: "pr", state: "stale", tapped: "l" }, "Head moved"],
+			[{ ...session, tapped: "l" }, "\u2713 Launch"],
+			[{ ...session, model, tapped: "l" }, "\u2713 Launch on Astra"],
+			[{ ...session, model, tapped: "d" }, "\u2713 Launch on Opus"],
+			[{ ...session, state: "stale", tapped: "l" }, "PR closed"],
+			[{ kind: "commit", state: "approved", tapped: "l" }, "\u2713 Approve commit"],
+			[{ kind: "commit", state: "stale" }, "Worktree moved"],
+			[{ kind: "decision", state: "approved", choice: 1, tapped: "o1" }, "\u2713 Luca chooses files"],
+			[{ kind: "merge", tapped: "l", ended: "Merged" }, "\u2713 Approve merge when green"],
+			[{ kind: "merge", ended: "Merged" }, "Merged"],
+			[{ kind: "merge", state: "stale", tapped: "l" }, "Head moved"],
+			[{ kind: "merge", state: "stale", tapped: "l", ended: "PR closed" }, "PR closed"],
+			[{ kind: "launch", state: "launched", tapped: "l" }, "\u2713 Launch"],
+			[{ kind: "launch", state: "already-started", tapped: "a" }, "\u2713 Upstreaming has already started"],
+			[{ kind: "launch", state: "already-started" }, "Already started"],
+		])
+			check(
+				`a ${record.kind} card that is ${record.state ?? "done"} settles on ${label}`,
+				settledAs(await shownAfterTap(record), label),
+			);
+		const armedCard = await shownAfterTap({ kind: "merge", state: "armed", tapped: "l" });
+		const armedButtons = armedCard?.body.reply_markup.inline_keyboard.flat() ?? [];
+		check(
+			"an armed merge settles its approval and keeps Not yet live",
+			armedButtons.length === 2 &&
+				armedButtons[0].text === "\u2713 Approve merge when green" &&
+				armedButtons[0].disabled !== undefined &&
+				armedButtons[1].text === "Not yet" &&
+				armedButtons[1].disabled === undefined,
+		);
+
+		const editsOf = (messageId) => called("editMessageText").filter((call) => call.body.message_id === messageId);
+		const picked = await decide("Choose format");
+		const pickedCard = requestOf(picked).messageId;
+		await tap(`u:${picked}:o1`, pickedCard);
+		check(
+			"a decision settles on the chosen option",
+			requestOf(picked).tapped === "o1" && settledAs(editsOf(pickedCard).at(-1), "\u2713 Luca chooses files"),
+		);
+
+		// The settled look replaces an edit still on its way, and only after it.
+		const ordered = await decide("Choose order");
+		const orderedCard = requestOf(ordered).messageId;
+		let releaseEdit;
+		api.editMessageGate = new Promise((resolve) => {
+			releaseEdit = resolve;
+		});
+		for (let taps = 0; taps < 3; taps++) await tap(`u:${ordered}:c`, orderedCard);
+		const whileHeld = editsOf(orderedCard).length;
+		api.editMessageGate = null;
+		releaseEdit();
+		await settle(100);
+		check(
+			"only the newest look follows the edit already on its way",
+			whileHeld === 1 && editsOf(orderedCard).length === 2 && settledAs(editsOf(orderedCard).at(-1), "\u2713 Not yet"),
+		);
+
+		const retractedEarly = await decide("Choose nothing yet");
+		const retractedCard = requestOf(retractedEarly).messageId;
+		await member.tools
+			.get("approval")
+			.execute("retract", { action: "retract", id: retractedEarly }, undefined, undefined, member.ctx);
+		await settle(100);
+		check(
+			"a retracted approval leaves the chat",
+			removed(api.calls).includes(retractedCard) && editsOf(retractedCard).length === 0,
+		);
+
+		const boardFile = join(root, "notify-telegram/dashboard.json");
+		const board = existsSync(boardFile) ? readFileSync(boardFile, "utf8") : null;
+		writeFileSync(boardFile, JSON.stringify({ messageId: 77_001, text: "board", pinned: true, page: 0 }));
+		await tap("u:missing-request:l", 77_001);
+		if (board === null) rmSync(boardFile, { force: true });
+		else writeFileSync(boardFile, board);
+		check(
+			"a board tap on a request that is gone keeps the board's buttons",
+			!called("editMessageReplyMarkup").some((call) => call.body.message_id === 77_001),
 		);
 	} finally {
 		api.failMethods = [];
@@ -17966,7 +18080,7 @@ else if (args.startsWith("api graphql")) {
 		"a tapped session waits while its pull request is open",
 		requestOf(waitingId).state === "armed" &&
 			opened() === beforeMerge &&
-			sessionButtons(waitingId).join() === "Not yet" &&
+			sessionButtons(waitingId).join() === "\u2713 Launch,Not yet" &&
 			sessionEdit(waitingId).text.includes("opens when"),
 	);
 	setPull("OPEN", { unreadable: true });
@@ -19836,7 +19950,7 @@ esac
 		String(ownCard?.text).includes("Task:") && String(ownCard?.text).includes("Model:"),
 		ownCard?.text,
 	);
-	check("the settled card carries no buttons", ownCard?.reply_markup.inline_keyboard.length === 0);
+	check("the settled card keeps the tapped button", settledAs({ body: ownCard }, "\u2713 Launch"));
 	await deliver();
 	check("the requester is told the outcome", told("upstream/it-rejects-valid-x"));
 	const launchOutcome = up.customs.find((c) => String(c.message.content).includes("opened branch"));
@@ -19943,11 +20057,7 @@ esac
 	await settle(300);
 	check("a Cancel tap closes the request", requestOf(cancelId).state === "cancelled");
 	const cancelCard = await waitForEdit(requestOf(cancelId).messageId, (e) => String(e.text).includes("Cancelled"));
-	check(
-		"the cancelled card settles without buttons",
-		cancelCard !== undefined && cancelCard.reply_markup.inline_keyboard.length === 0,
-		cancelCard?.text,
-	);
+	check("the cancelled card settles on Cancel", settledAs({ body: cancelCard }, "\u2713 Cancel"), cancelCard?.text);
 	check("no tool runs for a cancelled request", ghText() === "" && gitText() === "" && tmuxText() === "");
 	await deliver();
 	check("the requester is told the cancel", told("cancelled on Telegram"));
@@ -20622,8 +20732,8 @@ esac
 		);
 		const launchingCard = await waitForEdit(slowLaunching.messageId, (e) => String(e.text).includes("Launching"));
 		check(
-			"the launching card drops its buttons with its text",
-			launchingCard !== undefined && launchingCard.reply_markup.inline_keyboard.length === 0,
+			"the launching card settles on Launch at once",
+			settledAs({ body: launchingCard }, "\u2713 Launch"),
 			JSON.stringify(launchingCard?.reply_markup),
 		);
 		await tap(slowId, "c");
@@ -20799,7 +20909,7 @@ esac
 		check(
 			"a refused delete settles the card instead",
 			(lastEdit(foreignCard)?.text ?? "").includes("Retracted") &&
-				lastEdit(foreignCard)?.reply_markup.inline_keyboard.length === 0,
+				settledAs({ body: lastEdit(foreignCard) }, "Retracted"),
 		);
 		api.deleteRefusals = [];
 		api.failMethods = ["deleteMessage"];
@@ -20818,8 +20928,8 @@ esac
 			reTransientRes.content[0].text,
 		);
 		check(
-			"the transient card keeps its buttons",
-			lastEdit(requestOf(reTransientId).messageId) === undefined && cardKeyboard(reTransientId).flat().length === 3,
+			"a card Telegram does not delete keeps one dead button",
+			settledAs({ body: lastEdit(requestOf(reTransientId).messageId) }, "Retracted"),
 		);
 		const cardlessId = "01a070f9-0000-0000-0000-000000000003";
 		const now = Date.now();
@@ -20971,10 +21081,8 @@ esac
 		await up.pump(400);
 		check("a tap on a gone request is closed", toasts().at(-1) === "That request is closed.", toasts().join("|"));
 		check(
-			"the gone card keyboard is stripped",
-			called("editMessageReplyMarkup").some(
-				(c) => c.body.message_id === goneCard && c.body.reply_markup.inline_keyboard.length === 0,
-			),
+			"the gone card keeps one dead button",
+			called("editMessageReplyMarkup").some((c) => c.body.message_id === goneCard && settledAs(c, "Request gone")),
 		);
 		await tap(cancelId, "l");
 		check("a tap on a closed request is closed", toasts().at(-1) === "That request is closed.");
@@ -21331,10 +21439,7 @@ esac
 		const expireCard = await waitForEdit(requestOf(expireId).messageId, (e) =>
 			String(e.text).includes("expired after seven days"),
 		);
-		check(
-			"an expired card greys out without buttons",
-			expireCard !== undefined && expireCard.reply_markup.inline_keyboard.length === 0,
-		);
+		check("an expired card keeps one dead button", settledAs({ body: expireCard }, "Expired"));
 		check("a year old request file is pruned with the graph", !existsSync(join(requestsDir, `${oldId}.json`)));
 		check("a crashed card expires without a send", requestOf(crashedId).state === "expired");
 		await deliver();
