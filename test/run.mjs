@@ -17109,6 +17109,25 @@ heading("notify_push");
 			cut.error,
 		);
 	}
+	writeFileSync(
+		hook,
+		`#!/bin/sh\ntouch '${hookStarted}'\nwhile [ ! -e '${hookReleased}' ]; do sleep 0.05; done\necho printed after the restart >&2\nexit 1\n`,
+		{ mode: 0o755 },
+	);
+	const refusing = await orphanPush("Refused push", 200_000);
+	writeFileSync(hookReleased, "");
+	const refusedLate = await recoverPush(refusing);
+	check(
+		"a push refused after its poller died reports what its hook printed since",
+		refusedLate.state === "failed" &&
+			refusedLate.error.startsWith("Interrupted before") &&
+			refusedLate.error.includes("printed after the restart"),
+		refusedLate.error,
+	);
+	check(
+		"the output of a push is readable by its owner only",
+		(statSync(join(requests, `${refusing}.push.log`), { throwIfNoEntry: false })?.mode & 0o777) === 0o600,
+	);
 	const unlisted = requestOf((await invoke()).details.id);
 	writeFileSync(
 		join(requests, `${unlisted.id}.json`),
@@ -21555,6 +21574,7 @@ esac
 				}),
 			);
 		}
+		writeFileSync(join(requestsDir, `${oldId}.push.log`), "old output\n");
 		jump(7 * 24 * 3_600_000 + 10_000);
 		up.heartbeat();
 		await settle(300);
@@ -21565,6 +21585,7 @@ esac
 		);
 		check("an expired card keeps one dead button", settledAs({ body: expireCard }, "Expired"));
 		check("a year old request file is pruned with the graph", !existsSync(join(requestsDir, `${oldId}.json`)));
+		check("a year old push output is pruned with its request", !existsSync(join(requestsDir, `${oldId}.push.log`)));
 		check("a crashed card expires without a send", requestOf(crashedId).state === "expired");
 		await deliver();
 		check("the requester is told the expiry", told("expired after seven days"));
