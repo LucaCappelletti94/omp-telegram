@@ -14618,6 +14618,55 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		return pushUrl;
 	}
 
+	function pushArguments(request: PushRequest): string[] {
+		return [
+			"-C",
+			request.worktree,
+			"push",
+			...(request.force ? [`--force-with-lease=refs/heads/${request.branch}:${request.remoteSha}`] : []),
+			"--",
+			request.remote,
+			`${request.sha}:refs/heads/${request.branch}`,
+		];
+	}
+
+	/** The process group of a push still running after its poller died, or null. */
+	function survivingPush(request: PushRequest): number | null {
+		const commandLine = `${["git", ...pushArguments(request)].join("\0")}\0`;
+		let entries: string[];
+		try {
+			entries = readdirSync("/proc");
+		} catch {
+			return null;
+		}
+		for (const entry of entries) {
+			if (!/^\d+$/u.test(entry)) continue;
+			try {
+				if (readFileSync(`/proc/${entry}/cmdline`, "utf8") === commandLine) return Number(entry);
+			} catch {
+				// The process has exited.
+			}
+		}
+		return null;
+	}
+
+	/** Settles a push whose poller died, once its process has ended. One past the push bound is stopped first. */
+	async function recoverPushRequest(cfg: Config, request: PushRequest): Promise<void> {
+		const group = survivingPush(request);
+		if (group !== null) {
+			const overdue = Date.now() - request.stateAt - PUSH_TIMEOUT_MS;
+			if (overdue < 0) return;
+			try {
+				process.kill(-group, overdue < ACTION_REQUEST_TIMEOUT_MS ? "SIGTERM" : "SIGKILL");
+			} catch {
+				// The group has already exited.
+			}
+			return;
+		}
+		const claimed = await changeRequest(request, { launchPid: process.pid, stateAt: Date.now() });
+		if (claimed !== null) await runPushRequest(cfg, claimed, true);
+	}
+
 	async function runPushRequest(cfg: Config, request: PushRequest, recover = false): Promise<void> {
 		try {
 			const remoteUrl = await pushGit(request.worktree, ["config", "--get", `remote.${request.remote}.url`]);
@@ -14647,18 +14696,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const refusal = defaultBranchRefusal(remoteState, request.branch);
 			if (refusal !== null) throw new Error(refusal);
 			await pushGit(request.worktree, ["cat-file", "-e", `${request.sha}^{commit}`]);
-			const pushed = await runGitGroup(
-				[
-					"-C",
-					request.worktree,
-					"push",
-					...(request.force ? [`--force-with-lease=refs/heads/${request.branch}:${request.remoteSha}`] : []),
-					"--",
-					request.remote,
-					`${request.sha}:refs/heads/${request.branch}`,
-				],
-				PUSH_TIMEOUT_MS,
-			);
+			const pushed = await runGitGroup(pushArguments(request), PUSH_TIMEOUT_MS);
 			if (pushed.stopped) {
 				const error = `git push was stopped after ${PUSH_TIMEOUT_MS / 60_000} minutes. Last output:\n${clipEnd(pushed.stderr, 300)}`;
 				await settleActionRequest(cfg, request, "failed", `Push failed. ${error}`, { error });
@@ -15811,10 +15849,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						detach(async () => {
 							if (request.kind === "pr") await recoverPrRequest(cfg, request);
 							else if (request.kind === "session") await recoverSessionRequest(cfg, request);
-							else {
-								const claimed = await changeRequest(request, { launchPid: process.pid, stateAt: Date.now() });
-								if (claimed !== null) await runPushRequest(cfg, claimed, true);
-							}
+							else await recoverPushRequest(cfg, request);
 						}, "proposal recovery");
 					} else if (["pending", "armed", "failed"].includes(request.state) && now - request.at > REQUEST_EXPIRY_MS) {
 						detach(

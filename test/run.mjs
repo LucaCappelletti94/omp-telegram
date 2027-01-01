@@ -17064,6 +17064,47 @@ heading("notify_push");
 		landed.state === "done" && remoteFeature() === landed.sha,
 		landed.error,
 	);
+	/** Starts a push held by its hook, then records that its poller died `age` milliseconds after the tap. */
+	const orphanPush = async (subject, age) => {
+		rmSync(hookReleased, { force: true });
+		rmSync(hookStarted, { force: true });
+		git("-C", directory, "commit", "--allow-empty", "-m", subject);
+		const { id } = (await invoke()).details;
+		await tap(id, "l", false);
+		const deadline = performance.now() + 4000;
+		while (!existsSync(hookStarted) && performance.now() < deadline) await settle(20);
+		const orphan = { ...requestOf(id), stateAt: Date.now() - age, launchPid: 999_999_999 };
+		writeFileSync(join(requests, `${id}.json`), JSON.stringify(orphan));
+		return id;
+	};
+	const recoverPush = async (id) => {
+		const deadline = performance.now() + 4000;
+		while (requestOf(id).state === "running" && performance.now() < deadline) {
+			requester.heartbeat();
+			await settle(50);
+		}
+		return requestOf(id);
+	};
+	const surviving = await orphanPush("Surviving push", 200_000);
+	requester.heartbeat();
+	await settle(500);
+	check("a push that outlives its poller stays running", requestOf(surviving).state === "running");
+	writeFileSync(hookReleased, "");
+	const survived = await recoverPush(surviving);
+	check(
+		"a push that outlives its poller is reported as pushed once it lands",
+		survived.state === "done" && remoteFeature() === survived.sha,
+		survived.error,
+	);
+	const overdue = await orphanPush("Overdue push", 1_900_000);
+	const overdueHook = Number(readFileSync(hookStarted, "utf8"));
+	const cut = await recoverPush(overdue);
+	check(
+		"a push that outlives its poller is stopped at its bound",
+		cut.state === "failed" && !existsSync(`/proc/${overdueHook}`) && remoteFeature() === cut.remoteSha,
+		cut.error,
+	);
+	writeFileSync(hookReleased, "");
 	unlinkSync(hook);
 	git("-C", directory, "commit", "--allow-empty", "-m", "Renamed default");
 	const renamed = await invoke();
