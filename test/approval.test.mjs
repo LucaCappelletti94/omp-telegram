@@ -8,8 +8,7 @@ import {
 	mergeAnswer,
 	nightHour,
 	nightWindow,
-	sendConductorStatus,
-	waitingFingerprint,
+	statusIsNews,
 	waitingItems,
 } from "../approval.ts";
 
@@ -79,12 +78,40 @@ for (const kind of ["commit", "decision", "push", "pr"])
 	});
 test("spent commit approval survives a moved head", () =>
 	assert.equal(approvalTransition("commit", "approved", "moved"), "approved"));
-for (const trigger of ["user", "automatic", "agent", "job"]) {
-	for (const changed of [false, true])
-		for (const question of [false, true])
-			test(`conductor ${trigger} changed ${changed} question ${question}`, () => {
-				assert.equal(sendConductorStatus(trigger, changed, question), changed || trigger === "user" || question);
-			});
+const shownGreen = { messageId: 5, red: false, finished: false, question: "" };
+const plain = { red: false, finished: false, question: "" };
+test("a turn the user started always gets a message", () => {
+	assert.equal(statusIsNews("user", plain, shownGreen, false), true);
+});
+for (const trigger of ["automatic", "agent", "job"]) {
+	test(`${trigger} status before any shown one gets a message`, () =>
+		assert.equal(statusIsNews(trigger, plain, null, false), true));
+	test(`${trigger} status gets a message only for new needs and finished work`, () => {
+		const red = { ...plain, red: true };
+		const finished = { ...plain, finished: true };
+		const asking = { ...plain, question: "Which one?" };
+		const cases = [
+			[plain, shownGreen, false, false],
+			[plain, { ...shownGreen, red: true }, false, false],
+			[plain, { ...shownGreen, finished: true }, false, false],
+			[red, shownGreen, false, true],
+			[red, { ...shownGreen, red: true }, false, false],
+			[finished, shownGreen, false, true],
+			[finished, { ...shownGreen, red: true }, false, true],
+			[finished, { ...shownGreen, finished: true }, false, false],
+			[asking, shownGreen, false, true],
+			[asking, { ...shownGreen, question: "Which one?" }, true, false],
+			[asking, { ...shownGreen, question: "Which one?" }, false, true],
+			[asking, { ...shownGreen, question: "Another?" }, true, true],
+		];
+		for (const [status, shown, open, news] of cases)
+			assert.equal(statusIsNews(trigger, status, shown, open), news, JSON.stringify([status, shown, open]));
+	});
+	test(`${trigger} status replaces an undelivered one unless it asks`, () => {
+		const unsent = { ...shownGreen, messageId: null };
+		assert.equal(statusIsNews(trigger, plain, unsent, false), true);
+		assert.equal(statusIsNews(trigger, plain, { ...unsent, question: "Which one?" }, true), false);
+	});
 }
 test("a merge answer without a usable status is no result", () => {
 	for (const body of ["", "null", '{"message":"Not Found","status":"404"}', '{"status":"pending","details":{}}'])
@@ -118,12 +145,6 @@ test("inbox pages reserve room for navigation buttons", () => {
 	const entries = Array.from({ length: 80 }, (_, index) => ({ id: index, line: "x" }));
 	assert.equal(inboxPage(entries, 0, 1800, 36).entries.length, 36);
 	assert.equal(inboxPage(entries, 0, 1800, 36).pages, 3);
-});
-test("waiting fingerprint ignores ordering and duplicates", () => {
-	assert.equal(
-		waitingFingerprint([{ id: "b" }, { id: "a" }, { id: "a" }]),
-		waitingFingerprint([{ id: "a" }, { id: "b" }]),
-	);
 });
 test("waiting items exclude armed merges and already answered statuses", () => {
 	const result = waitingItems({

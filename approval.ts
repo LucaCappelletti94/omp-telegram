@@ -178,14 +178,30 @@ export function waitingItems(input: {
 	];
 }
 
-/** Fingerprints identities independently of presentation order. */
-export function waitingFingerprint(items: readonly WaitingItem[]): string {
-	return JSON.stringify([...new Set(items.map((item) => item.id))].sort());
+/** What a turn-end status tells the user, as far as news is judged by it. */
+export interface StatusNeeds {
+	red: boolean;
+	/** The session waits on nothing and asks nothing. */
+	finished: boolean;
+	/** The question with its choices, empty when it asks none. */
+	question: string;
 }
 
-/** Selects conductor notifications from the turn's cause and waiting list. */
-export function sendConductorStatus(trigger: TurnTrigger, changed: boolean, question: boolean): boolean {
-	return changed || trigger === "user" || question;
+/** The last status message of a session, its id null until Telegram takes it. */
+export interface ShownStatus extends StatusNeeds {
+	messageId: number | null;
+}
+
+/** Whether a status deserves a new message. `open` tells whether the session's question still waits on the user. */
+export function statusIsNews(
+	trigger: TurnTrigger,
+	status: StatusNeeds,
+	shown: ShownStatus | null,
+	open: boolean,
+): boolean {
+	if (trigger === "user" || shown === null || (shown.messageId === null && !open)) return true;
+	if (status.question !== "") return !open || status.question !== shown.question;
+	return (status.red && !shown.red) || (status.finished && !shown.finished);
 }
 
 /** Estimates the offline hour from recent evening and overnight taps. */
