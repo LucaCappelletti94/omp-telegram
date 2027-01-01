@@ -2887,14 +2887,18 @@ function questionKeyboard(ask: PendingAsk, question: AskQuestion): InlineButton[
 	return rows;
 }
 
-/** The options stay visible but dead, with the chosen answers ticked. */
-function settledKeyboard(labels: string[], chosen: Set<string>): InlineButton[][] {
-	return packRows(
-		labels.map((label) => ({
-			text: buttonText(`${chosen.has(label) ? "\u2713 " : ""}${label}`),
-			callback_data: SETTLED_CALLBACK,
-		})),
-	);
+function deadButton(text: string): InlineButton {
+	return { text: buttonText(text), callback_data: SETTLED_CALLBACK, disabled: {} };
+}
+
+/** What a settled card keeps of its buttons: the tapped ones, ticked and dead. */
+function chosenKeyboard(labels: string[]): InlineButton[][] {
+	return packRows(labels.map((label) => deadButton(`\u2713 ${label}`)));
+}
+
+/** The one dead button of a card that closed without a tap, naming the reason. */
+function closedKeyboard(reason: string): InlineButton[][] {
+	return [[deadButton(reason)]];
 }
 
 const execFileAsync = promisify(execFile);
@@ -4018,6 +4022,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	let standingQuestion: StandingQuestion | null = null;
 	let shownStatus: ShownStatus | null = null;
 	let closeOfferMessageId: number | null = null;
+	/** The message whose close button was tapped, which already shows the tap when the session shuts down. */
+	let closeTapMessageId: number | null = null;
 	let closeOfferGeneration = 0;
 	/** Set once a validated close tap is running, so a queued duplicate cannot run it twice. */
 	let closing = false;
@@ -4530,7 +4536,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** The user's own input answers every open question: it unpins, stops unsent ones and settles the standing one. */
-	function retireQuestions(ctx: ExtensionContext, settlement: string, settled?: InlineButton[][]): void {
+	function retireQuestions(ctx: ExtensionContext, settlement: string, settled: InlineButton[][]): void {
 		detach(() => unpinRed(ctx), "answer unpin");
 		closeReplyQuestion();
 		const standing = standingQuestion;
@@ -5448,7 +5454,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					machine ||= restarted;
 					// The ask died with its process. The restored agent asks again if it still needs to.
 					const question = record.question;
-					if (question !== null) detach(() => stripKeyboard(question), "crashed ask close");
+					if (question !== null)
+						detach(() => settleKeyboard(question, closedKeyboard("Session crashed")), "crashed ask close");
 				}
 				if (!restorable && record !== null) retireRecordedPin(record);
 				unlinkSync(join(SESSIONS_DIR, entry));
@@ -5654,42 +5661,24 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
-	/**
-	 * Drops a message's close buttons and keeps any choices riding on the same keyboard. `sent` is the keyboard of
-	 * a message whose record is not written yet.
-	 */
-	async function dropCloseButtons(messageId: number, sent?: InlineButton[][]): Promise<void> {
-		const cfg = config;
-		if (cfg === null) return;
-		const closes = (button: InlineButton): boolean => /^[kx]:/u.test(button.callback_data);
-		const keyboardOf = (record: SentRecord | null): InlineButton[][] | undefined =>
-			(record?.replyMarkup as { inline_keyboard?: InlineButton[][] } | undefined)?.inline_keyboard;
-		const rows = (sent ?? keyboardOf(readSentRecord(messageId)) ?? [])
-			.map((row) => row.filter((button) => !closes(button)))
-			.filter((row) => row.length > 0);
-		// The caller's own answer may settle the question in the same tick, and its dead buttons must stay dead.
-		await Promise.resolve();
-		if (rows.length > 0 && standingQuestion?.messageId !== messageId) return;
-		const dropped = await callTelegram(
-			cfg,
-			"editMessageReplyMarkup",
-			{ chat_id: cfg.chatId, message_id: messageId, reply_markup: { inline_keyboard: rows } },
-			10_000,
-		);
-		const current = readSentRecord(messageId);
-		// A settlement that landed meanwhile already recorded the keyboard it left.
-		if (dropped === null || current === null || keyboardOf(current)?.flat().some(closes) !== true) return;
-		recordSent(messageId, current.kind, current.text, current.session, current.payload, { inline_keyboard: rows });
+	/** The buttons on record for a message, without the Listen row, or undefined when no keyboard is on record. */
+	function recordedButtons(messageId: number): InlineButton[] | undefined {
+		const markup = readSentRecord(messageId)?.replyMarkup as { inline_keyboard?: InlineButton[][] } | undefined;
+		return markup?.inline_keyboard?.flat();
 	}
 
-	/** The green-summary close button: strip the button, then let the ordinary shutdown path run. */
-	async function closeSessionFromTelegram(messageId: number | undefined): Promise<void> {
-		if (messageId !== undefined && closeOfferMessageId === messageId) closeOfferMessageId = null;
+	/** Settles a close offer on the tapped button, so the buttons are dead even if the message cannot be deleted. */
+	async function settleCloseTap(messageId: number, tapped: string): Promise<void> {
+		closeTapMessageId = messageId;
+		if (closeOfferMessageId === messageId) closeOfferMessageId = null;
+		const label = recordedButtons(messageId)?.find((button) => button.callback_data === tapped)?.text;
+		await settleKeyboard(messageId, chosenKeyboard([label ?? "Close this session"]));
+	}
+
+	/** Lets the ordinary shutdown path run and takes the tmux pane with it. */
+	async function closeSessionFromTelegram(messageId?: number, tapped = ""): Promise<void> {
 		try {
-			if (typeof messageId === "number" && standingQuestion?.messageId !== messageId) {
-				// A standing question is rewritten by session_shutdown; a plain summary only loses its button.
-				await stripKeyboard(messageId);
-			}
+			if (messageId !== undefined) await settleCloseTap(messageId, tapped);
 		} finally {
 			scheduleTmuxPaneKill();
 			sessionCtx?.shutdown();
@@ -5697,12 +5686,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** Removes this session's outgoing and routed incoming messages, reports the refusals, and shuts the pane down. */
-	async function closeAndClearFromTelegram(): Promise<void> {
+	async function closeAndClearFromTelegram(messageId: number, tapped: string): Promise<void> {
 		if (config === null) {
 			scheduleTmuxPaneKill();
 			sessionCtx?.shutdown();
 			return;
 		}
+		detach(() => settleCloseTap(messageId, tapped), "close tap settle");
 		const cfg = config;
 		const outgoing = new Set<number>();
 		for (const name of listJson(SENT_DIR)) {
@@ -5763,14 +5753,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** The close offer dies the moment new work starts; a stale destructive button invites accidents. */
-	function retireCloseOffer(withEdit: boolean): void {
+	function retireCloseOffer(reason: string): void {
 		closeOfferGeneration += 1;
 		const messageId = closeOfferMessageId;
 		if (messageId === null) return;
 		closeOfferMessageId = null;
 		if (sessionCtx !== null) writeSessionRecord(sessionCtx);
-		if (!withEdit) return;
-		detach(() => dropCloseButtons(messageId), "close-offer retire");
+		detach(() => settleKeyboard(messageId, closedKeyboard(reason)), "close-offer retire");
 	}
 
 	/** One line per omp pane, read from the same pane titles that drive the tmux tabs. Listing panes, not windows,
@@ -7116,6 +7105,33 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		writeFileAtomic(join(dir, `${updateId}.json`), JSON.stringify(entry), 0o600);
 	}
 
+	/** Whether an open completion card about the session is this message, whose close buttons act on that session. */
+	function completionCardOf(session: string, messageId: number | undefined): boolean {
+		return listTasks(TASKS_DIR).some((task) =>
+			task.findings.some(
+				(finding) =>
+					finding.kind === "completed" &&
+					(finding.state === "open" || finding.state === "told") &&
+					finding.messageId === messageId &&
+					finding.sessions.includes(session),
+			),
+		);
+	}
+
+	/**
+	 * The toast for a tap on a card its session's record no longer lists as open, or null for an open one. The tap
+	 * is delivered either way, because the session alone decides what it does.
+	 */
+	function closedCardToast(owner: string, data: string, messageId: number): string | null {
+		const record = readSessionRecord(owner);
+		if (data.startsWith("k:") || data.startsWith("x:"))
+			return record?.closeOffer === messageId || completionCardOf(owner, messageId)
+				? null
+				: "That close offer is no longer current.";
+		const open = data.startsWith("c:") ? record?.standing?.id === data.split(":")[1] : record?.question === messageId;
+		return open ? null : "That question is closed.";
+	}
+
 	/** Keeps the user's half of one uniquely routed exchange so a close-and-clear can clear it too. */
 	function trackIncoming(messageId: number, target: string): void {
 		if (!isTelegramMessageId(messageId)) return;
@@ -7456,19 +7472,23 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					cwd: owner.record.cwd,
 				};
 		const picker = callback.message.message_id;
+		const inline_keyboard = gone ? closedKeyboard("No longer waiting") : chosenKeyboard([badgeOf(owner.record)]);
 		// Toasted and delivered already, so the presses queued behind this one need not wait for the edit.
 		detach(
 			() =>
-				sendOrEdit(
-					cfg,
-					"editMessageText",
-					{ chat_id: cfg.chatId, message_id: picker, reply_markup: { inline_keyboard: [] } },
-					closing,
-					"",
-					sentSession === undefined ? null : "notice",
-					undefined,
-					undefined,
-					sentSession,
+				settleMessage(picker, (onRefused) =>
+					sendOrEdit(
+						cfg,
+						"editMessageText",
+						{ chat_id: cfg.chatId, message_id: picker, reply_markup: { inline_keyboard } },
+						closing,
+						"",
+						sentSession === undefined ? null : "notice",
+						undefined,
+						undefined,
+						sentSession,
+						onRefused,
+					),
 				),
 			"session picker close",
 		);
@@ -7512,24 +7532,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const message = callback.message;
 		if (!fresh || message === undefined) return;
 		// Only the keyboard is edited, so the question's own text and formatting survive untouched.
-		const settled = (message.reply_markup?.inline_keyboard ?? []).map((row) =>
-			row.map((button) => ({
-				text: buttonText(`${button.callback_data === callback.data ? "\u2713 " : ""}${button.text}`),
-				callback_data: SETTLED_CALLBACK,
-				disabled: {},
-			})),
-		);
-		if (settled.length === 0) return;
-		detach(
-			() =>
-				callTelegram(
-					cfg,
-					"editMessageReplyMarkup",
-					{ chat_id: cfg.chatId, message_id: message.message_id, reply_markup: { inline_keyboard: settled } },
-					10_000,
-				),
-			"external question close",
-		);
+		const tapped = message.reply_markup?.inline_keyboard.flat().find((button) => button.callback_data === data);
+		if (tapped === undefined) return;
+		detach(() => settleKeyboard(message.message_id, chosenKeyboard([tapped.text])), "external question close");
 	}
 
 	function isStatusQuestion(record: SentRecord): boolean {
@@ -8022,18 +8027,19 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				);
 				return;
 			}
-			// A press on a settled question's dead buttons is not a routing failure, and saying the
+			// A press on a settled card's dead buttons is not a routing failure, and saying the
 			// session is gone claims something alarming and untrue.
 			if (callback.data === SETTLED_CALLBACK) {
 				await callTelegram(
 					cfg,
 					"answerCallbackQuery",
-					{ callback_query_id: callback.id, text: "That question is already answered." },
+					{ callback_query_id: callback.id, text: "That card is closed." },
 					10_000,
 				);
 				return;
 			}
 			const owner = routeByAskId(callback.data.split(":")[1] ?? "");
+			const closed = owner === null ? null : closedCardToast(owner, callback.data, callback.message.message_id);
 			// Delivered first: every wording below describes work already done, and a toast must not
 			// promise a delivery the write that follows it could still fail to make.
 			if (owner !== null) {
@@ -8047,7 +8053,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// first thing that can retire it.
 			if (owner === null) {
 				const messageId = callback.message.message_id;
-				detach(() => stripKeyboard(messageId), "orphan ask retire");
+				detach(() => settleKeyboard(messageId, closedKeyboard("Session gone")), "orphan ask retire");
 			}
 			await callTelegram(
 				cfg,
@@ -8057,15 +8063,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					text:
 						owner === null
 							? "That question's session is gone."
-							: callback.data.startsWith("k:")
-								? "Closing the session."
-								: callback.data.startsWith("x:")
-									? "Closing the session and clearing its messages."
-									: callback.data.startsWith("c:")
-										? "Starting the next turn."
-										: // Whether the press still fits the open question is decided in the session, which
-											// discards a tap the ask has moved past. The poller reports only what it did.
-											"Sent to that session.",
+							: closed !== null
+								? closed
+								: callback.data.startsWith("k:")
+									? "Closing the session."
+									: callback.data.startsWith("x:")
+										? "Closing the session and clearing its messages."
+										: callback.data.startsWith("c:")
+											? "Starting the next turn."
+											: "Sent to that session.",
 				},
 				10_000,
 			);
@@ -8524,7 +8530,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			() => showing() && ask.messageId === null,
 		);
 		if (sent !== null && ask.messageId !== sent.message_id) {
-			await settleQuestionMessage(sent.message_id, `${messageHead(ask.ctx)}\n\n${question.question}`, ask.outcome);
+			await settleQuestionMessage(
+				sent.message_id,
+				`${messageHead(ask.ctx)}\n\n${question.question}`,
+				`${ask.outcome}.`,
+				closedKeyboard(ask.outcome),
+			);
 		}
 	}
 
@@ -8533,50 +8544,79 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	let settlementSeq = 0;
 
 	/**
-	 * Settled options survive as dead grey buttons. `settled`, not `keep`, which now means an untruncatable tail.
-	 * The edit is sent until Telegram takes it or refuses it for good, as for a deleted message. A newer settlement
-	 * of the same message or the session ending stops it. The question never waits on it, because its answer was
-	 * taken before.
+	 * Sends the edit that settles a message until Telegram takes it or refuses it for good, as for a deleted
+	 * message. A newer settlement of the same message or the session ending stops it.
 	 */
+	async function settleMessage(
+		messageId: number,
+		edit: (onRefused: (failure: TelegramFailure) => void) => Promise<TelegramMessage | null>,
+	): Promise<boolean> {
+		settlementSeq += 1;
+		const generation = settlementSeq;
+		settlements.set(messageId, generation);
+		try {
+			const taken = await deliverUntilTaken(edit, () => settlements.get(messageId) === generation);
+			return taken !== null && settlements.get(messageId) === generation;
+		} finally {
+			if (settlements.get(messageId) === generation) settlements.delete(messageId);
+		}
+	}
+
+	/** Replaces a message's buttons with its settled look and leaves its text and its Listen button standing. */
+	async function settleKeyboard(messageId: number, inline_keyboard: InlineButton[][]): Promise<void> {
+		if (config === null) return;
+		const cfg = config;
+		const shown = readSentRecord(messageId);
+		const reply_markup = withListenButton({ inline_keyboard }, shown?.kind, shown?.text ?? "");
+		const taken = await settleMessage(messageId, (onRefused) =>
+			callTelegramRaw<TelegramMessage>(
+				cfg,
+				"editMessageReplyMarkup",
+				{ chat_id: cfg.chatId, message_id: messageId, reply_markup },
+				10_000,
+				onRefused,
+			),
+		);
+		// The record carries the settled look, so a later edit cannot bring the retired buttons back.
+		const current = readSentRecord(messageId);
+		if (!taken || current === null) return;
+		recordSent(messageId, current.kind, current.text, current.session, current.payload, { inline_keyboard });
+	}
+
+	/** Settles the card of a tap that came too late, unless it already shows how it was settled. */
+	function settleStaleTap(messageId: number | undefined): void {
+		if (messageId === undefined || settlements.has(messageId)) return;
+		if (recordedButtons(messageId)?.every((button) => button.callback_data === SETTLED_CALLBACK) === true) return;
+		detach(() => settleKeyboard(messageId, closedKeyboard("No longer open")), "stale tap settle");
+	}
+
+	/** Settles a question with its result under its text. The question never waits on it, because its answer was taken before. */
 	async function settleQuestionMessage(
 		messageId: number | null,
 		head: string,
 		result: string,
-		settled?: InlineButton[][],
+		inline_keyboard: InlineButton[][],
 	): Promise<void> {
 		if (config === null || messageId === null) return;
 		const owner = sessionCtx;
 		if (pinnedMessageId === messageId && owner !== null) {
 			detach(() => unpinRed(owner), "settled pin cleanup");
 		}
-		const inline_keyboard =
-			settled === undefined
-				? []
-				: settled.map((row) => row.map((button) => ({ ...button, callback_data: SETTLED_CALLBACK, disabled: {} })));
 		const cfg = config;
-		settlementSeq += 1;
-		const generation = settlementSeq;
-		settlements.set(messageId, generation);
-		try {
-			await deliverUntilTaken(
-				(onRefused) =>
-					sendOrEdit(
-						cfg,
-						"editMessageText",
-						{ chat_id: cfg.chatId, message_id: messageId, reply_markup: { inline_keyboard } },
-						`${head}\n\n${result}`,
-						"",
-						null,
-						undefined,
-						undefined,
-						undefined,
-						onRefused,
-					),
-				() => settlements.get(messageId) === generation,
-			);
-		} finally {
-			if (settlements.get(messageId) === generation) settlements.delete(messageId);
-		}
+		await settleMessage(messageId, (onRefused) =>
+			sendOrEdit(
+				cfg,
+				"editMessageText",
+				{ chat_id: cfg.chatId, message_id: messageId, reply_markup: { inline_keyboard } },
+				`${head}\n\n${result}`,
+				"",
+				null,
+				undefined,
+				undefined,
+				undefined,
+				onRefused,
+			),
+		);
 	}
 
 	/** The current question's message, under the same head the live message carried. Past the last question there is nothing to settle. */
@@ -8584,11 +8624,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		ask: PendingAsk,
 		messageId: number | null,
 		result: string,
-		settled?: InlineButton[][],
+		reason: string,
 	): Promise<void> {
 		const question = ask.questions[ask.index];
 		if (question === undefined) return;
-		await settleQuestionMessage(messageId, `${messageHead(ask.ctx)}\n\n${question.question}`, result, settled);
+		const head = `${messageHead(ask.ctx)}\n\n${question.question}`;
+		await settleQuestionMessage(messageId, head, result, closedKeyboard(reason));
 	}
 
 	/**
@@ -8702,17 +8743,24 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (sent === null) standingQuestion = { id, messageId: null, labels, head: settlementHead };
 		} else if (sent !== null) {
 			// A late message may only close its own buttons, never republish the standing slot.
+			const superseding = standingQuestion !== null;
 			await settleQuestionMessage(
 				sent.message_id,
 				settlementHead,
-				standingQuestion !== null ? "Superseded by a newer question." : "This question is no longer active.",
+				superseding ? "Superseded by a newer question." : "This question is no longer active.",
+				closedKeyboard(superseding ? "Superseded" : "No longer open"),
 			);
 		}
 		lastNotifiedAt = Date.now();
 		writeSessionRecord(ctx);
 		if (recorded.urgency === "red") await pinRed(ctx, sent, pinGeneration);
 		if (superseded !== null && ownsSlot()) {
-			await settleQuestionMessage(superseded.messageId, superseded.head, "Superseded by a newer question.");
+			await settleQuestionMessage(
+				superseded.messageId,
+				superseded.head,
+				"Superseded by a newer question.",
+				closedKeyboard("Superseded"),
+			);
 		}
 	}
 
@@ -8738,10 +8786,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const shown = ask.custom[ask.index] ?? (chosen.length === 0 ? "no selection" : chosen.join(", "));
 		if (answered !== undefined && messageId !== null) {
 			const head = `${messageHead(ask.ctx)}\n\n${answered.question}`;
-			const settled = settledKeyboard(
-				answered.options.map((option) => option.label),
-				new Set(chosen),
-			);
+			// A written answer replaces the options ticked before it.
+			const written = ask.custom[ask.index] !== undefined;
+			const settled =
+				written || chosen.length === 0
+					? closedKeyboard(written ? "Answered by message" : "Nothing selected")
+					: chosenKeyboard(chosen);
 			detach(
 				() => settleQuestionMessage(messageId, head, `**Answered:** ${shown}`, settled),
 				"answered question close",
@@ -8758,10 +8808,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** A tap on an earlier question or on an option that does not exist answers nothing. */
-	function applyCallback(ask: PendingAsk, payload: string): void {
+	function applyCallback(ask: PendingAsk, payload: string, messageId: number | undefined): void {
 		const [action, tag, rawIndex, rawOption] = payload.split(":");
 		const question = ask.questions[ask.index];
-		if (tag !== ask.askId || Number.parseInt(rawIndex ?? "", 10) !== ask.index || question === undefined) return;
+		if (tag !== ask.askId || Number.parseInt(rawIndex ?? "", 10) !== ask.index || question === undefined) {
+			if (messageId !== ask.messageId) settleStaleTap(messageId);
+			return;
+		}
 
 		if (action === "d") {
 			advance(ask);
@@ -8982,9 +9035,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		return { type: "text", text: `The user's Telegram message below replies to this message you sent:\n\n${replied}` };
 	}
 
-	/** Tells the user a tap missed its question, without holding up the entries queued behind it. */
+	/** Tells the user why what they sent did nothing, without holding up the entries queued behind it. */
 	function staleNotice(owner: ExtensionContext, text: string): void {
-		detach(() => sessionNotice(owner, text), "stale tap notice");
+		detach(() => sessionNotice(owner, text), "stale notice");
 	}
 
 	/** Sequential: two taps in one poll batch must see each other's state. */
@@ -9058,7 +9111,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						continue;
 					}
 					// An agent message steers or starts a turn, so the completion offer is stale on arrival.
-					retireCloseOffer(true);
+					retireCloseOffer("Superseded");
 					deliverAgentMessage(message);
 					continue;
 				}
@@ -9074,7 +9127,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					entry.kind === "redo" ||
 					(entry.kind === "callback" && !entry.value.startsWith("k:") && !entry.value.startsWith("x:"))
 				) {
-					retireCloseOffer(true);
+					retireCloseOffer("Superseded");
 				}
 				// A reply or an answer means attention is on this session: put its window in front for the return.
 				if (
@@ -9094,7 +9147,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							ask.messageId = null;
 							if (sessionCtx !== null) writeSessionRecord(sessionCtx);
 							detach(
-								() => settleAskMessage(ask, hidden, "Question hidden. It stays open at the terminal."),
+								() => settleAskMessage(ask, hidden, "Question hidden. It stays open at the terminal.", "Hidden"),
 								"hidden question close",
 							);
 						}
@@ -9103,11 +9156,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							standingQuestion = null;
 							if (sessionCtx !== null) writeSessionRecord(sessionCtx);
 							detach(
-								() => settleQuestionMessage(standing.messageId, standing.head, "Question hidden."),
+								() =>
+									settleQuestionMessage(
+										standing.messageId,
+										standing.head,
+										"Question hidden.",
+										closedKeyboard("Hidden"),
+									),
 								"hidden standing question close",
 							);
 						}
-						retireCloseOffer(true);
+						retireCloseOffer("Hidden");
 					}
 					const stopping = sessionCtx;
 					if (entry.value === "stop" && stopping !== null) {
@@ -9142,30 +9201,22 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				}
 				if (entry.kind === "callback" && (entry.value.startsWith("k:") || entry.value.startsWith("x:"))) {
 					const clears = entry.value.startsWith("x:");
-					if (
-						closing ||
-						turnActive ||
-						pendingAsk !== null ||
-						entry.messageId === undefined ||
-						(closeOfferMessageId !== entry.messageId &&
-							// The conductor's open completion card about this session carries its close buttons too.
-							!listTasks(TASKS_DIR).some((task) =>
-								task.findings.some(
-									(f) =>
-										f.kind === "completed" &&
-										(f.state === "open" || f.state === "told") &&
-										f.messageId === entry.messageId &&
-										f.sessions.includes(sessionId),
-								),
-							))
-					) {
-						// A destructive press from an old or duplicated keyboard is an accident waiting to happen.
-						staleNotice(owner, "That close offer is no longer current, so the session stayed open.");
+					if (closing) continue;
+					const tapped = entry.messageId;
+					// The conductor's open completion card about this session carries its close buttons too.
+					const offered =
+						tapped !== undefined && (closeOfferMessageId === tapped || completionCardOf(sessionId, tapped));
+					if (!offered) {
+						settleStaleTap(tapped);
+						continue;
+					}
+					if (turnActive || pendingAsk !== null) {
+						staleNotice(owner, "This session is working, so it stayed open.");
 						continue;
 					}
 					closing = true;
-					if (clears) await closeAndClearFromTelegram();
-					else await closeSessionFromTelegram(entry.messageId);
+					if (clears) await closeAndClearFromTelegram(tapped, entry.value);
+					else await closeSessionFromTelegram(tapped, entry.value);
 					return;
 				}
 				if (entry.kind === "callback" && entry.value.startsWith("c:")) {
@@ -9179,7 +9230,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							retireQuestions(
 								sessionCtx,
 								label === undefined ? "This question is closed." : `**Chosen:** ${label}`,
-								label === undefined ? undefined : settledKeyboard(standing.labels, new Set([label])),
+								label === undefined ? closedKeyboard("No longer open") : chosenKeyboard([label]),
 							);
 						}
 						if (label !== undefined) {
@@ -9188,17 +9239,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							replyOwedAt = Date.now();
 						}
 					} else {
-						staleNotice(owner, "That question is closed. It was superseded or already answered.");
+						settleStaleTap(entry.messageId);
 					}
 					continue;
 				}
 				if (entry.kind === "callback") {
 					if (ask !== null) {
 						answer(entry.messageId);
-						applyCallback(ask, entry.value);
+						applyCallback(ask, entry.value, entry.messageId);
 						replyOwedAt = Date.now();
 					} else {
-						staleNotice(owner, "That question is closed. It was answered or cancelled at the terminal.");
+						settleStaleTap(entry.messageId);
 					}
 					continue;
 				}
@@ -9299,7 +9350,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	function answerFromTelegram(ctx: ExtensionContext, target: number | undefined): void {
 		const open = [standingQuestion?.messageId, replyQuestionMessageId, pinnedMessageId];
 		if (target !== undefined && !open.includes(target)) return;
-		retireQuestions(ctx, "Answered on Telegram.");
+		retireQuestions(ctx, "Answered on Telegram.", closedKeyboard("Answered by message"));
 	}
 
 	/** Every tool's Telegram calls are made while the agent waits on it, which `sendWithRetry` reads to fail fast. */
@@ -9398,7 +9449,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				index: 0,
 				messageId: null,
 				renders: 0,
-				outcome: "This question is no longer active.",
+				outcome: "No longer open",
 				selected: questions.map(() => new Set<string>()),
 				custom: questions.map(() => undefined),
 				finish: remote.resolve,
@@ -9421,8 +9472,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			try {
 				const winner = await Promise.race([local, answered]);
 				if (winner.kind === "local") {
-					ask.outcome = "Answered at the terminal.";
-					detach(() => settleAskMessage(ask, ask.messageId, ask.outcome), "terminal-answer edit");
+					ask.outcome = "Answered at the terminal";
+					detach(() => settleAskMessage(ask, ask.messageId, `${ask.outcome}.`, ask.outcome), "terminal-answer edit");
 					return winner.value;
 				}
 
@@ -9441,9 +9492,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				};
 			} catch (error) {
 				const aborted = error instanceof Error && /cancel|abort/iu.test(error.message);
-				if (aborted) ask.outcome = "Cancelled at the terminal.";
+				if (aborted) ask.outcome = "Cancelled at the terminal";
 				const closed = ask.messageId;
-				detach(() => settleAskMessage(ask, closed, ask.outcome), "cancelled question close");
+				detach(() => settleAskMessage(ask, closed, `${ask.outcome}.`, ask.outcome), "cancelled question close");
 				throw error;
 			} finally {
 				if (pendingAsk === ask) pendingAsk = null;
@@ -11163,18 +11214,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					);
 				}
 				toast = `${chosen}.`;
-				await callTelegram(
-					cfg,
-					"editMessageReplyMarkup",
-					{
-						chat_id: cfg.chatId,
-						message_id: messageId,
-						reply_markup: {
-							inline_keyboard: settledKeyboard(done ? ["Not done"] : ["Resolved", "Not a problem"], new Set([chosen])),
-						},
-					},
-					15_000,
-				);
+				detach(() => settleKeyboard(messageId, chosenKeyboard([chosen])), "finding settle");
 			}
 			if (finding.state === "told") {
 				await callTelegram(
@@ -11286,16 +11326,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					{ to: target.author },
 				);
 			}
-			await callTelegram(
-				cfg,
-				"editMessageReplyMarkup",
-				{
-					chat_id: cfg.chatId,
-					message_id: messageId,
-					reply_markup: { inline_keyboard: settledKeyboard(["Uphold", "Overrule"], new Set([chosen])) },
-				},
-				15_000,
-			);
+			detach(() => settleKeyboard(messageId, chosenKeyboard([chosen])), "objection settle");
 			toast = answer === "o" ? "Overruled." : "Upheld.";
 		}
 		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callbackId, text: toast }, 10_000);
@@ -15286,11 +15317,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	async function retireRequestCopy(cfg: Config, messageId: number): Promise<void> {
 		const target = { chat_id: cfg.chatId, message_id: messageId };
 		if ((await callTelegram<boolean>(cfg, "deleteMessage", target, 10_000)) === true) return;
-		const dead: InlineButton = { text: "Sent again below", callback_data: SETTLED_CALLBACK, disabled: {} };
 		await callTelegram(
 			cfg,
 			"editMessageReplyMarkup",
-			{ ...target, reply_markup: { inline_keyboard: [[dead]] } },
+			{ ...target, reply_markup: { inline_keyboard: closedKeyboard("Sent again below") } },
 			10_000,
 		);
 	}
@@ -18915,7 +18945,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		chainHop = 0;
 		statusBlockUsed = false;
 		recoveryTurn = false;
-		retireQuestions(ctx, "Answered at the terminal.");
+		retireQuestions(ctx, "Answered at the terminal.", closedKeyboard("Answered at the terminal"));
 	});
 
 	// The agent loop is the only truthful "working" signal: `input` also fires for
@@ -18932,7 +18962,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		waitingOnJob = false;
 		statusBlockUsed = false;
 		// A turn started by a lease, a PR watch or another session leaves the user's open question standing.
-		retireCloseOffer(true);
+		retireCloseOffer("Superseded");
 		approvalWaiting = false;
 		typingSentAt = 0;
 		draftText = "";
@@ -19309,6 +19339,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const cfg = config;
 		const footer = usageFooter();
 		if (edits !== null) {
+			// The message shows the new status from here, so a settlement still being retried must not reach it.
+			settlements.delete(edits);
 			const edited = await deliverUntilTaken(
 				(onRefused) =>
 					sendOrEdit(
@@ -19519,7 +19551,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							closeOfferMessageId = messageId;
 							writeSessionRecord(ctx);
 						} else if (messageId !== null) {
-							detach(() => stripKeyboard(messageId), "late close-offer retire");
+							detach(() => settleKeyboard(messageId, closedKeyboard("Superseded")), "late close-offer retire");
 						}
 					}
 					// A buttonless question replaces a standing one only once it shows.
@@ -19529,7 +19561,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						standingQuestion = null;
 						writeSessionRecord(ctx);
 						detach(
-							() => settleQuestionMessage(superseded.messageId, superseded.head, "Superseded by a newer question."),
+							() =>
+								settleQuestionMessage(
+									superseded.messageId,
+									superseded.head,
+									"Superseded by a newer question.",
+									closedKeyboard("Superseded"),
+								),
 							"superseded standing question close",
 						);
 					}
@@ -19668,14 +19706,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 		unsubscribeInput?.();
 		unsubscribeInput = null;
-		if (!keepForRestore) retireCloseOffer(true);
+		if (!keepForRestore) retireCloseOffer("Session closed");
 		const ask = pendingAsk;
 		if (ask !== null) {
 			pendingAsk = null;
 			const messageId = ask.messageId;
 			ask.messageId = null;
 			if (config !== null) {
-				detach(() => settleAskMessage(ask, messageId, "This question is no longer active."), "pending-question close");
+				detach(
+					() => settleAskMessage(ask, messageId, "This question is no longer active.", "Session closed"),
+					"pending-question close",
+				);
 			}
 		}
 		// A restore after the reboot or a restart adopts the standing question and the red pin, and a dismiss retires them.
@@ -19685,7 +19726,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (sessionCtx !== null) writeSessionRecord(sessionCtx);
 			if (config !== null) {
 				detach(
-					() => settleQuestionMessage(standing.messageId, standing.head, "**Session closed.**"),
+					() =>
+						settleQuestionMessage(
+							standing.messageId,
+							standing.head,
+							"**Session closed.**",
+							closedKeyboard("Session closed"),
+						),
 					"standing-question close",
 				);
 			}
@@ -19725,7 +19772,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					},
 					result: null,
 				}));
-				for (const { messageId } of cards) detach(() => stripKeyboard(messageId), "completion card settle");
+				for (const { messageId } of cards) {
+					if (messageId === closeTapMessageId) continue;
+					detach(() => settleKeyboard(messageId, closedKeyboard("Session closed")), "completion card settle");
+				}
 			}
 			await leaveTasks(sessionId, "was closed");
 		}

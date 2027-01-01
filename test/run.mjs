@@ -347,6 +347,16 @@ const holdFreshLock = (path) => {
 	utimesSync(path, now, now);
 };
 const called = (method) => api.calls.filter((c) => c.method === method);
+/** Whether an edit leaves exactly these labels, all dead. */
+const settledAs = (call, ...labels) => {
+	const buttons = call?.body.reply_markup?.inline_keyboard.flat() ?? [];
+	return (
+		buttons.length === labels.length &&
+		buttons.every(
+			(button, index) => button.text === labels[index] && button.callback_data === "x" && button.disabled !== undefined,
+		)
+	);
+};
 /** What the user wrote in a steered message, which follows the reference block a reply carries. */
 const steerText = (steer) => (typeof steer?.text === "string" ? steer.text : (steer?.text?.at(-1)?.text ?? ""));
 /** The reference block a reply carries ahead of the user's text, empty for a message that replies to nothing. */
@@ -2832,6 +2842,25 @@ for (const role of ["session", "conductor"]) {
 			record(worker.id).closeOffer === repeated.edited[0].body.message_id,
 	);
 
+	// Telegram answers the edit that retires the close offer with a server error, and the same message offers it again.
+	const offered = record(worker.id).closeOffer;
+	api.failMethods = ["editMessageReplyMarkup"];
+	api.failStatus = 500;
+	await wake();
+	api.failMethods = [];
+	delete api.failStatus;
+	const reoffered = await end("Every review is still merged.");
+	const afterReoffer = api.calls.length;
+	await settle(2500);
+	check(
+		"a retirement Telegram refused never reaches the status that replaced it",
+		reoffered.edited[0]?.body.message_id === offered &&
+			record(worker.id).closeOffer === offered &&
+			!api.calls
+				.slice(afterReoffer)
+				.some((call) => call.method === "editMessageReplyMarkup" && call.body.message_id === offered),
+	);
+
 	// The first red one is refused for a server error and is outdated before Telegram answers again.
 	await typed();
 	await end("Review seven runs.");
@@ -4419,6 +4448,24 @@ const multiResult = await runMulti;
 check("multi-select keeps every toggle", multiResult.details.selectedOptions.join(",") === "linux,windows");
 check("tag is stable across asks", askId.startsWith(tag2));
 
+const runNone = two.tools.get("ask").execute("c3n", multi, undefined, undefined, stubbornCtx(two.ctx, {}));
+await settle(150);
+const noneCard = lastCall("sendMessage");
+const noneAsk = noneCard.body.reply_markup.inline_keyboard[0][0].callback_data.split(":")[1];
+writeFileSync(join(inboxOf(two.id), "305.json"), JSON.stringify({ kind: "callback", value: `d:${noneAsk}:0` }));
+await two.pump(120);
+await runNone;
+await settle(50);
+check(
+	"a Done without a selection says so on one dead button",
+	settledAs(
+		called("editMessageText")
+			.filter((c) => c.body.message_id === noneCard.result.message_id)
+			.at(-1),
+		"Nothing selected",
+	),
+);
+
 const pair = {
 	questions: [
 		{ id: "q1", question: "First?", options: askOpts("yes", "no") },
@@ -5166,9 +5213,7 @@ heading("a session resumed while another omp holds it");
 	const sleptPick = lastCall("sendMessage")
 		.body.reply_markup.inline_keyboard.flat()
 		.find((b) => b.text.startsWith("Postgres")).callback_data;
-	const closedBeforeSleep = called("sendMessage").filter((c) =>
-		String(c.body.text).includes("That question is closed"),
-	).length;
+	const closedBeforeSleep = called("editMessageReplyMarkup").filter((c) => settledAs(c, "No longer open")).length;
 	jump(10 * 60_000);
 	await resumed.pump(120);
 	check(
@@ -5196,8 +5241,7 @@ heading("a session resumed while another omp holds it");
 	);
 	check(
 		"and the waiting instance does not answer it as a closed question",
-		called("sendMessage").filter((c) => String(c.body.text).includes("That question is closed")).length ===
-			closedBeforeSleep,
+		called("editMessageReplyMarkup").filter((c) => settledAs(c, "No longer open")).length === closedBeforeSleep,
 	);
 	// A holder that stops writing while the waiting instance stays awake is hung, and is taken over.
 	for (let step = 0; step < 13; step++) {
@@ -5262,8 +5306,7 @@ heading("a session resumed while another omp holds it");
 	const heldPick = lastCall("sendMessage")
 		.body.reply_markup.inline_keyboard.flat()
 		.find((b) => b.text.startsWith("Postgres")).callback_data;
-	const closedNotices = () =>
-		called("sendMessage").filter((c) => String(c.body.text).includes("That question is closed")).length;
+	const closedNotices = () => called("editMessageReplyMarkup").filter((c) => settledAs(c, "No longer open")).length;
 	const closedBefore = closedNotices();
 	api.queued = [
 		{
@@ -6328,22 +6371,22 @@ check(
 		closing.body.text.includes("Proceed?") &&
 		closing.body.text.includes("Cancelled at the terminal"),
 );
-check(
-	"the keyboard is explicitly cleared",
-	Array.isArray(closing.body.reply_markup?.inline_keyboard) && closing.body.reply_markup.inline_keyboard.length === 0,
-);
+check("a cancelled question keeps one dead button", settledAs(closing, "Cancelled at the terminal"));
 
-// A press on the retired question must be answered, not swallowed.
+// A press on a closed card whose buttons still look live settles the card.
 const beforeStale = called("sendMessage").length;
-writeFileSync(join(inboxOf(esc.id), "950.json"), JSON.stringify({ kind: "callback", value: "o:zzzzz-1:0:0" }));
+writeFileSync(
+	join(inboxOf(esc.id), "950.json"),
+	JSON.stringify({ kind: "callback", value: "o:zzzzz-1:0:0", messageId: 950_001 }),
+);
 await esc.pump(200);
-check("a press on a closed question gets a reply", called("sendMessage").length === beforeStale + 1);
-check("the reply explains the question is closed", lastCall("sendMessage").body.text.includes("closed"));
 check(
-	"a stale question notice begins with session context",
-	lastCall("sendMessage").body.text.startsWith(
-		`\u{1F535} ${badgeLineOf(esc.id)}\nTask: subql [${record(esc.id).tag}] | Model: openai/gpt-5.6-sol | Tmux: not attached`,
-	),
+	"a press on a closed question settles its card without a message",
+	called("sendMessage").length === beforeStale &&
+		settledAs(
+			called("editMessageReplyMarkup").findLast((c) => c.body.message_id === 950_001),
+			"No longer open",
+		),
 );
 
 // Answering at the terminal must also clear the keyboard.
@@ -6355,7 +6398,7 @@ await okRun;
 await settle(150);
 const answeredEdit = lastCall("editMessageText");
 check("answering at the terminal retires the message", answeredEdit.body.text.includes("Answered at the terminal"));
-check("and clears its keyboard", answeredEdit.body.reply_markup.inline_keyboard.length === 0);
+check("and keeps one dead button", settledAs(answeredEdit, "Answered at the terminal"));
 
 // Answering on telegram must clear the keyboard of each question it walks past.
 const walkState = {};
@@ -6376,14 +6419,7 @@ const walkAsk = lastCall("sendMessage").body.reply_markup.inline_keyboard[0][0].
 writeFileSync(join(inboxOf(esc.id), "960.json"), JSON.stringify({ kind: "callback", value: `o:${walkAsk}:0:1` }));
 await esc.pump(250);
 const firstClosed = lastCall("editMessageText");
-check(
-	"the answered question keeps its options as dead buttons",
-	firstClosed.body.reply_markup.inline_keyboard.flat().every((b) => b.disabled !== undefined),
-);
-check(
-	"the chosen option is ticked",
-	firstClosed.body.reply_markup.inline_keyboard.flat().some((b) => b.text === "\u2713 y"),
-);
+check("the answered question keeps only the chosen option, ticked and dead", settledAs(firstClosed, "\u2713 y"));
 check("the first question shows its answer", firstClosed.body.text.includes("Answered:"));
 writeFileSync(join(inboxOf(esc.id), "961.json"), JSON.stringify({ kind: "callback", value: `o:${walkAsk}:1:0` }));
 await esc.pump(250);
@@ -7007,11 +7043,7 @@ check(
 	"the question message is retired with the choice",
 	retired.body.text.includes("Chosen:") && retired.body.text.includes("Review the diff"),
 );
-check(
-	"its options stay visible but dead, the choice ticked",
-	retired.body.reply_markup.inline_keyboard.flat().every((b) => b.disabled !== undefined) &&
-		retired.body.reply_markup.inline_keyboard.flat().some((b) => b.text === "\u2713 Review the diff"),
-);
+check("only the choice stays, ticked and dead", settledAs(retired, "\u2713 Review the diff"));
 check(
 	"selected standing answer retains context and question",
 	retired.body.text.startsWith(
@@ -7019,13 +7051,18 @@ check(
 	) && retired.body.text.includes("How should we proceed?"),
 );
 
-// A second press on the same, now cleared, question is told it is closed.
-writeFileSync(join(inboxOf(tq.id), "991.json"), JSON.stringify({ kind: "callback", value: tqButton.callback_data }));
+// A second press from a phone that still shows the buttons leaves the settled card as it is.
+const settledEdits = () => called("editMessageText").length + called("editMessageReplyMarkup").length;
+writeFileSync(
+	join(inboxOf(tq.id), "991.json"),
+	JSON.stringify({ kind: "callback", value: tqButton.callback_data, messageId: retired.body.message_id }),
+);
 const beforeStale2 = called("sendMessage").length;
+const editsBeforeStale2 = settledEdits();
 await tq.pump(250);
 check(
-	"a stale press is answered with a closure notice",
-	called("sendMessage").length === beforeStale2 + 1 && lastCall("sendMessage").body.text.includes("closed"),
+	"a second press keeps the tick and sends nothing",
+	called("sendMessage").length === beforeStale2 && settledEdits() === editsBeforeStale2,
 );
 
 // A new question supersedes an old one.
@@ -7062,9 +7099,18 @@ check(
 		supersededStanding.body.text.includes("Use the first choice?") &&
 		supersededStanding.body.text.includes("Superseded by a newer question"),
 );
-writeFileSync(join(inboxOf(tq.id), "992.json"), JSON.stringify({ kind: "callback", value: firstQ }));
+check("a superseded question says so on its one button", settledAs(supersededStanding, "Superseded"));
+writeFileSync(
+	join(inboxOf(tq.id), "992.json"),
+	JSON.stringify({ kind: "callback", value: firstQ, messageId: supersededStanding.body.message_id }),
+);
+const steersBeforeSuperseded = tq.steers.length;
+const sentBeforeSuperseded = called("sendMessage").length;
 await tq.pump(250);
-check("a press on the superseded question is refused", lastCall("sendMessage").body.text.includes("closed"));
+check(
+	"a press on the superseded question starts nothing",
+	tq.steers.length === steersBeforeSuperseded && called("sendMessage").length === sentBeforeSuperseded,
+);
 
 // A standing question survives a session resume.
 const tqRecord = JSON.parse(readFileSync(join(sessionsDir, `${tq.id}.json`), "utf8"));
@@ -7120,14 +7166,13 @@ check(
 	closing5.some((c) => c.body.text.includes("Answered at the terminal")),
 );
 check(
-	"its buttons are removed",
-	closing5.some(
-		(c) => Array.isArray(c.body.reply_markup?.inline_keyboard) && c.body.reply_markup.inline_keyboard.length === 0,
-	),
+	"it keeps one dead button",
+	closing5.some((c) => settledAs(c, "Answered at the terminal")),
 );
 writeFileSync(join(inboxOf(tq.id), "994.json"), JSON.stringify({ kind: "callback", value: q5Btn.callback_data }));
+const steersBeforeLate = tq.steers.length;
 await tq.pump(250);
-check("a press after the terminal answered is refused", lastCall("sendMessage").body.text.includes("closed"));
+check("a press after the terminal answered starts nothing", tq.steers.length === steersBeforeLate);
 
 // A press whose option index cannot be read closes the question without starting a turn.
 await tq.fire("input");
@@ -7653,15 +7698,11 @@ api.queued = [
 ];
 await ux.pump(250);
 const deadToast = called("answerCallbackQuery").find((c) => c.body.callback_query_id === "cbdead");
-check(
-	"a settled button says the question is already answered",
-	deadToast?.body.text.includes("already answered") === true,
-);
+check("a settled button says the card is closed", deadToast?.body.text === "That card is closed.");
 check("a settled button does not claim the session died", deadToast?.body.text.includes("session is gone") !== true);
 
-// The poller hands a press to the owning session and cannot know whether it still fits the open
-// question: a double tap arrives after the ask has moved on and is discarded. Claiming it was
-// recorded is a claim the poller is in no position to make.
+// The poller reads from the session's record whether the press still fits the open question, so a double tap that
+// arrives after the ask has moved on is told so.
 await ux.fire("input");
 const dtState = {};
 const dtPair = {
@@ -7673,6 +7714,7 @@ const dtPair = {
 const runDouble = ux.tools.get("ask").execute("dt1", dtPair, undefined, undefined, stubbornCtx(ux.ctx, dtState));
 await settle(150);
 const dtAsk = lastCall("sendMessage").body.reply_markup.inline_keyboard[0][0].callback_data.split(":")[1];
+const dtCard = lastCall("sendMessage").result.message_id;
 for (const id of ["cbtap1", "cbtap2"]) {
 	api.queued = [
 		{
@@ -7681,18 +7723,23 @@ for (const id of ["cbtap1", "cbtap2"]) {
 				id,
 				data: `o:${dtAsk}:0:0`,
 				from: { id: CHAT },
-				message: { message_id: 7, chat: { id: CHAT } },
+				message: { message_id: dtCard, chat: { id: CHAT } },
 			},
 		},
 	];
 	await ux.pump(250);
 	await ux.pump(250);
 }
-const secondTap = called("answerCallbackQuery").find((c) => c.body.callback_query_id === "cbtap2");
-// The press has to be acknowledged, or the button spins until Telegram gives up, and the wording
-// has to claim only what the poller did rather than an outcome it cannot know.
-check("a discarded second tap is acknowledged", secondTap !== undefined);
-check("a discarded second tap is not confirmed as recorded", secondTap?.body.text === "Sent to that session.");
+const toastOf = (id) => called("answerCallbackQuery").find((c) => c.body.callback_query_id === id)?.body.text;
+check("a tap on the open question is sent to its session", toastOf("cbtap1") === "Sent to that session.");
+check("a second tap on it says the question is closed", toastOf("cbtap2") === "That question is closed.");
+check(
+	"the second tap leaves the tick of the first",
+	settledAs(
+		api.calls.findLast((c) => c.method.startsWith("editMessage") && c.body.message_id === dtCard),
+		"\u2713 yes",
+	),
+);
 writeFileSync(join(inboxOf(ux.id), "6123.json"), JSON.stringify({ kind: "callback", value: `o:${dtAsk}:1:1` }));
 await ux.pump(250);
 check("the double-tapped ask still finishes", (await runDouble).details.results.length === 2);
@@ -7730,11 +7777,6 @@ check(
 	const orphanCardId = api.nextMessage - 1;
 	const orphanTap = lastCall("sendMessage").body.reply_markup.inline_keyboard[0][0].callback_data;
 	rmSync(join(sessionsDir, `${orphan.id}.json`), { force: true });
-	const liveStrips = () =>
-		called("editMessageReplyMarkup").filter(
-			(c) => c.body.message_id === 7 && c.body.reply_markup.inline_keyboard.length === 0,
-		).length;
-	const liveStripsBefore = liveStrips();
 	api.queued = [
 		{
 			update_id: 6125,
@@ -7751,7 +7793,7 @@ check(
 				id: "cblive",
 				data: `o:${record(ux.id).tag}-n2:0`,
 				from: { id: CHAT },
-				message: { message_id: 7, chat: { id: CHAT } },
+				message: { message_id: 950_007, chat: { id: CHAT } },
 			},
 		},
 	];
@@ -7760,14 +7802,15 @@ check(
 	const orphanToast = called("answerCallbackQuery").find((c) => c.body.callback_query_id === "cborphan");
 	check("a tap on a dead card says the session is gone", orphanToast?.body.text === "That question's session is gone.");
 	check(
-		"the dead card loses its buttons at first touch",
-		called("editMessageReplyMarkup").some(
-			(c) => c.body.message_id === orphanCardId && c.body.reply_markup.inline_keyboard.length === 0,
-		),
+		"the dead card is settled at first touch",
+		called("editMessageReplyMarkup").some((c) => c.body.message_id === orphanCardId && settledAs(c, "Session gone")),
 	);
 	const liveToast = called("answerCallbackQuery").find((c) => c.body.callback_query_id === "cblive");
-	check("a tap on a live card still answers as sent", liveToast?.body.text === "Sent to that session.");
-	check("and it keeps its buttons", liveStrips() === liveStripsBefore);
+	check("a closed card of a live session says so", liveToast?.body.text === "That question is closed.");
+	check(
+		"and is settled by its session",
+		called("editMessageReplyMarkup").some((c) => c.body.message_id === 950_007 && settledAs(c, "No longer open")),
+	);
 }
 
 // hidequestions closes the open buttons.
@@ -7826,12 +7869,7 @@ writeFileSync(join(inboxOf(ux.id), "6111.json"), JSON.stringify({ kind: "command
 await ux.pump(200);
 check(
 	"hidequestions retires the close-session offer",
-	called("editMessageReplyMarkup").some(
-		(c) =>
-			c.body.message_id === hiddenOfferId &&
-			Array.isArray(c.body.reply_markup?.inline_keyboard) &&
-			c.body.reply_markup.inline_keyboard.length === 0,
-	),
+	called("editMessageReplyMarkup").some((c) => c.body.message_id === hiddenOfferId && settledAs(c, "Hidden")),
 );
 check("hidequestions clears the recorded close-session offer", record(ux.id).closeOffer === null);
 
@@ -8015,9 +8053,8 @@ rmSync(join(root, "notify-telegram/poller.lock"), { force: true });
 	);
 	const retired = called("editMessageText").findLast((c) => c.body.message_id === q1);
 	check(
-		"a late standing message is retired under its own head without buttons",
-		retired?.body.text.includes("Superseded by a newer question.") &&
-			retired.body.reply_markup.inline_keyboard.length === 0,
+		"a late standing message is retired under its own head",
+		retired?.body.text.includes("Superseded by a newer question.") && settledAs(retired, "Superseded"),
 	);
 	writeFileSync(join(inboxOf(session.id), "1101.json"), JSON.stringify({ kind: "callback", value: press }));
 	await session.pump(250);
@@ -8244,8 +8281,7 @@ for (const [shape, extra] of [
 	const retired = called("editMessageText").findLast((c) => c.body.message_id === q1);
 	check(
 		"the late standing message is retired as no longer active",
-		retired?.body.text.includes("This question is no longer active.") &&
-			retired.body.reply_markup.inline_keyboard.length === 0,
+		retired?.body.text.includes("This question is no longer active.") && settledAs(retired, "No longer open"),
 	);
 	check("a lifecycle retirement pins nothing", !api.pinned.has(q1) && record(session.id).pinned === null);
 	await session.fire("session_shutdown");
@@ -8283,8 +8319,7 @@ for (const [shape, extra] of [
 	const retired = called("editMessageText").findLast((c) => c.body.message_id === q1);
 	check(
 		"the late standing message is retired as no longer active",
-		retired?.body.text.includes("This question is no longer active.") &&
-			retired.body.reply_markup.inline_keyboard.length === 0,
+		retired?.body.text.includes("This question is no longer active.") && settledAs(retired, "No longer open"),
 	);
 	check("a shutdown retirement pins nothing", !api.pinned.has(q1) && record(session.id).pinned === null);
 }
@@ -9578,8 +9613,8 @@ await orphanSess.fire("session_start");
 		closures.some((c) => c.body.text.includes("Round done.")),
 	);
 	check(
-		"the closed question keeps no live buttons",
-		closures.every((c) => (c.body.reply_markup?.inline_keyboard ?? []).flat().length === 0),
+		"the closed question keeps one dead button",
+		closures.length > 0 && closures.every((c) => settledAs(c, "Session closed")),
 	);
 	const record = JSON.parse(readFileSync(join(sessionsDir, `${bye.id}.json`), "utf8"));
 	check("the shutdown clears the standing question from the record", record.standing === null);
@@ -9808,6 +9843,12 @@ await orphanSess.fire("session_start");
 	await cs.pump(250);
 	check("a close press on the live offer shuts the session down", shutdowns === 1);
 	check(
+		"the tapped close button stays, ticked and dead",
+		called("editMessageReplyMarkup").some(
+			(c) => c.body.message_id === offer && settledAs(c, "\u2713 Close this session"),
+		),
+	);
+	check(
 		"close-only keeps the chat history",
 		sentRecordFile(offer) !== null && sentRecordFile(offer).session.id === cs.id,
 	);
@@ -9985,10 +10026,7 @@ await orphanSess.fire("session_start");
 	await rt.fire("agent_start");
 	await settle(150);
 	const strip = called("editMessageReplyMarkup").find((c) => c.body.message_id === offerId);
-	check(
-		"new work strips the stale close button",
-		strip !== undefined && strip.body.reply_markup.inline_keyboard.length === 0,
-	);
+	check("new work settles the stale close offer", settledAs(strip, "Superseded"));
 	check(
 		"the retired offer leaves the record",
 		JSON.parse(readFileSync(join(sessionsDir, `${rt.id}.json`), "utf8")).closeOffer === null,
@@ -10318,6 +10356,7 @@ await orphanSess.fire("session_start");
 	const deletesBefore = called("deleteMessages").length;
 	await st.fire("agent_start");
 	await settle(150);
+	const sendsBefore = called("sendMessage").length;
 	writeFileSync(
 		join(inboxOf(st.id), "6301.json"),
 		JSON.stringify({ kind: "callback", value: `x:${record(st.id).tag}`, messageId: offer }),
@@ -10326,8 +10365,14 @@ await orphanSess.fire("session_start");
 	check("a clear tap queued behind new work does not shut the session down", shutdowns === 0);
 	check("a stale clear tap deletes nothing", called("deleteMessages").length === deletesBefore);
 	check(
-		"a stale tap gets an explanation instead",
-		(lastCall("sendMessage").body.text ?? "").includes("no longer current"),
+		"a stale clear tap sends nothing and leaves the offer settled",
+		called("sendMessage").length === sendsBefore &&
+			settledAs(
+				called("editMessageReplyMarkup")
+					.filter((c) => c.body.message_id === offer)
+					.at(-1),
+				"Superseded",
+			),
 	);
 	await st.fire("agent_end");
 	await st.fire("input");
@@ -10343,6 +10388,7 @@ await orphanSess.fire("session_start");
 	await st.fire("session_stop");
 	await settle(150);
 	const offer2 = record(st.id).closeOffer;
+	rmSync(join(root, `notify-telegram/sent/${offer2}.json`));
 	writeFileSync(
 		join(inboxOf(st.id), "6302.json"),
 		JSON.stringify({ kind: "callback", value: `k:${record(st.id).tag}`, messageId: offer2 }),
@@ -10354,6 +10400,12 @@ await orphanSess.fire("session_start");
 	);
 	await st.pump(250);
 	check("the first close tap wins and the duplicate is ignored", shutdowns === 1);
+	check(
+		"a close offer whose record is lost still settles on the close button",
+		called("editMessageReplyMarkup").some(
+			(c) => c.body.message_id === offer2 && settledAs(c, "\u2713 Close this session"),
+		),
+	);
 }
 
 {
@@ -12855,7 +12907,11 @@ heading("ambiguous plain messages ask which session");
 	check("the other session still receives nothing", left.steers.length === leftSteers);
 	const settled = called("editMessageText").find((c) => c.body.message_id === pickerId);
 	check("the picker records where the message went", settled?.body.text.includes("right-repo") === true);
-	check("the picker keeps no live buttons", (settled?.body.reply_markup?.inline_keyboard ?? []).flat().length === 0);
+	const pickedLabel = settled?.body.reply_markup?.inline_keyboard.flat()[0]?.text ?? "";
+	check(
+		"the picker keeps only the chosen session, ticked and dead",
+		pickedLabel.startsWith("\u2713 ") && settledAs(settled, pickedLabel),
+	);
 
 	// c. A second tap on the same picker has nothing left to send.
 	api.queued = [
@@ -12872,6 +12928,15 @@ heading("ambiguous plain messages ask which session");
 	await left.pump(250);
 	const answers = called("answerCallbackQuery");
 	check("a stale pick says the message is gone", /no longer waiting/i.test(answers.at(-1)?.body.text ?? ""));
+	check(
+		"a stale pick leaves one dead button",
+		settledAs(
+			called("editMessageText")
+				.filter((c) => c.body.message_id === pickerId)
+				.at(-1),
+			"No longer waiting",
+		),
+	);
 
 	// c2. A pick on a picker no session ever recorded closes it without making it a reply target.
 	const unrecordedPicker = 959_001;
@@ -14294,16 +14359,10 @@ const extSettle = called("editMessageReplyMarkup").at(-1);
 check("only the keyboard is edited, leaving the question text intact", extSettle?.body.message_id === 42);
 const settledRows = extSettle.body.reply_markup.inline_keyboard;
 check(
-	"every settled button is dead",
-	settledRows.flat().every((b) => b.disabled !== undefined),
-);
-check(
-	"the chosen option is ticked",
-	settledRows.flat().some((b) => b.text.startsWith("\u2713 Delete tree")),
-);
-check(
-	"an unchosen option is not ticked",
-	settledRows.flat().some((b) => b.text === "Keep"),
+	"only the chosen option stays, ticked and dead",
+	settledRows.flat().length === 1 &&
+		settledRows[0][0].text.startsWith("\u2713 Delete tree") &&
+		settledRows[0][0].disabled !== undefined,
 );
 
 // A key that tries to escape its directory writes nothing and says so.
@@ -23113,7 +23172,7 @@ heading("sessions that died without shutting down");
 	);
 	check(
 		"the open ask of a crashed session loses its buttons",
-		called("editMessageReplyMarkup").some((c) => c.body.message_id === 501),
+		called("editMessageReplyMarkup").some((c) => c.body.message_id === 501 && settledAs(c, "Session crashed")),
 	);
 	// A second heartbeat while the first card is still being sent must not post a second card.
 	let releaseCard;
@@ -32818,7 +32877,10 @@ heading("completion cards close finished members");
 		"the member closing resolves the finding and settles its card",
 		findingAbout(ids.m1).state === "resolved" &&
 			called("editMessageReplyMarkup").some(
-				(c) => c.body.message_id === first.messageId && c.body.reply_markup.inline_keyboard.length === 0,
+				(c) => c.body.message_id === first.messageId && settledAs(c, "\u2713 Close this session"),
+			) &&
+			!called("editMessageReplyMarkup").some(
+				(c) => c.body.message_id === first.messageId && settledAs(c, "Session closed"),
 			),
 	);
 
@@ -32844,12 +32906,22 @@ heading("completion cards close finished members");
 	check(
 		"a member closing before Luca answers settles its completion card as closed",
 		findingAbout(ids.m3).state === "resolved" &&
-			called("editMessageReplyMarkup").some((c) => c.body.message_id === third.messageId),
+			called("editMessageReplyMarkup").some(
+				(c) => c.body.message_id === third.messageId && settledAs(c, "Session closed"),
+			),
 	);
 
 	await complete("m4", { message: "The work is finished.", tell: true });
 	const told = findingAbout(ids.m4);
 	check("a completion sent to its member is recorded as told", told.state === "told");
+	await members.m4.fire("agent_start");
+	await tap(`k:${tag("m4")}`, 10003, told.messageId);
+	await members.m4.pump(200);
+	check(
+		"a completion card tapped while its member works leaves it open and says why",
+		shutdowns.m4 === 0 && called("sendMessage").some((c) => c.body.text.includes("This session is working")),
+	);
+	await members.m4.fire("agent_end");
 	await tap(`k:${tag("m4")}`, 10002, told.messageId);
 	await members.m4.pump(200);
 	check("a told completion card closes its member through its close button", shutdowns.m4 === 1);
@@ -32858,7 +32930,7 @@ heading("completion cards close finished members");
 		"closing through a told completion card resolves the finding and removes its buttons",
 		findingAbout(ids.m4).state === "resolved" &&
 			called("editMessageReplyMarkup").some(
-				(c) => c.body.message_id === told.messageId && c.body.reply_markup.inline_keyboard.length === 0,
+				(c) => c.body.message_id === told.messageId && settledAs(c, "\u2713 Close this session"),
 			),
 	);
 
@@ -32869,7 +32941,7 @@ heading("completion cards close finished members");
 		"a member closing without a button press settles its told completion card",
 		findingAbout(ids.m5).state === "resolved" &&
 			called("editMessageReplyMarkup").some(
-				(c) => c.body.message_id === toldBeforeClose.messageId && c.body.reply_markup.inline_keyboard.length === 0,
+				(c) => c.body.message_id === toldBeforeClose.messageId && settledAs(c, "Session closed"),
 			),
 	);
 }
