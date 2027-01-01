@@ -212,6 +212,7 @@ import {
 	type Member,
 	memberRole,
 	parseConduct,
+	readTask,
 	type Task,
 	taskSlug,
 	updateTask,
@@ -289,7 +290,7 @@ const SPEECH_REQUEST_MS = 5 * 60_000;
 /** How long a busy speech server is asked again before a voice note gives up. */
 const SPEECH_BUSY_WAIT_MS = 10 * 60_000;
 const SPEECH_BUSY_RETRY_MS = 1_000;
-/** A voice note waits this long for its transcript, which holds up the updates queued behind it. */
+/** A voice note waits this long for its transcript, which holds up the messages queued behind it. */
 const TRANSCRIBE_REQUEST_MS = 120_000;
 const TTS_SETUP_HINT =
 	"Voice notes are off. Run `node setup.mjs --tts` in the omp-telegram checkout to start the speech server and turn them on.";
@@ -309,6 +310,8 @@ const EXTERNAL_KEY = /^[A-Za-z0-9._-]{1,64}$/u;
 const BADGE_LOCK_FILE = join(STATE_DIR, "badge.lock");
 /** Sessions that died without shutting down, kept until restored, dismissed or a week old. */
 const CRASH_DIR = join(STATE_DIR, "crashed");
+/** Messages and reactions taken off the poll and not handled yet, one file per update id. */
+const UPDATES_DIR = join(STATE_DIR, "updates");
 /** One file per card: the sessions one reap found dead together. */
 const CRASH_BATCH_DIR = join(CRASH_DIR, "batches");
 const CRASH_KEEP_MS = 7 * 24 * 3_600_000;
@@ -4167,6 +4170,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}, label);
 	}
 
+	/** Shows `text` on the tapped button. Nothing waits on it, so the tap's work starts alongside. */
+	function acknowledge(cfg: Config, callbackId: string, text: string): void {
+		detach(
+			() => callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callbackId, text }, 10_000),
+			"tap acknowledgement",
+		);
+	}
+
 	/** `detach` for work nobody waits on, which takes a paced slot only when no other send has one booked. */
 	function detachBackground(start: () => Promise<unknown>, label: string): void {
 		detach(() => backgroundWork.run(true, start), label);
@@ -7168,8 +7179,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			log("oversized before download", { size: media.size, ceiling: MEDIA_MAX_BYTES });
 			return oversized;
 		}
-		// A thrown fetch here must not escape: pollOnce would never advance the update
-		// offset, refetching the batch and re-delivering its earlier updates forever.
+		// A thrown fetch here must not escape, because the message would be dropped with no notice to the user.
 		const refused: { failure: TelegramFailure | null } = { failure: null };
 		let file: { file_path?: string } | null = null;
 		try {
@@ -7446,15 +7456,6 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const owner = allRecords().find(({ record }) => record.tag === tag && routable(record));
 		const gone = held === null || owner === undefined;
 		const stopping = held?.kind === "command";
-		await callTelegram(
-			cfg,
-			"answerCallbackQuery",
-			{
-				callback_query_id: callback.id,
-				text: gone ? "That message is no longer waiting." : stopping ? "Stopping it." : "Sending it there.",
-			},
-			10_000,
-		);
 		const closing = gone
 			? "\u{1F535} That message is no longer waiting."
 			: `\u{1F535} ${stopping ? "Stopping" : "Sent to"} ${badgeOf(owner.record)}.`;
@@ -7466,6 +7467,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				unlinkSync(heldMessagePath(rawUpdate));
 			} catch {}
 		}
+		acknowledge(
+			cfg,
+			callback.id,
+			gone ? "That message is no longer waiting." : stopping ? "Stopping it." : "Sending it there.",
+		);
 		if (typeof callback.message?.message_id !== "number") return;
 		const sentSession = gone
 			? readSentRecord(callback.message.message_id)?.session
@@ -7793,7 +7799,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		if (pendingExists) {
-			// It never validates, so keeping it would hold the offset on this update forever.
+			// It never validates, so keeping it would hold up every later message forever.
 			removeStatePath(REACTION_PENDING_DIR, `${updateId}.json`);
 			pi.logger.warn("telegram: rejected a malformed reaction transaction", { update: updateId });
 			return;
@@ -7914,6 +7920,34 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		cfg.userName = typeof record?.userName === "string" ? record.userName.trim() : null;
 	}
 
+	let pageEdits: Promise<void> = Promise.resolve();
+	/** The task, card or request of each tap whose state change is still waiting for a lock or a check. */
+	const tapsInWork = new Set<string>();
+
+	/** A tap that changes a task, a conductor card or a request, one at a time for each of them. */
+	async function answerStateTap(
+		cfg: Config,
+		callback: TelegramCallbackQuery,
+		data: string,
+		messageId: number,
+	): Promise<void> {
+		const subject = data.split(":").slice(0, 2).join(":");
+		if (tapsInWork.has(subject)) {
+			acknowledge(cfg, callback.id, "Your first tap is still being handled.");
+			return;
+		}
+		tapsInWork.add(subject);
+		try {
+			if (data.startsWith("t:")) await answerTaskCallback(cfg, callback.id, data.slice(2));
+			else if (data.startsWith("j:")) await answerJoinCallback(cfg, callback.id, data, messageId);
+			else if (data.startsWith("f:")) await answerFindingCallback(cfg, callback.id, data, messageId);
+			else if (data.startsWith("v:")) await answerObjectionCallback(cfg, callback.id, data, messageId);
+			else await answerRequestCallback(cfg, callback, data);
+		} finally {
+			tapsInWork.delete(subject);
+		}
+	}
+
 	async function handleUpdate(cfg: Config, update: TelegramUpdate): Promise<false | undefined> {
 		const callback = update.callback_query;
 		if (update.message_reaction !== undefined) {
@@ -7936,41 +7970,36 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				Date.now(),
 			]);
 			if (callback.data === "night") {
+				acknowledge(cfg, callback.id, "Sending the overnight requests.");
 				await nightBatch(cfg);
-				await callTelegram(
-					cfg,
-					"answerCallbackQuery",
-					{ callback_query_id: callback.id, text: "Overnight requests sent." },
-					10_000,
-				);
 				return;
 			}
 			if (/^ib:\d+$/u.test(callback.data)) {
 				const shown = readDashboard();
 				const inbox = approvalInbox(Number(callback.data.slice(3)));
-				if (shown !== null) {
-					writeFileAtomic(DASHBOARD_FILE, JSON.stringify({ ...shown, page: inbox.page }), 0o600);
-					await publishDashboard(cfg, dashboardReport(), readDashboard());
-				}
-				if (callback.message.message_id !== shown?.messageId)
-					await callTelegram(
-						cfg,
-						"editMessageText",
-						{
-							chat_id: cfg.chatId,
-							message_id: callback.message.message_id,
-							text: toTelegramHtml(inbox.text),
-							parse_mode: "HTML",
-							reply_markup: { inline_keyboard: inbox.buttons },
-						},
-						15_000,
-					);
-				await callTelegram(
-					cfg,
-					"answerCallbackQuery",
-					{ callback_query_id: callback.id, text: `Page ${inbox.page + 1} of ${inbox.pages}.` },
-					10_000,
-				);
+				const messageId = callback.message.message_id;
+				acknowledge(cfg, callback.id, `Page ${inbox.page + 1} of ${inbox.pages}.`);
+				if (shown !== null) writeFileAtomic(DASHBOARD_FILE, JSON.stringify({ ...shown, page: inbox.page }), 0o600);
+				// Page edits go out in the order of their taps, so the last page tapped is the one left showing.
+				pageEdits = pageEdits
+					.catch(() => {})
+					.then(async () => {
+						if (shown !== null) await publishDashboard(cfg, dashboardReport(), readDashboard());
+						if (messageId !== shown?.messageId)
+							await callTelegram(
+								cfg,
+								"editMessageText",
+								{
+									chat_id: cfg.chatId,
+									message_id: messageId,
+									text: toTelegramHtml(inbox.text),
+									parse_mode: "HTML",
+									reply_markup: { inline_keyboard: inbox.buttons },
+								},
+								15_000,
+							);
+					});
+				await pageEdits;
 				return;
 			}
 			if (callback.data.startsWith("m:")) {
@@ -7993,28 +8022,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				await answerFrozenCallback(cfg, callback);
 				return;
 			}
-			if (callback.data.startsWith("t:")) {
-				await answerTaskCallback(cfg, callback.id, callback.data.slice(2));
-				return;
-			}
-			if (callback.data.startsWith("j:")) {
-				await answerJoinCallback(cfg, callback.id, callback.data, callback.message.message_id);
-				return;
-			}
-			if (callback.data.startsWith("f:")) {
-				await answerFindingCallback(cfg, callback.id, callback.data, callback.message.message_id);
-				return;
-			}
-			if (callback.data.startsWith("v:")) {
-				await answerObjectionCallback(cfg, callback.id, callback.data, callback.message.message_id);
+			if (/^[tjfvu]:/u.test(callback.data)) {
+				await answerStateTap(cfg, callback, callback.data, callback.message.message_id);
 				return;
 			}
 			if (/^[rln]:/u.test(callback.data)) {
 				await answerResumeCallback(cfg, callback);
-				return;
-			}
-			if (callback.data.startsWith("u:")) {
-				await answerRequestCallback(cfg, callback, callback.data);
 				return;
 			}
 			if (callback.data.startsWith("up:")) {
@@ -8412,43 +8425,76 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		config = fresh;
 	}
 
+	/** Handles one update. One that is malformed or fails is logged and counts as handled, so it holds up nothing. */
+	async function handleSafely(cfg: Config, update: TelegramUpdate): Promise<false | undefined> {
+		try {
+			return await handleUpdate(cfg, update);
+		} catch (error) {
+			pi.logger.warn("notify-telegram: skipped a malformed update", {
+				update: update.update_id,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	let drainingUpdates = false;
+	/**
+	 * Handles the kept messages and reactions in the order they were sent. An update that cannot be handled yet stays
+	 * first in line for the next tick. Whoever holds the lock continues with the files another process left.
+	 */
+	async function drainUpdates(): Promise<void> {
+		if (drainingUpdates) return;
+		drainingUpdates = true;
+		try {
+			while (config !== null && !closing && ownsLock()) {
+				const ids = listJson(UPDATES_DIR).map((entry) => Number(entry.slice(0, -5)));
+				if (ids.length === 0) return;
+				const entry = `${Math.min(...ids)}.json`;
+				const update = readJsonFile(join(UPDATES_DIR, entry)) as TelegramUpdate | null;
+				if (update !== null && (await handleSafely(config, update)) === false) return;
+				removeStatePath(UPDATES_DIR, entry);
+			}
+		} finally {
+			drainingUpdates = false;
+		}
+	}
+
+	/**
+	 * Takes updates until Telegram has none. A tap is handled at once. Messages and reactions are kept on disk and
+	 * handled in order, so a voice note being transcribed holds up no tap.
+	 */
 	async function pollOnce(): Promise<void> {
-		if (config === null || pollInFlight) return;
+		if (pollInFlight) return;
 		pollInFlight = true;
 		try {
-			const updates = await callTelegram<TelegramUpdate[]>(
-				config,
-				"getUpdates",
-				{
-					offset: config.offset,
-					timeout: LONG_POLL_S,
-					allowed_updates: ["message", "callback_query", "message_reaction"],
-				},
-				(LONG_POLL_S + 10) * 1000,
-			);
-			if (updates === null || updates.length === 0) return;
-			// The long poll can outlive a lock steal; the batch then belongs to the new holder.
-			if (!ownsLock()) return;
-			let highest = config.offset - 1;
-			for (const update of updates) {
-				try {
-					const handled = await handleUpdate(config, update);
-					if (handled === false) break;
-				} catch (error) {
-					// One malformed or failing update must not wedge the batch: the offset still advances.
-					pi.logger.warn("notify-telegram: skipped a malformed update", {
-						update: update.update_id,
-						error: error instanceof Error ? error.message : String(error),
-					});
+			while (config !== null && !closing) {
+				const updates = await callTelegram<TelegramUpdate[]>(
+					config,
+					"getUpdates",
+					{
+						offset: config.offset,
+						timeout: LONG_POLL_S,
+						allowed_updates: ["message", "callback_query", "message_reaction"],
+					},
+					(LONG_POLL_S + 10) * 1000,
+				);
+				if (updates === null || updates.length === 0) return;
+				// The long poll can outlive a lock steal; the batch then belongs to the new holder.
+				if (!ownsLock()) return;
+				const cfg = config;
+				let offset = cfg.offset;
+				for (const update of updates) {
+					offset = Math.max(offset, update.update_id + 1);
+					if (update.callback_query !== undefined) detach(() => handleSafely(cfg, update), "button tap");
+					else writePrivateJson(UPDATES_DIR, `${update.update_id}.json`, update);
 				}
-				highest = Math.max(highest, update.update_id);
+				cfg.offset = offset;
+				// A stale poller must never rewind an offset another process already advanced past.
+				patchConfig((record) =>
+					typeof record.offset === "number" && record.offset >= offset ? null : { ...record, offset },
+				);
+				detach(() => drainUpdates(), "kept updates");
 			}
-			const offset = highest + 1;
-			config.offset = offset;
-			// A stale poller must never rewind an offset another process already advanced past.
-			patchConfig((record) =>
-				typeof record.offset === "number" && record.offset >= offset ? null : { ...record, offset },
-			);
 		} catch (error) {
 			pi.logger.debug("telegram poll failed", { error: error instanceof Error ? error.message : String(error) });
 		} finally {
@@ -10852,19 +10898,19 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	async function answerTaskCallback(cfg: Config, callbackId: string, slug: string): Promise<void> {
-		const step = await updateTask(TASKS_DIR, slug, conductStep);
+		const shown = readTask(TASKS_DIR, slug);
+		const expected = shown === null ? null : conductStep(shown).result;
 		let toast: string;
-		if (step === null) toast = "That task is gone.";
-		else if (step.kind === "live") {
-			const tab = conductorTab(step.task);
+		if (expected === null) toast = "That task is gone.";
+		else if (expected.kind === "live") {
+			const tab = conductorTab(expected.task);
 			toast = tab === "" ? "Its conductor is running." : `Its conductor runs in tmux ${tab}.`;
-		} else if (step.kind === "starting") toast = "Its conductor is already starting.";
-		else {
-			const task = step.task;
-			detach(async () => sendTaskMessage(cfg, await openConductor(task)), "conductor open");
-			toast = "Opening its conductor in a new tmux window.";
-		}
-		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callbackId, text: toast }, 10_000);
+		} else if (expected.kind === "starting") toast = "Its conductor is already starting.";
+		else toast = "Opening its conductor in a new tmux window.";
+		acknowledge(cfg, callbackId, toast);
+		if (expected?.kind !== "open") return;
+		const step = await updateTask(TASKS_DIR, slug, conductStep);
+		if (step?.kind === "open") await sendTaskMessage(cfg, await openConductor(step.task));
 	}
 
 	/**
@@ -10988,6 +11034,17 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const open = (task: Task) => task.candidates.find((c) => c.card === card && c.state === "proposed");
 		const owner = listTasks(TASKS_DIR).find((task) => open(task) !== undefined);
 		const invited = owner === undefined ? undefined : open(owner);
+		acknowledge(
+			cfg,
+			callbackId,
+			invited === undefined
+				? "That invitation is no longer open."
+				: answer !== "y"
+					? "Skipped."
+					: isLiveSession(invited.session)
+						? "Joined."
+						: "That session has closed, so nobody joined.",
+		);
 		const line = invited === undefined ? 0 : transcriptLines(invited.session).lines;
 		const settled =
 			owner === undefined
@@ -11015,12 +11072,6 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					});
 		if (settled === null) {
 			settleStaleTap(messageId);
-			await callTelegram(
-				cfg,
-				"answerCallbackQuery",
-				{ callback_query_id: callbackId, text: "That invitation is no longer open." },
-				10_000,
-			);
 			return;
 		}
 		const { task, session, outcome } = settled;
@@ -11029,19 +11080,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			joined: {
 				card: `\u{1F3BC} **${title}** joined the task **${task.name}**.`,
 				lead: `The user joined ${title} to the task. It reads the member instruction from its next turn on.`,
-				toast: "Joined.",
 				keyboard: chosenKeyboard(["Join"]),
 			},
 			skipped: {
 				card: `\u{1F3BC} **${title}** was skipped for the task **${task.name}** and will not be proposed again.`,
 				lead: `The user skipped ${title}, so it will not be proposed again.`,
-				toast: "Skipped.",
 				keyboard: chosenKeyboard(["Skip"]),
 			},
 			gone: {
 				card: `\u{1F3BC} **${title}** closed before joining the task **${task.name}**, so nobody joined.`,
 				lead: `${title} closed before the user's Join, so nobody joined. Invite it again once it is resumed.`,
-				toast: "That session has closed, so nobody joined.",
 				keyboard: closedKeyboard("Session closed"),
 			},
 		}[outcome];
@@ -11060,7 +11108,6 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				),
 			"invitation settle",
 		);
-		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callbackId, text: wording.toast }, 10_000);
 	}
 
 	type ToolReply = { content: { type: "text"; text: string }[]; details: Record<string, unknown>; isError?: boolean };
@@ -11241,28 +11288,39 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const [, id, action] = data.split(":");
 		const owner = listTasks(TASKS_DIR).find((task) => task.findings.some((f) => f.id === id));
 		const conductor = owner === undefined ? null : readSessionRecord(owner.conductor);
+		const answerable = (finding: Finding | undefined): finding is Finding =>
+			finding !== undefined && (finding.state === "open" || (action !== "t" && finding.state === "told"));
+		const shown = owner?.findings.find((f) => f.id === id);
+		const chosen = action === "r" ? "Resolved" : shown?.kind === "completed" ? "Not done" : "Not a problem";
+		acknowledge(
+			cfg,
+			callbackId,
+			!answerable(shown)
+				? "That finding is no longer open."
+				: action !== "t"
+					? `${chosen}.`
+					: conductor === null
+						? "Nothing was sent, because the conductor is not running."
+						: "Sending it to the sessions.",
+		);
 		const settled =
 			owner === undefined || (action === "t" && conductor === null)
 				? null
 				: await updateTask(TASKS_DIR, owner.slug, (task) => {
 						const current = task.findings.find((f) => f.id === id);
-						const answerable =
-							action === "t" ? current?.state === "open" : current?.state === "open" || current?.state === "told";
-						if (current === undefined || !answerable) return { task: null, result: null };
+						if (!answerable(current)) return { task: null, result: null };
 						const state = action === "t" ? "told" : action === "r" ? "resolved" : "rejected";
 						const finding = { ...current, state } as Finding;
 						const findings = task.findings.map((f) => (f.id === id ? finding : f));
 						return { task: { ...task, findings }, result: { task, finding } };
 					});
-		let toast = "That finding is no longer open.";
 		if (settled === null) {
 			const current = listTasks(TASKS_DIR)
 				.flatMap((task) => task.findings)
 				.find((f) => f.id === id);
 			if (current?.state === "told")
 				detach(() => settleKeyboard(messageId, findingButtons(current)), "told finding card");
-			else if (current?.state === "open") toast = "Nothing was done, because the conductor is not running.";
-			else settleStaleTap(messageId);
+			else if (current?.state !== "open") settleStaleTap(messageId);
 		} else {
 			const { task, finding } = settled;
 			if (finding.state === "told" && conductor !== null) {
@@ -11274,25 +11332,20 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					tag: conductor.tag,
 				};
 				sendAsConductor(from, finding.sessions, finding.suggested);
-				toast = "Sent to the sessions.";
 			} else {
-				const done = finding.kind === "completed";
-				const chosen = finding.state === "resolved" ? "Resolved" : done ? "Not done" : "Not a problem";
 				if (finding.state === "rejected") {
 					sendLead(
 						task,
-						done
+						finding.kind === "completed"
 							? `The user says ${titleOf(String(finding.sessions[0]))} is not done, so its completion under ${finding.subject} is not raised again. A reply the user writes to its card reaches you as a message.`
 							: `The user marked the finding on ${finding.subject} as not a problem. A reply the user writes to its card reaches you as a message.`,
 					);
 				}
-				toast = `${chosen}.`;
 				detach(() => settleKeyboard(messageId, chosenKeyboard([chosen])), "finding settle");
 			}
 			if (finding.state === "told")
 				detach(() => settleKeyboard(messageId, findingButtons(finding)), "told finding card");
 		}
-		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callbackId, text: toast }, 10_000);
 	}
 
 	/** The conductor's verdict on a proposed register entry: `accept` it, or `object` with a card for the user. */
@@ -11369,18 +11422,23 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		messageId: number,
 	): Promise<void> {
 		const [, id, answer] = data.split(":");
-		const owner = listTasks(TASKS_DIR).find((task) => task.register.some((e) => e.id === id));
+		const isOpen = (entry: Entry): boolean => entry.id === id && entry.status === "objected" && !entry.upheld;
+		const owner = listTasks(TASKS_DIR).find((task) => task.register.some(isOpen));
+		acknowledge(
+			cfg,
+			callbackId,
+			owner === undefined ? "That objection is no longer open." : answer === "o" ? "Overruled." : "Upheld.",
+		);
 		const settled =
 			owner === undefined
 				? null
 				: await updateTask(TASKS_DIR, owner.slug, (task) => {
-						const target = task.register.find((e) => e.id === id && e.status === "objected" && !e.upheld);
+						const target = task.register.find(isOpen);
 						if (target === undefined) return { task: null, result: null };
 						const ruling = answer === "o" ? { status: "accepted" as const } : { upheld: true };
 						const register = task.register.map((e) => (e.id === id ? { ...e, ...ruling, decidedAt: Date.now() } : e));
 						return { task: { ...task, register }, result: { task, target } };
 					});
-		let toast = "That objection is no longer open.";
 		if (settled === null) settleStaleTap(messageId);
 		else {
 			const { task, target } = settled;
@@ -11395,9 +11453,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				);
 			}
 			detach(() => settleKeyboard(messageId, chosenKeyboard([chosen])), "objection settle");
-			toast = answer === "o" ? "Overruled." : "Upheld.";
 		}
-		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callbackId, text: toast }, 10_000);
 	}
 
 	/** The register's member actions: `register`, `claim`, `propose` and `close` on a task this session belongs to. */
@@ -14661,15 +14717,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 	}
 
+	/** Answers false, and changes nothing, when another process changed the request first. */
 	async function settleActionRequest<Request extends ActionRequest>(
 		cfg: Config,
 		request: Request,
 		state: ActionRequestState,
 		text: string,
 		changes: Partial<Request> = {},
-	): Promise<void> {
+	): Promise<boolean> {
 		const settled = await changeRequest(request, { ...changes, state, stateAt: Date.now() } as Partial<Request>);
-		if (settled === null) return;
+		if (settled === null) return false;
 		if (state === "done" && settled.kind === "pr") {
 			ensureWatch(request.requester, settled.url);
 			if (settled.mergeWhenGreen) await ensureMergeApproval(settled);
@@ -14678,6 +14735,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 		tellRequester(settled, text);
 		detach(() => redrawRequestCard(cfg, settled), "action card");
+		return true;
 	}
 
 	async function recoverPrRequest(cfg: Config, request: PrRequest): Promise<void> {
@@ -14759,22 +14817,29 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		request: ActionRequest,
 		action: string,
 	): Promise<void> {
-		let toast: string;
+		const say = (text: string): void => acknowledge(cfg, callback.id, text);
+		// Another process changed the request between the toast and the change, so the card shows what it became.
+		const lost = (): void => settleStaleRequestTap(cfg, callback.message?.message_id, readRequest(request.id));
 		const launches = action === "l" || (action === "d" && request.kind === "session" && request.model !== null);
-		if (request.state === "running") toast = "That request is already running.";
-		else if (request.state === "armed" && action !== "c") toast = "That session already waits for its pull request.";
+		if (request.state === "running") say("That request is already running.");
+		else if (request.state === "armed" && action !== "c") say("That session already waits for its pull request.");
 		else if (!["pending", "armed", "failed"].includes(request.state)) {
+			say(`That request is ${request.state}.`);
 			settleStaleRequestTap(cfg, callback.message?.message_id, request);
-			toast = `That request is ${request.state}.`;
 		} else if (action === "m" && request.kind === "pr" && request.approvesMerge && request.state === "pending") {
+			say(`Merge when green is ${request.mergeWhenGreen ? "off" : "on"}.`);
 			const switched = await changeRequest(request, { mergeWhenGreen: !request.mergeWhenGreen });
-			if (switched === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
-			else {
-				detach(() => redrawRequestCard(cfg, switched), "PR card");
-				toast = `Merge when green is ${switched.mergeWhenGreen ? "on" : "off"}.`;
-			}
+			if (switched === null) lost();
+			else detach(() => redrawRequestCard(cfg, switched), "PR card");
 		} else if (action === "c") {
-			await settleActionRequest(
+			say(
+				request.kind === "session"
+					? "Not launching yet."
+					: request.kind === "push"
+						? "Not pushing."
+						: "Not opening the PR.",
+			);
+			const closed = await settleActionRequest(
 				cfg,
 				request,
 				"declined",
@@ -14783,25 +14848,25 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					: `The ${request.kind === "push" ? "push" : "PR"} proposal for ${request.owner}/${request.name} was declined.`,
 				{ tapped: action },
 			);
-			toast =
-				request.kind === "session"
-					? "Not launching yet."
-					: request.kind === "push"
-						? "Not pushing."
-						: "Not opening the PR.";
+			if (!closed) lost();
 		} else if (launches && request.kind === "session" && request.after !== "" && !request.merged) {
+			say("The session opens when the pull request merges.");
 			const armed = await changeRequest(request, {
 				tapped: action,
 				state: "armed",
 				stateAt: Date.now(),
 				launchModel: action === "l" && request.model !== null ? request.model.selector : "",
 			});
-			if (armed === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
-			else {
-				detach(() => redrawRequestCard(cfg, armed), "session card");
-				toast = "The session opens when the pull request merges.";
-			}
+			if (armed === null) lost();
+			else detach(() => redrawRequestCard(cfg, armed), "session card");
 		} else if (launches) {
+			say(
+				request.kind === "session"
+					? "Rechecking the destination before launching."
+					: request.kind === "push"
+						? "Rechecking the remote before pushing."
+						: "Rechecking the head before opening.",
+			);
 			const running = await changeRequest(request, {
 				state: "running",
 				stateAt: Date.now(),
@@ -14812,7 +14877,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					? { created: false, launchModel: action === "l" && request.model !== null ? request.model.selector : "" }
 					: {}),
 			});
-			if (running === null) toast = `That request is ${readRequest(request.id)?.state ?? "closed"}.`;
+			if (running === null) lost();
 			else {
 				detach(() => redrawRequestCard(cfg, running), "action card");
 				detach(async () => {
@@ -14820,15 +14885,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					else if (running.kind === "session") await runSessionRequest(cfg, running);
 					else await runPrRequest(cfg, running);
 				}, "card action");
-				toast =
-					request.kind === "session"
-						? "Rechecking the destination before launching."
-						: request.kind === "push"
-							? "Rechecking the remote before pushing."
-							: "Rechecking the head before opening.";
 			}
-		} else toast = "Unknown proposal action.";
-		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text: toast }, 10_000);
+		} else say("Unknown proposal action.");
 	}
 
 	function sessionCardBody(request: SessionRequest): string {
@@ -15087,8 +15145,23 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		action: string,
 	): Promise<void> {
 		const choice = /^o[0-5]$/u.test(action) ? Number(action.slice(1)) : null;
-		let toast = `That request is ${request.state}.`;
-		if (request.kind === "commit" && action === "l" && request.state === "pending") {
+		const offered =
+			action === "c" ||
+			(request.kind === "decision" ? choice !== null && choice < request.options.length : action === "l");
+		const event = action === "c" ? "decline" : "approve";
+		const next = offered ? approvalTransition(request.kind, request.state, event) : request.state;
+		const checksWorktree = request.kind === "commit" && action === "l" && request.state === "pending";
+		acknowledge(
+			cfg,
+			callback.id,
+			checksWorktree
+				? "Checking the worktree."
+				: next === request.state
+					? `That request is ${request.state}.`
+					: `Request ${next}.`,
+		);
+		if (!offered) return;
+		if (checksWorktree) {
 			const [tree, head] = await Promise.all([
 				run("git", ["-C", request.worktree, "rev-parse", "--is-inside-work-tree"], 10_000),
 				run("git", ["-C", request.worktree, "rev-parse", "--verify", "HEAD"], 10_000),
@@ -15097,31 +15170,19 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				await advanceApproval(request, "moved", {
 					error: "The worktree head moved or is unavailable. Request approval again.",
 				});
-				await callTelegram(
-					cfg,
-					"answerCallbackQuery",
-					{ callback_query_id: callback.id, text: "The worktree head changed." },
-					10_000,
-				);
 				return;
 			}
 		}
-		if (action === "c" || action === "l" || choice !== null) {
-			if (request.kind !== "decision" || action === "c" || (choice !== null && choice < request.options.length)) {
-				const updated = await advanceApproval(request, action === "c" ? "decline" : "approve", { choice });
-				if (updated !== null) {
-					toast = `Request ${updated.state}.`;
-					if (updated.state === "running" && updated.kind === "merge") {
-						const armed = await changeRequest(updated, { state: "armed", stateAt: Date.now() });
-						if (armed !== null) {
-							ensureWatch(armed.requester, armed.url);
-							detach(() => redrawRequestCard(cfg, armed), "approval card");
-						}
-					}
-				} else settleStaleRequestTap(cfg, callback.message?.message_id, readRequest(request.id));
-			}
+		const updated = await advanceApproval(request, event, { choice });
+		if (updated === null) {
+			settleStaleRequestTap(cfg, callback.message?.message_id, readRequest(request.id));
+			return;
 		}
-		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text: toast }, 10_000);
+		if (updated.state !== "running" || updated.kind !== "merge") return;
+		const armed = await changeRequest(updated, { state: "armed", stateAt: Date.now() });
+		if (armed === null) return;
+		ensureWatch(armed.requester, armed.url);
+		detach(() => redrawRequestCard(cfg, armed), "approval card");
 	}
 
 	registerTool({
@@ -15647,22 +15708,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const action = sep === -1 ? "" : rest.slice(sep + 1);
 		if (request === null) {
 			settleStaleRequestTap(cfg, callback.message?.message_id, null);
-			await callTelegram(
-				cfg,
-				"answerCallbackQuery",
-				{ callback_query_id: callback.id, text: "That request is closed." },
-				10_000,
-			);
+			acknowledge(cfg, callback.id, "That request is closed.");
 			return;
 		}
 		if (action === "v") {
-			const text =
-				requestStanding(request.state) === "settled"
-					? `That request is ${request.state}.`
-					: (await resendRequestCard(cfg, request))
-						? "Request card opened."
-						: "The request card could not be sent.";
-			await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text }, 10_000);
+			const settled = requestStanding(request.state) === "settled";
+			acknowledge(cfg, callback.id, settled ? `That request is ${request.state}.` : "Sending the request card.");
+			if (!settled && !(await resendRequestCard(cfg, request))) pollerNotice("The request card could not be sent.");
 			return;
 		}
 		if (isApproval(request)) {
@@ -15674,24 +15726,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		if (request.state === "launching") {
-			await callTelegram(
-				cfg,
-				"answerCallbackQuery",
-				{ callback_query_id: callback.id, text: "That request is already starting." },
-				10_000,
-			);
+			acknowledge(cfg, callback.id, "That request is already starting.");
 			return;
 		}
 		const open = request.state === "pending" || request.state === "failed";
 		const launches = action === "l" || (action === "d" && request.model !== null);
 		if (!open || (!launches && action !== "c" && action !== "a")) {
 			settleStaleRequestTap(cfg, callback.message?.message_id, request);
-			await callTelegram(
-				cfg,
-				"answerCallbackQuery",
-				{ callback_query_id: callback.id, text: "That request is closed." },
-				10_000,
-			);
+			acknowledge(cfg, callback.id, "That request is closed.");
 			return;
 		}
 		const now = Date.now();
@@ -15709,7 +15751,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			writePrivateJson(REQUESTS_DIR, `${request.id}.json`, launching);
 			detach(() => runLaunch(cfg, launching), "upstream launch");
 			detach(() => redrawRequestCard(cfg, launching), "launch card");
-			await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text: "Starting it." }, 10_000);
+			acknowledge(cfg, callback.id, "Starting it.");
 			return;
 		}
 		const state: LaunchRequestState = action === "c" ? "cancelled" : "already-started";
@@ -15723,12 +15765,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			true,
 		);
 		detach(() => redrawRequestCard(cfg, settled), "launch card");
-		await callTelegram(
-			cfg,
-			"answerCallbackQuery",
-			{ callback_query_id: callback.id, text: state === "cancelled" ? "Cancelled." : "Nothing will be launched." },
-			10_000,
-		);
+		acknowledge(cfg, callback.id, state === "cancelled" ? "Cancelled." : "Nothing will be launched.");
 	}
 
 	/** The poller's sweep of the request files, covering interrupted launches and the seven-day expiry. */
@@ -18823,6 +18860,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				// Re-read rather than trusting a boolean: two pollers caused 918 Telegram conflicts.
 				if (ownsLock()) {
 					detach(() => pollOnce(), "telegram poll");
+					detach(() => drainUpdates(), "kept updates");
 					leaseTick();
 				} else {
 					// A holder whose process is gone frees the lock now, before its heartbeat goes stale.
