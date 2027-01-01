@@ -31803,7 +31803,8 @@ heading("conductor invites and members");
 		task().members.some((m) => m.session === worker.id) &&
 			task().candidates.length === 0 &&
 			joined.length > 0 &&
-			lastCall("editMessageText").body.text.includes("joined"),
+			lastCall("editMessageText").body.text.includes("joined") &&
+			settledAs(lastCall("editMessageText"), "\u2713 Join"),
 	);
 	check(
 		"a joined member starts updates and reviews at its transcript line count",
@@ -31856,7 +31857,8 @@ heading("conductor invites and members");
 		"Skip keeps the candidate as skipped and settles the card",
 		task().candidates.some((c) => c.session === skipped.id && c.state === "skipped") &&
 			!task().members.some((m) => m.session === skipped.id) &&
-			lastCall("editMessageText").body.text.includes("skipped"),
+			lastCall("editMessageText").body.text.includes("skipped") &&
+			settledAs(lastCall("editMessageText"), "\u2713 Skip"),
 	);
 	check("a skipped session is never proposed again", (await refusal(conductor, tagOf(skipped))).includes("skipped"));
 
@@ -31870,7 +31872,8 @@ heading("conductor invites and members");
 		"Join for a session that closed meanwhile joins nobody and says so",
 		!task().members.some((m) => m.session === leaver.id) &&
 			!task().candidates.some((c) => c.session === leaver.id) &&
-			lastCall("editMessageText").body.text.includes("closed before joining"),
+			lastCall("editMessageText").body.text.includes("closed before joining") &&
+			settledAs(lastCall("editMessageText"), "Session closed"),
 	);
 
 	const late = spawn("0d0e0200-0000-7000-8000-000000000007", "/home/dev/work/late");
@@ -31936,6 +31939,10 @@ heading("conductor invites and members");
 		"a tap whose invitation was withdrawn while it waited joins nobody",
 		lastCall("answerCallbackQuery").body.text.includes("no longer open") &&
 			!task().members.some((m) => m.session === racer.id),
+	);
+	check(
+		"the card of a withdrawn invitation is settled by the tap",
+		called("editMessageReplyMarkup").some((c) => c.body.message_id === 9986 && settledAs(c, "No longer open")),
 	);
 	const intact = readFileSync(taskFile, "utf8");
 	writeFileSync(taskLock, "");
@@ -32880,14 +32887,41 @@ heading("conductor findings reach Luca as cards");
 			fromConductor(m2).some((c) => String(c.message.content).includes("Split docs/ between you.")) &&
 			task().findings.at(-1).state === "told",
 	);
+	const toldLook = `\u2713 Tell the sessions x,Resolved f:${second.id}:r,Not a problem f:${second.id}:n`;
+	const lookOf = (call) =>
+		call.body.reply_markup.inline_keyboard
+			.flat()
+			.map((b) => `${b.text} ${b.callback_data}`)
+			.join();
 	check(
-		"the card then drops the Tell button",
-		!lastCall("editMessageReplyMarkup")
-			.body.reply_markup.inline_keyboard.flat()
-			.some((b) => b.text === "Tell the sessions"),
+		"the card then ticks the dead Tell button and keeps the other two live",
+		lookOf(lastCall("editMessageReplyMarkup")) === toldLook,
+	);
+	const toldEdits = called("editMessageReplyMarkup").length;
+	await tap(`f:${second.id}:t`, 10090, second.messageId);
+	check(
+		"a second Tell sends nothing and shows the ticked card again",
+		called("editMessageReplyMarkup").length === toldEdits + 1 &&
+			lookOf(lastCall("editMessageReplyMarkup")) === toldLook &&
+			task().findings.at(-1).state === "told",
 	);
 	await tap(`f:${second.id}:n`, 9993, second.messageId);
 	await conductor.pump(150);
+	check(
+		"Not a problem settles the card that Tell had left live",
+		settledAs(lastCall("editMessageReplyMarkup"), "\u2713 Not a problem"),
+	);
+	const rejectedEdits = called("editMessageReplyMarkup").length;
+	await tap(`f:${second.id}:r`, 10091, second.messageId);
+	check(
+		"a late tap on a settled finding leaves its tick",
+		called("editMessageReplyMarkup").length === rejectedEdits && task().findings.at(-1).state === "rejected",
+	);
+	await tap("f:0000ffff:r", 10092, 10_092);
+	check(
+		"the card of a finding nobody knows is settled by the tap",
+		called("editMessageReplyMarkup").some((c) => c.body.message_id === 10_092 && settledAs(c, "No longer open")),
+	);
 	check(
 		"Not a problem rejects the finding and tells the conductor",
 		task().findings.at(-1).state === "rejected" &&
@@ -32953,9 +32987,10 @@ heading("conductor findings reach Luca as cards");
 	const orphaned = task().findings.at(-1);
 	rmSync(join(sessionsDir, `${ids.conductor}.json`));
 	check(
-		"Tell the sessions with the conductor gone sends nothing",
-		(await tap(`f:${orphaned.id}:t`, 9996, orphaned.messageId)).includes("no longer") &&
-			task().findings.at(-1).state === "open",
+		"Tell the sessions with the conductor gone sends nothing and leaves the card live",
+		(await tap(`f:${orphaned.id}:t`, 9996, orphaned.messageId)).includes("conductor is not running") &&
+			task().findings.at(-1).state === "open" &&
+			!called("editMessageReplyMarkup").some((c) => c.body.message_id === orphaned.messageId),
 	);
 	conductor.heartbeat();
 
@@ -33541,7 +33576,11 @@ heading("conductor verdicts on the register");
 		"an objection whose card cannot be sent changes nothing",
 		unsent.includes("could not be sent") && entry("Split the module").status === "proposed",
 	);
-	check("a tap on an objection nobody knows says so", (await tap("v:0000ffff:u", 10013, 1)).includes("no longer"));
+	check("a tap on an objection nobody knows says so", (await tap("v:0000ffff:u", 10013, 10_013)).includes("no longer"));
+	check(
+		"the card of an objection nobody knows is settled by the tap",
+		called("editMessageReplyMarkup").some((c) => c.body.message_id === 10_013 && settledAs(c, "No longer open")),
+	);
 
 	const taskLock = join(tasksDir, "tasks.lock");
 	for (const action of ["accept", "object"]) {
