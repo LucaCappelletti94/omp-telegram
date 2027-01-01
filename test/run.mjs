@@ -22288,6 +22288,12 @@ heading("dependency graph across sessions");
 		"Later on one held item says it is held",
 		/1 update for .* is held until you resume it/.test(lastCall("editMessageText")?.body.text ?? ""),
 	);
+	const heldRow = lastCall("editMessageText")?.body.reply_markup.inline_keyboard.flat() ?? [];
+	check(
+		"Later is ticked and dead, and Resume and No stay live",
+		heldRow.map((b) => b.text).join() === "Resume,\u2713 Later,No" &&
+			heldRow.map((b) => b.callback_data).join() === `r:${parentId},x,n:${parentId}`,
+	);
 
 	const editsBefore = called("editMessageText").length;
 	const heldSend = await child.tools
@@ -22356,6 +22362,14 @@ heading("dependency graph across sessions");
 				.slice(goneResumeSends)
 				.some((c) => String(c.body.text).includes("failed") && String(c.body.text).includes(appDir)),
 	);
+	check(
+		"a resume that failed offers Resume, Later and No again",
+		called("editMessageReplyMarkup").some((c) => settledAs(c, "\u2713 Resume")) &&
+			lastCall("editMessageText")
+				.body.reply_markup.inline_keyboard.flat()
+				.map((b) => b.callback_data)
+				.join() === `r:${parentId},l:${parentId},n:${parentId}`,
+	);
 	renameSync(`${appDir}-gone`, appDir);
 
 	writeFileSync(tmuxLog, "");
@@ -22381,10 +22395,7 @@ heading("dependency graph across sessions");
 		"the card says the session is resuming in that tab",
 		/Resuming .*<code>work:4<\/code>/u.test(lastCall("editMessageText").body.text),
 	);
-	check(
-		"the resuming card drops its buttons",
-		(lastCall("editMessageText").body.reply_markup?.inline_keyboard ?? []).flat().length === 0,
-	);
+	check("the resuming card keeps Resume, ticked and dead", settledAs(lastCall("editMessageText"), "\u2713 Resume"));
 	writeFileSync(tmuxLog, "");
 	api.queued = [
 		{
@@ -22736,6 +22747,10 @@ heading("dependency graph across sessions");
 		"the card says the items were delivered, and where",
 		/Delivered .*<code>work:4<\/code>/u.test(lastCall("editMessageText").body.text),
 	);
+	check(
+		"the card of a session resumed by its tap keeps Resume, ticked and dead",
+		settledAs(lastCall("editMessageText"), "\u2713 Resume"),
+	);
 
 	// The end of an upstream fix is what its parent waits for, so it wakes the idle parent.
 	writeFileSync(
@@ -22927,7 +22942,7 @@ heading("dependency graph across sessions");
 	check(
 		"No closes the resume card without opening a session",
 		lastCall("editMessageText").body.message_id === quietCardId &&
-			lastCall("editMessageText").body.reply_markup.inline_keyboard.length === 0 &&
+			settledAs(lastCall("editMessageText"), "\u2713 No") &&
 			!existsSync(quietCardFile) &&
 			!readFileSync(tmuxLog, "utf8").includes("new-window"),
 	);
@@ -22955,6 +22970,7 @@ heading("dependency graph across sessions");
 	);
 	const newQuietCardId = JSON.parse(readFileSync(quietCardFile, "utf8")).messageId;
 	const editsBeforeStaleNo = called("editMessageText").length;
+	const stripsBeforeStaleNo = called("editMessageReplyMarkup").length;
 	api.queued = [
 		{
 			update_id: 9122,
@@ -22971,6 +22987,33 @@ heading("dependency graph across sessions");
 		"a stale No tap cannot close a newer resume card",
 		called("editMessageText").length === editsBeforeStaleNo &&
 			JSON.parse(readFileSync(quietCardFile, "utf8")).messageId === newQuietCardId,
+	);
+	check(
+		"a late tap on a settled resume card leaves its tick",
+		called("editMessageReplyMarkup").length === stripsBeforeStaleNo,
+	);
+	const olderCard = {
+		message_id: 424_299,
+		chat: { id: CHAT },
+		reply_markup: { inline_keyboard: [[{ text: "No", callback_data: `n:${quietId}` }]] },
+	};
+	writeFileSync(tmuxLog, "");
+	api.queued = [
+		{
+			update_id: 9123,
+			callback_query: { id: "resume-old-quiet", data: `r:${quietId}`, from: { id: CHAT }, message: olderCard },
+		},
+	];
+	await waiter.pump(300);
+	check(
+		"Resume on an older card resumes the session and settles that card and the current one",
+		readFileSync(tmuxLog, "utf8").includes(`--resume ${quietId}`) &&
+			called("editMessageReplyMarkup").some(
+				(c) => c.body.message_id === olderCard.message_id && settledAs(c, "No longer open"),
+			) &&
+			called("editMessageReplyMarkup").some(
+				(c) => c.body.message_id === newQuietCardId && settledAs(c, "\u2713 Resume"),
+			),
 	);
 	rmSync(nodeFile(quietId));
 	rmSync(join(graphDir, "pending", quietId), { recursive: true, force: true });
@@ -23027,7 +23070,36 @@ heading("dependency graph across sessions");
 		called("sendMessage").length === inflightSends && readFileSync(deletedCardFile, "utf8") === "{}",
 	);
 	api.editRefusals = [];
-	rmSync(nodeFile(deletedId));
+	// An earlier Resume tap on this id left its stamp.
+	rmSync(join(dirname(deletedCardFile), "resuming.json"), { force: true });
+	writeFileSync(deletedCardFile, JSON.stringify({ messageId: 424_300 }));
+	const reopened = spawn(deletedId, appDir);
+	await reopened.fire("session_start");
+	await reopened.pump(200);
+	check(
+		"the card of a session reopened by hand closes on the delivery",
+		called("editMessageText").some((c) => c.body.message_id === 424_300 && settledAs(c, "Delivered")),
+	);
+	mkdirSync(dirname(deletedCardFile), { recursive: true });
+	writeFileSync(deletedCardFile, JSON.stringify({ messageId: 424_301 }));
+	api.queued = [
+		{
+			update_id: 9124,
+			callback_query: {
+				id: "resume-live-card",
+				data: `r:${deletedId}`,
+				from: { id: CHAT },
+				message: { message_id: 424_301, chat: { id: CHAT } },
+			},
+		},
+	];
+	await waiter.pump(250);
+	check(
+		"a tap on the card of a running session closes the card",
+		called("editMessageReplyMarkup").some((c) => c.body.message_id === 424_301 && settledAs(c, "Running again")),
+	);
+	await reopened.fire("session_shutdown");
+	rmSync(nodeFile(deletedId), { force: true });
 	rmSync(join(graphDir, "pending", deletedId), { recursive: true, force: true });
 
 	// A pull request gh cannot read keeps its last known state and wakes nobody.
@@ -23315,6 +23387,11 @@ heading("sessions that died without shutting down");
 	first.heartbeat();
 	await settle(100);
 	check("an unchanged card is not sent again", crashCalls().length === cardsBefore + 1);
+	check(
+		"a tap on a row whose crash is off record leaves the other rows of its card live",
+		(await tap(first, 9519, "kr:0c2a00ff-0000-7000-8000-0000000000ff", cardId)).includes("no longer") &&
+			!called("editMessageReplyMarkup").some((c) => c.body.message_id === cardId),
+	);
 
 	writeFileSync(tmuxLog, "");
 	const restoredToast = await tap(first, 9501, `kr:${idleId}`, cardId);
@@ -23344,6 +23421,14 @@ heading("sessions that died without shutting down");
 	check(
 		"restoring a session whose folder is gone opens nothing and says it is reopening",
 		!readFileSync(tmuxLog, "utf8").includes("omp") && /restor/i.test(goneToast),
+	);
+	check(
+		"the card ticks the restoring row and keeps the others live",
+		(lastCard()?.reply_markup.inline_keyboard ?? [])
+			.flat()
+			.some(
+				(b) => b.text.startsWith("\u2713 Restore") && b.text.includes("Write the docs") && b.callback_data === "x",
+			) && cardButtons(lastCard()).includes(`kr:${workingId}`),
 	);
 	check(
 		"the card shows why it failed and keeps its button",
@@ -23447,18 +23532,20 @@ heading("sessions that died without shutting down");
 		.slice(stripsBefore)
 		.map((c) => c.body.message_id);
 	check(
-		"dismiss takes the buttons off what the dead session left open and unpins its red status",
-		stripped.includes(601) &&
-			stripped.includes(602) &&
-			called("unpinChatMessage").some((c) => c.body.message_id === 603),
+		"dismiss settles what the dead session left open and unpins its red status",
+		[601, 602].every((id) =>
+			called("editMessageReplyMarkup").some((c) => c.body.message_id === id && settledAs(c, "Dismissed")),
+		) && called("unpinChatMessage").some((c) => c.body.message_id === 603),
 	);
 	check(
 		"dismiss leaves the questions of a restored session alone",
 		!stripped.includes(502) && !called("unpinChatMessage").some((c) => c.body.message_id === 504),
 	);
 	check(
-		"after dismiss no session is waiting and the card has no buttons",
-		/dismissed/i.test(lastCard()?.text ?? "") && cardButtons(lastCard()).length === 0,
+		"after dismiss the card keeps the restored rows and Dismiss, ticked and dead",
+		/dismissed/i.test(lastCard()?.text ?? "") &&
+			cardButtons(lastCard()).every((data) => data === "x") &&
+			lastCard()?.reply_markup.inline_keyboard.flat().at(-1).text === "\u2713 Dismiss",
 	);
 	check(
 		"a dismissed session is not restored by a stale button",
@@ -23496,6 +23583,10 @@ heading("sessions that died without shutting down");
 		"restore all on a card with one waiting session answers for the single session",
 		(await tap(first, 9518, `ka:${loneBatchFile.slice(0, -5)}`, loneCardId)) === "Restoring 1 session.",
 	);
+	check(
+		"restore all settles a card whose every row it took on the one tapped button",
+		settledAs({ body: lastCard() }, "\u2713 Restore all"),
+	);
 
 	// omp killed under tmux can linger as a zombie its parent never reaps, which kill(pid, 0) still finds.
 	const holder = startProcess("sh", ["-c", "sleep 0 & echo $!; exec sleep 30"], {
@@ -23520,6 +23611,18 @@ heading("sessions that died without shutting down");
 		existsSync(join(crashDir, `${zombieId}.json`)) && !existsSync(join(sessionsDir, `${zombieId}.json`)),
 	);
 	holder.kill();
+	first.heartbeat();
+	await settle(150);
+	const offeredByHand = cardButtons(lastCard()).includes(`kr:${zombieId}`);
+	const byHand = spawn(zombieId, folder("zombie"));
+	await byHand.fire("session_start");
+	first.heartbeat();
+	await settle(150);
+	check(
+		"a card whose session came back by hand closes with the reason",
+		offeredByHand && settledAs({ body: lastCard() }, "Running again"),
+	);
+	await byHand.fire("session_shutdown");
 
 	// A reboot or poweroff ends each session through a clean shutdown, which has to stay restorable.
 	const haltedId = "0c2a000b-0000-7000-8000-00000000000b";
@@ -24105,9 +24208,11 @@ heading("sessions that died without shutting down");
 	);
 	const expiredToast = await tap(first, 9506, `kr:${loneId}`, loneCardId);
 	check(
-		"a tap on an expired card says so and strips its buttons",
+		"a tap on an expired card says so and settles it",
 		expiredToast.includes("no longer") &&
-			called("editMessageReplyMarkup").some((c) => c.body.message_id === loneCardId),
+			called("editMessageReplyMarkup").some(
+				(c) => c.body.message_id === loneCardId && settledAs(c, "No longer on record"),
+			),
 	);
 	check(
 		"restore all on an expired card says so",
@@ -25928,7 +26033,7 @@ heading("shutdown commands and progress cards");
 		"a pending progress edit cannot overwrite cancellation",
 		readPlan()?.state === "cancelled" &&
 			/cancelled/i.test(card()?.text ?? "") &&
-			card()?.reply_markup.inline_keyboard.length === 0,
+			settledAs({ body: card() }, "\u2713 Cancel"),
 	);
 	busy.setTitle("busy");
 	busy.heartbeat();
@@ -26043,6 +26148,10 @@ heading("shutdown commands and progress cards");
 	rmSync(join(stateDir, "poller.lock"), { force: true });
 	await tick();
 	check("an empty shutdown callback gets a stale-press toast", /no longer/.test(await tap("sn:")));
+	check(
+		"a shutdown card without its plan is settled",
+		called("editMessageReplyMarkup").some((call) => call.body.message_id === 9999 && settledAs(call, "No longer open")),
+	);
 	const idle = await start("idle");
 	await idle.tools
 		.get("session_badge")
@@ -26097,10 +26206,10 @@ heading("shutdown commands and progress cards");
 	);
 	await tap(`sc:${original?.id}`);
 	check(
-		"Cancel settles the progress card without controls",
+		"Cancel settles the progress card on its tick",
 		readPlan()?.state === "cancelled" &&
 			/cancelled/i.test(card()?.text ?? "") &&
-			card()?.reply_markup.inline_keyboard.length === 0,
+			settledAs({ body: card() }, "\u2713 Cancel"),
 	);
 	check(
 		"Cancel reports its stopped count and the restore card",
@@ -26186,6 +26295,13 @@ heading("shutdown commands and progress cards");
 		"Stop now sets the current plan deadline to now",
 		readPlan()?.id === reboot?.id && readPlan()?.deadline <= Date.now(),
 	);
+	check(
+		"Stop now is ticked and dead while Cancel stays live",
+		card()
+			?.reply_markup.inline_keyboard.flat()
+			.map((button) => `${button.text} ${button.callback_data}`)
+			.join() === `\u2713 Stop now x,Cancel sc:${reboot?.id}`,
+	);
 	await settle(200);
 	const signalled = existsSync(signalFile) ? JSON.parse(readFileSync(signalFile, "utf8")) : null;
 	check("a straggler receives SIGTERM only after both restart markers exist", signalled?.pending && signalled?.held);
@@ -26267,7 +26383,7 @@ heading("shutdown commands and progress cards");
 		/machine stayed up/i.test(card()?.text ?? "") &&
 			/2 sessions.*stopped/i.test(card()?.text ?? "") &&
 			/Restore/.test(card()?.text ?? "") &&
-			card()?.reply_markup.inline_keyboard.length === 0,
+			settledAs({ body: card() }, "\u2713 Stop now"),
 	);
 	check(
 		"terminal wind-down moves stopped sessions into its restore batch",
@@ -26354,8 +26470,8 @@ heading("logind power-off and reboot");
 			!calls().some((line) => line.endsWith(`${method} b false`)) && poller.shutdowns === 0,
 		);
 		check(
-			`${method} removes all buttons while powering off`,
-			card()?.reply_markup.inline_keyboard.length === 0 &&
+			`${method} leaves one dead button while powering off`,
+			settledAs({ body: card() }, method === "PowerOff" ? "Powering off" : "Rebooting") &&
 				(method === "PowerOff" ? /powering off/i : /rebooting/i).test(card()?.text ?? ""),
 		);
 		api.queued.push({
@@ -26418,6 +26534,7 @@ heading("logind power-off and reboot");
 				!existsSync(vsHold(other.id)) &&
 				/machine stayed up/i.test(card()?.text ?? "") &&
 				/README.*polkit/i.test(card()?.text ?? "") &&
+				settledAs({ body: card() }, "Failed") &&
 				/Restore/.test(card()?.text ?? ""),
 		);
 		await cleanup(poller, other);
@@ -26715,6 +26832,13 @@ heading("shutdown delay inhibitor");
 		const callsBefore = readFileSync(busctlLog, "utf8");
 		await tick(holder);
 		check(`the inhibitor releases when all peers are down for delay ${delay}`, !running(child));
+		check(
+			`the inhibitor card closes on sessions being down for delay ${delay}`,
+			settledAs(
+				api.calls.findLast((call) => call.method === "editMessageText"),
+				"Sessions down",
+			),
+		);
 		check(
 			`the inhibitor poller stops with its state kept and no logind call for delay ${delay}`,
 			holder.shutdowns === 1 &&
@@ -35499,11 +35623,9 @@ heading("release checks on Telegram");
 	);
 	await press(successor, "up:v0.1.9:u", cardId + 1_000);
 	check(
-		"a superseded card that is not the live one loses its buttons, and the live card keeps them",
+		"a superseded card that is not the live one is settled, and the live card keeps its buttons",
 		(await waitFor(() =>
-			called("editMessageReplyMarkup").some(
-				(c) => c.body.message_id === cardId + 1_000 && c.body.reply_markup.inline_keyboard.length === 0,
-			),
+			called("editMessageReplyMarkup").some((c) => c.body.message_id === cardId + 1_000 && settledAs(c, "Superseded")),
 		)) && !called("editMessageReplyMarkup").some((c) => c.body.message_id === cardId),
 	);
 
@@ -35511,8 +35633,9 @@ heading("release checks on Telegram");
 	await waitFor(() => cards("v0.3.0").some((c) => c.body.text.includes("refused")));
 	const refusal = cards("v0.3.0").at(-1);
 	check(
-		"Update with an omp older than the release needs is refused on the card, which keeps its buttons",
+		"Update with an omp older than the release needs is ticked, then refused on the card, whose buttons are live again",
 		refusedToast.length > 0 &&
+			called("editMessageReplyMarkup").some((c) => c.body.message_id === cardId && settledAs(c, "\u2713 Update")) &&
 			refusal.body.text.includes("20.0.0") &&
 			refusal.body.text.includes("19.3.0") &&
 			buttonsOf(refusal).length === 4 &&
@@ -35528,7 +35651,7 @@ heading("release checks on Telegram");
 		git(clone, "rev-parse", "HEAD") === git(clone, "rev-parse", "v0.3.0^{commit}") &&
 			git(clone, "symbolic-ref", "--short", "HEAD") === "main" &&
 			done.body.text.includes("moved to") &&
-			buttonsOf(done).length === 0,
+			settledAs(done, "\u2713 Update"),
 	);
 	check(
 		"a release changing setup.mjs asks for the boot unit to be reinstalled",
@@ -35549,12 +35672,18 @@ heading("release checks on Telegram");
 	check("the card after an update is a new message", cards("v0.4.0")[0]?.method === "sendMessage");
 	const fourthId = lastCardId("v0.4.0");
 	await press(successor, "up:v0.4.0:l", fourthId);
-	check("Later deletes the card", await waitFor(() => deleted(fourthId)));
+	check(
+		"Later keeps the card, settled on its tick",
+		(await waitFor(() =>
+			called("editMessageReplyMarkup").some((c) => c.body.message_id === fourthId && settledAs(c, "\u2713 Later")),
+		)) && !deleted(fourthId),
+	);
 	nextDay();
 	successor.heartbeat();
 	check("the next day's check sends the card again after Later", await waitFor(() => sentCards("v0.4.0").length === 2));
 	await press(successor, "up:v0.4.0:s", lastCardId("v0.4.0"));
 	await waitFor(() => cards("v0.4.0").some((c) => c.body.text.includes("skipped")));
+	check("a skipped release settles its card", settledAs(cards("v0.4.0").at(-1), "\u2713 Skip this release"));
 	nextDay();
 	successor.heartbeat();
 	await settle(1_000);
@@ -35609,11 +35738,9 @@ heading("release checks on Telegram");
 	nextDay();
 	successor.heartbeat();
 	check(
-		"a clone updated by hand retires its card, stripping the buttons Telegram will not delete",
+		"a clone updated by hand retires its card, settling the one Telegram will not delete",
 		await waitFor(() =>
-			called("editMessageReplyMarkup").some(
-				(c) => c.body.message_id === handId && c.body.reply_markup.inline_keyboard.length === 0,
-			),
+			called("editMessageReplyMarkup").some((c) => c.body.message_id === handId && settledAs(c, "Superseded")),
 		),
 	);
 	api.deleteRefusals = [];
@@ -35646,6 +35773,7 @@ heading("release checks on Telegram");
 		"Stop checking writes updates off and says how to turn checks back on",
 		stopToast.length > 0 &&
 			JSON.parse(readFileSync(join(root, "notify-telegram.json"), "utf8")).updates === "off" &&
+			settledAs(cards("v0.6.0").at(-1), "\u2713 Stop checking") &&
 			cards("v0.6.0").at(-1).body.text.includes("notify-telegram.json"),
 	);
 	commit("NOTES.md", "seventh\n", "Seventh release");
@@ -36013,8 +36141,9 @@ exit 0
 	await settle(150);
 	const settled = cardOf(frozenId).at(-1)?.body;
 	check(
-		"the card reads restarted and loses its buttons once the resumed process writes the record",
-		settled?.text.includes("restarted") === true && buttonsOf(settled).length === 0,
+		"the card reads restarted and keeps Restart ticked once the resumed process writes the record",
+		settled?.text.includes("restarted") === true &&
+			settledAs({ body: settled }, "\u2713 Restart \u{1F9EA} Frozen pane"),
 	);
 	const rerun = await tapFrozen(poller, 9706, `zr:${frozenId}`, cardId);
 	check("Restart on a session that already runs again opens nothing", rerun.includes("already runs again"));
@@ -36067,8 +36196,8 @@ exit 0
 		.filter((c) => String(c.body.text).includes("Dead input"))
 		.at(-1)?.body;
 	check(
-		"a pane that draws again by itself turns its card into a note without buttons",
-		drew?.text.includes("drew again by itself") === true && buttonsOf(drew).length === 0,
+		"a pane that draws again by itself settles its card",
+		drew?.text.includes("drew again by itself") === true && settledAs({ body: drew }, "Drew again"),
 	);
 	const inputCardId = api.calls.find((c) => c.method === "sendMessage" && String(c.body.text).includes("Dead input"))
 		?.result?.message_id;
@@ -36080,10 +36209,20 @@ exit 0
 	);
 	const dismissed = await tapFrozen(poller, 9704, `zd:${inputId}`, inputCardId);
 	check("Dismiss is acknowledged", dismissed.includes("Dismissed"));
+	check(
+		"Dismiss settles the card on its tick",
+		settledAs(
+			frozenCards()
+				.filter((c) => String(c.body.text).includes("Dead input"))
+				.at(-1),
+			"\u2713 Dismiss",
+		),
+	);
 	const expired = await tapFrozen(poller, 9705, "zr:0f5e0009-0000-7000-8000-000000000009", 4242);
 	check(
-		"a tap on a card no longer on record says so and strips its buttons",
-		expired.includes("no longer on record") && called("editMessageReplyMarkup").some((c) => c.body.message_id === 4242),
+		"a tap on a card no longer on record says so and settles it",
+		expired.includes("no longer on record") &&
+			called("editMessageReplyMarkup").some((c) => c.body.message_id === 4242 && settledAs(c, "No longer on record")),
 	);
 	const afterDismiss = await tapFrozen(poller, 9707, `zr:${inputId}`, inputCardId);
 	check("Restart on a dismissed freeze opens nothing", afterDismiss.includes("was dismissed"));
@@ -36286,8 +36425,9 @@ exit 0
 			readdirSync(initCard.evidence).sort().join(",") === "pane.txt,probe.json,record.json",
 	);
 	check(
-		"the card of an earlier process loses its buttons when a new freeze replaces it",
-		called("editMessageReplyMarkup").some((c) => c.body.message_id === 4250) && initCard.messageId !== 4250,
+		"the card of an earlier process is settled when a new freeze replaces it",
+		called("editMessageReplyMarkup").some((c) => c.body.message_id === 4250 && settledAs(c, "Superseded")) &&
+			initCard.messageId !== 4250,
 	);
 	const firstInitMessage = readCard(initId).messageId;
 	await stepInit(2, true);
@@ -36308,6 +36448,24 @@ exit 0
 			buttonsOf(cardsNamed("Init pane").at(-1)?.body).join(",") === `zr:${initId},zd:${initId}`,
 	);
 	rmSync(join(sessionsDir, `${initId}.json`), { force: true });
+	process.kill(slowPid, "SIGKILL");
+	const reaped = performance.now() + 2_000;
+	while (sleepers[0].signalCode === null && performance.now() < reaped) await settle(20);
+	await redraw();
+	check(
+		"a process that exits behind a live card settles it with the reason",
+		settledAs(cardsNamed("Slow pane").at(-1), "Process exited"),
+	);
+	writeFileSync(
+		join(sessionsDir, `${refusedId}.json`),
+		JSON.stringify(sessionFor(refusedId, { pid: process.pid, label: "Refused pane" })),
+	);
+	await redraw();
+	check(
+		"a frozen session reopened by hand settles its card with the reason",
+		settledAs(cardsNamed("Refused pane").at(-1), "Running again"),
+	);
+	rmSync(join(sessionsDir, `${refusedId}.json`), { force: true });
 	for (const child of sleepers) child.kill("SIGKILL");
 
 	await poller.fire("session_shutdown");

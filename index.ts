@@ -738,6 +738,8 @@ interface ShutdownPlan {
 	messageId: number | null;
 	state: "winding" | "powering-off" | "cancelled" | "failed";
 	error: string;
+	/** Stop now was tapped. */
+	stopNow?: boolean;
 }
 
 /** How a restart wave reopens a session once its old process is gone. */
@@ -1381,6 +1383,8 @@ interface CrashRecord {
 	/** Why the last restore opened nothing, shown on the card until one succeeds. */
 	error: string;
 	dismissed: boolean;
+	/** The last restore was started from the card. */
+	tapped?: boolean;
 }
 
 interface CrashBatch {
@@ -1392,6 +1396,8 @@ interface CrashBatch {
 	/** Text and buttons the card last showed, so an unchanged card is not edited. */
 	shown: string;
 	boot?: boolean;
+	/** The button that settled the whole card. */
+	tapped?: "all" | "dismiss" | undefined;
 }
 
 interface LaunchRecord {
@@ -5026,7 +5032,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					`${badgeOf(record)} · ${record.state || "idle"}${Date.now() - record.heartbeat > LOCK_STALE_MS ? " · unresponsive" : ""}`,
 				);
 			rows.push([
-				{ text: "Stop now", callback_data: `sn:${plan.id}` },
+				plan.stopNow === true ? deadButton("\u2713 Stop now") : { text: "Stop now", callback_data: `sn:${plan.id}` },
 				{ text: "Cancel", callback_data: `sc:${plan.id}` },
 			]);
 		} else if (plan.state === "powering-off") {
@@ -5051,6 +5057,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (shutdownHold(id)?.plan === plan.id) lines.push(`${badgeOf(record)} · stopping`);
 			}
 		}
+		if (plan.state === "cancelled") rows.push(...chosenKeyboard(["Cancel"]));
+		else if (plan.state !== "winding" && plan.stopNow === true) rows.push(...chosenKeyboard(["Stop now"]));
+		else if (plan.state === "failed") rows.push(...closedKeyboard("Failed"));
+		else if (plan.state === "powering-off")
+			rows.push(
+				...closedKeyboard(
+					plan.by === "inhibitor" ? "Sessions down" : plan.kind === "poweroff" ? "Powering off" : "Rebooting",
+				),
+			);
 		const body = {
 			chat_id: cfg.chatId,
 			text: toTelegramHtml(fitToTelegram(lines.join("\n"), "")),
@@ -5146,10 +5161,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				writeShutdownPlan({ ...plan, state: "cancelled" });
 				toast = "Wind-down cancelled. Stopped sessions stay down.";
 			} else {
-				writeShutdownPlan({ ...plan, deadline: Date.now() });
+				writeShutdownPlan({ ...plan, deadline: Date.now(), stopNow: true });
 				toast = "Stopping the remaining sessions.";
 			}
 		}
+		const current = readShutdownPlan();
+		// The tick redraws only the card of a plan from this boot.
+		if (current === null || current.boot !== BOOT_ID || current.id !== match?.[2])
+			settleStaleTap(callback.message?.message_id);
 		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text: toast }, 10_000);
 		detach(() => shutdownTick(), "shutdown card");
 	}
@@ -5166,6 +5185,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			restoringAt: typeof raw.restoringAt === "number" ? raw.restoringAt : 0,
 			error: typeof raw.error === "string" ? raw.error : "",
 			dismissed: raw.dismissed === true,
+			tapped: raw.tapped === true,
 		};
 	}
 
@@ -5644,25 +5664,6 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				stdio: "ignore",
 			}).unref();
 		} catch {}
-	}
-
-	/** Drops every button from a message and leaves its text standing. */
-	async function stripKeyboard(messageId: number): Promise<void> {
-		if (config === null) return;
-		const stripped = await callTelegram(
-			config,
-			"editMessageReplyMarkup",
-			{ chat_id: config.chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } },
-			10_000,
-		);
-		if (stripped === null) return;
-		// The record carries the emptied keyboard, so a later edit cannot resurrect the retired buttons.
-		const previous = readSentRecord(messageId);
-		if (previous !== null) {
-			recordSent(messageId, previous.kind, previous.text, previous.session, previous.payload, {
-				inline_keyboard: [],
-			});
-		}
 	}
 
 	/** The buttons on record for a message, without the Listen row, or undefined when no keyboard is on record. */
@@ -8548,6 +8549,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	let settlementSeq = 0;
 	/** The last settlement started for each message, which the next one waits for. */
 	const settling = new Map<number, Promise<boolean>>();
+	/** The messages showing a settlement of this process, which a late tap leaves as they are. */
+	const settledMessages = new Set<number>();
+
+	/** Stops the settlement of a message about to show something else, and resolves once no edit of it is on its way. */
+	async function supersedeSettlement(messageId: number): Promise<void> {
+		settlements.delete(messageId);
+		settledMessages.delete(messageId);
+		await settling.get(messageId);
+	}
 
 	/**
 	 * Sends the edit that settles a message until Telegram takes it or refuses it for good, as for a deleted
@@ -8566,7 +8576,9 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const attempt = (async (): Promise<boolean> => {
 			if (earlier !== undefined) await earlier;
 			const taken = current() ? await deliverUntilTaken(edit, current) : null;
-			return taken !== null && current();
+			if (taken === null || !current()) return false;
+			settledMessages.add(messageId);
+			return true;
 		})();
 		settling.set(messageId, attempt);
 		try {
@@ -8599,10 +8611,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** Settles the card of a tap that came too late, unless it already shows how it was settled. */
-	function settleStaleTap(messageId: number | undefined): void {
-		if (messageId === undefined || settlements.has(messageId)) return;
+	function settleStaleTap(messageId: number | undefined, reason = "No longer open"): void {
+		if (messageId === undefined || settlements.has(messageId) || settledMessages.has(messageId)) return;
 		if (recordedButtons(messageId)?.every((button) => button.callback_data === SETTLED_CALLBACK) === true) return;
-		detach(() => settleKeyboard(messageId, closedKeyboard("No longer open")), "stale tap settle");
+		detach(() => settleKeyboard(messageId, closedKeyboard(reason)), "stale tap settle");
 	}
 
 	/** Settles a question with its result under its text. The question never waits on it, because its answer was taken before. */
@@ -10452,11 +10464,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				{ deliverAs: "aside", triggerTurn: true },
 			);
 		}
+		const resumedByTap = readResumingAt(id) > 0;
 		removeStatePath(join(PENDING_DIR, id), "resuming.json");
 		const delivered = due.filter(({ item }) => item.kind !== "lease").length;
 		if (delivered > 0) {
 			const text = `\u2705 Delivered ${updates(delivered)} to **${titleOf(id)}**${inTab(tabOf(launchSpec))}.`;
-			detach(() => settleResumeCard(id, text, "closed"), "resume card settle");
+			const keyboard = resumedByTap ? chosenKeyboard(["Resume"]) : closedKeyboard("Delivered");
+			detach(() => settleResumeCard(id, text, keyboard, true), "resume card settle");
 		}
 	}
 
@@ -10480,10 +10494,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		return typeof raw?.at === "number" ? raw.at : 0;
 	}
 
-	function resumeButtons(id: string, withLater: boolean): InlineButton[][] {
+	function resumeButtons(id: string, held: boolean): InlineButton[][] {
 		const resume: InlineButton = { text: "Resume", callback_data: `r:${id}`, style: "success" };
 		const no: InlineButton = { text: "No", callback_data: `n:${id}` };
-		return [withLater ? [resume, { text: "Later", callback_data: `l:${id}` }, no] : [resume, no]];
+		return [[resume, held ? deadButton("\u2713 Later") : { text: "Later", callback_data: `l:${id}` }, no]];
 	}
 
 	/** One card per ended session: the first held item sends it, later ones edit it. */
@@ -10516,7 +10530,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			chat_id: config.chatId,
 			text: toTelegramHtml(fitToTelegram(text, "")),
 			parse_mode: "HTML",
-			reply_markup: { inline_keyboard: resumeButtons(id, true) },
+			reply_markup: { inline_keyboard: resumeButtons(id, false) },
 		};
 		mkdirSync(join(PENDING_DIR, id), { recursive: true, mode: 0o700 });
 		try {
@@ -10524,6 +10538,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		} catch {
 			const messageId = readCardId(id);
 			if (messageId === null) return;
+			await supersedeSettlement(messageId);
 			let refusal = "";
 			const edited = await callTelegramRaw(
 				config,
@@ -10547,27 +10562,35 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		writeFileAtomic(cardFile(id), JSON.stringify({ messageId: sent.message_id }), 0o600);
 	}
 
-	/**
-	 * `held` keeps the card and its Resume and No buttons after Later, `starting` keeps the card without buttons
-	 * so the delivery can still settle it, and `closed` retires it.
-	 */
-	async function settleResumeCard(id: string, text: string, mode: "held" | "starting" | "closed"): Promise<void> {
+	/** Rewrites the resume card. `closes` retires it, so the next held item raises a new one. */
+	async function settleResumeCard(
+		id: string,
+		text: string,
+		inline_keyboard: InlineButton[][],
+		closes: boolean,
+	): Promise<void> {
 		if (config === null) return;
+		const cfg = config;
 		const messageId = readCardId(id);
 		if (messageId === null) return;
-		if (mode === "closed") rmSync(cardFile(id), { force: true });
-		await callTelegram(
-			config,
-			"editMessageText",
-			{
-				chat_id: config.chatId,
-				message_id: messageId,
-				text: toTelegramHtml(text),
-				parse_mode: "HTML",
-				reply_markup: { inline_keyboard: mode === "held" ? resumeButtons(id, false) : [] },
-			},
-			15_000,
-		);
+		if (closes) rmSync(cardFile(id), { force: true });
+		await settleMessage(messageId, async (onRefused) => {
+			// Another process closed the card meanwhile, and its text is the later one.
+			if (!closes && readCardId(id) !== messageId) return null;
+			return callTelegramRaw<TelegramMessage>(
+				cfg,
+				"editMessageText",
+				{
+					chat_id: cfg.chatId,
+					message_id: messageId,
+					text: toTelegramHtml(text),
+					parse_mode: "HTML",
+					reply_markup: { inline_keyboard },
+				},
+				15_000,
+				onRefused,
+			);
+		});
 	}
 
 	async function resumeSession(id: string): Promise<{ ok: true; tab: string } | { ok: false; error: string }> {
@@ -10600,23 +10623,31 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	async function answerResumeCallback(cfg: Config, callback: TelegramCallbackQuery): Promise<void> {
 		const data = callback.data ?? "";
 		const id = data.slice(2);
+		const messageId = callback.message?.message_id;
+		const cardId = isStateToken(id) ? readCardId(id) : null;
+		// The /resume list carries Resume buttons alone, and stays live.
+		const onCard =
+			!data.startsWith("r:") ||
+			callback.message?.reply_markup?.inline_keyboard.flat().some((button) => button.callback_data === `n:${id}`);
+		if (onCard && messageId !== cardId) settleStaleTap(messageId);
 		let toast: string;
 		if (!isStateToken(id)) {
 			toast = "That session is unknown.";
 		} else if (data.startsWith("n:")) {
-			if (readCardId(id) !== callback.message?.message_id) {
+			if (cardId !== messageId) {
 				toast = "That resume card is already closed.";
 			} else {
 				const text = `Dismissed the resume offer for **${titleOf(id)}**. Updates remain available through /resume.`;
-				detach(() => settleResumeCard(id, text, "closed"), "resume card close");
+				detach(() => settleResumeCard(id, text, chosenKeyboard(["No"]), true), "resume card close");
 				toast = "Resume offer dismissed.";
 			}
 		} else if (isLiveSession(id)) {
+			if (cardId === messageId) settleStaleTap(messageId, "Running again");
 			toast = "That session is already running, so its updates reach it directly.";
 		} else if (data.startsWith("l:")) {
 			const count = listPending(id).items.length;
 			const text = `\u23F8\uFE0F ${updates(count)} for **${titleOf(id)}** ${count === 1 ? "is" : "are"} held until you resume it. /resume lists it.`;
-			detach(() => settleResumeCard(id, text, "held"), "resume card hold");
+			detach(() => settleResumeCard(id, text, resumeButtons(id, true), false), "resume card hold");
 			toast = "Held until you resume it.";
 		} else if (resumeInFlight.has(id) || Date.now() - readResumingAt(id) < RESUME_START_MS) {
 			toast = ALREADY_STARTING;
@@ -10624,6 +10655,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			// Stamp before the open so a second tap during a slow tmux opens no second window.
 			writePrivateJson(join(PENDING_DIR, id), "resuming.json", { at: Date.now() });
 			resumeInFlight.add(id);
+			if (cardId !== null) detach(() => settleKeyboard(cardId, chosenKeyboard(["Resume"])), "resume tap settle");
 			const title = titleOf(id);
 			detach(async () => {
 				const resumed = await resumeSession(id);
@@ -10631,10 +10663,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				if (resumed.ok) {
 					writePrivateJson(join(PENDING_DIR, id), "resuming.json", { at: Date.now() });
 					const text = `\u25B6\uFE0F Resuming **${title}**${inTab(resumed.tab)}.`;
-					await settleResumeCard(id, text, "starting");
+					await settleResumeCard(id, text, chosenKeyboard(["Resume"]), false);
 				} else {
 					removeStatePath(join(PENDING_DIR, id), "resuming.json");
 					pollerNotice(`Resuming ${title} failed: ${clip(resumed.error, 190)}`);
+					await raiseResumeCard(id);
 				}
 			}, "resume start");
 			toast = "Resuming it in a new tmux window.";
@@ -11944,6 +11977,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			messageId: typeof raw.messageId === "number" ? raw.messageId : null,
 			shown: typeof raw.shown === "string" ? raw.shown : "",
 			boot: raw.boot === true,
+			tapped: raw.tapped === "all" || raw.tapped === "dismiss" ? raw.tapped : undefined,
 		};
 	}
 
@@ -11994,6 +12028,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (batch === null) continue;
 			const lines: string[] = [];
 			const rows: InlineButton[][] = [];
+			let live = 0;
 			let lastSeen = 0;
 			let shut = 0;
 			for (const id of batch.ids) {
@@ -12021,9 +12056,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					`- ${crashTitle(record)} \u00B7 \`${place}\` \u00B7 was ${record.state || "idle"}${held > 0 ? ` \u00B7 ${updates(held)} waiting` : ""}${outcome.length > 0 ? ` \u00B7 ${outcome}` : ""}`,
 				);
 				// Telegram caps callback data at 64 bytes.
+				const label = `Restore ${crashTitle(record)}`;
 				if (crashWaiting(id, kept, batchId) && id.length <= 61) {
-					rows.push([{ text: buttonText(`Restore ${crashTitle(record)}`), callback_data: `kr:${id}` }]);
-				}
+					live += 1;
+					rows.push([{ text: buttonText(label), callback_data: `kr:${id}` }]);
+				} else if (kept.tapped === true && !kept.dismissed) rows.push(...chosenKeyboard([label]));
 			}
 			// Every record this card offered has expired, so there is nothing left to show or restore. A tap on
 			// its remaining buttons is answered as expired.
@@ -12031,8 +12068,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				removeStatePath(CRASH_BATCH_DIR, entry);
 				continue;
 			}
-			if (rows.length > 1) rows.push([{ text: "Restore all", callback_data: `ka:${batchId}`, style: "success" }]);
-			if (rows.length > 0) rows.push([{ text: "Dismiss", callback_data: `kd:${batchId}` }]);
+			if (live > 1) rows.push([{ text: "Restore all", callback_data: `ka:${batchId}`, style: "success" }]);
+			if (live > 0) rows.push([{ text: "Dismiss", callback_data: `kd:${batchId}` }]);
+			else if (batch.tapped === "all") rows.splice(0, rows.length, ...chosenKeyboard(["Restore all"]));
+			else if (batch.tapped === "dismiss") rows.push(...chosenKeyboard(["Dismiss"]));
+			else if (rows.length === 0 && batch.shown.includes("callback_data"))
+				rows.push(...closedKeyboard("Running again"));
 			const died = batch.ids.length - shut;
 			const head =
 				batch.boot === true
@@ -12044,7 +12085,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						: batch.machine
 							? `\u{1F691} **The machine restarted**, and ${sessions(died)} died without shutting down.`
 							: `\u{1F691} ${sessions(died)} died without shutting down.`;
-			const foot = rows.length > 0 ? "\n\nRestore reopens a session with `omp --resume` in its tmux tab." : "";
+			const foot = live > 0 ? "\n\nRestore reopens a session with `omp --resume` in its tmux tab." : "";
 			const text = `${head} Last seen ${relativeTime(lastSeen)}.\n${lines.join("\n")}${foot}`;
 			const shown = JSON.stringify({ text, rows });
 			if (shown === batch.shown) continue;
@@ -12069,19 +12110,21 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							15_000,
 							noteRefusal,
 						);
+			// A tap may have settled the batch during the send, and only the message id and text are this render's.
+			const latest = readCrashBatch(batchId) ?? batch;
 			if (sent === null) {
 				const failure = refused.failure;
 				const verdict = failure === null ? "keep" : editVerdict(failure.description);
 				if (batch.messageId !== null && verdict === "gone") {
-					writePrivateJson(CRASH_BATCH_DIR, entry, { ...batch, messageId: null, shown: "" });
+					writePrivateJson(CRASH_BATCH_DIR, entry, { ...latest, messageId: null, shown: "" });
 				} else if (verdict === "current" || (failure !== null && failure.status !== 429 && failure.status < 500)) {
 					// The card shows this text already, or Telegram would refuse it the same way again, so only new content is sent.
-					writePrivateJson(CRASH_BATCH_DIR, entry, { ...batch, shown });
+					writePrivateJson(CRASH_BATCH_DIR, entry, { ...latest, shown });
 				}
 				continue;
 			}
 			const messageId = batch.messageId ?? (sent as TelegramMessage).message_id;
-			writePrivateJson(CRASH_BATCH_DIR, entry, { ...batch, messageId, shown });
+			writePrivateJson(CRASH_BATCH_DIR, entry, { ...latest, messageId, shown });
 		}
 	}
 
@@ -12100,7 +12143,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const title = crashTitle(record);
 		// Stamp before the open so a second tap during a slow tmux opens no second window.
 		crashInFlight.add(id);
-		writePrivateJson(CRASH_DIR, `${id}.json`, { ...kept, restoringAt: Date.now(), error: "" });
+		writePrivateJson(CRASH_DIR, `${id}.json`, { ...kept, restoringAt: Date.now(), error: "", tapped: true });
 		detach(async () => {
 			const opened = await openOmp(
 				record.cwd,
@@ -12118,7 +12161,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				`${id}.json`,
 				opened.ok
 					? { ...current, restoringAt: Date.now(), error: "" }
-					: { ...current, restoringAt: 0, error: opened.error },
+					: { ...current, restoringAt: 0, error: opened.error, tapped: false },
 			);
 		}, "crash restore");
 		return `Restoring ${title}.`;
@@ -12144,6 +12187,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					// An in-flight restore outlives the minute the filter allows, and is refused rather than started.
 					if (restoreCrashed(id) !== ALREADY_STARTING) started += 1;
 				}
+				if (started > 0) writePrivateJson(CRASH_BATCH_DIR, `${arg}.json`, { ...batch, tapped: "all" });
 				toast = started === 0 ? ALREADY_STARTING : `Restoring ${started === 1 ? "1 session" : `${started} sessions`}.`;
 			} else {
 				for (const id of batch.ids) {
@@ -12154,15 +12198,19 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 					// What a restore would have adopted is dead now, so its buttons go and its pin comes down.
 					const { standing, closeOffer } = kept.record;
 					const stuck = standing?.messageId;
-					if (typeof stuck === "number") detach(() => stripKeyboard(stuck), "crash dismiss");
-					if (closeOffer !== null) detach(() => stripKeyboard(closeOffer), "crash dismiss");
+					for (const open of [stuck, closeOffer])
+						if (typeof open === "number")
+							detach(() => settleKeyboard(open, closedKeyboard("Dismissed")), "crash dismiss");
 				}
+				writePrivateJson(CRASH_BATCH_DIR, `${arg}.json`, { ...batch, tapped: "dismiss" });
 				toast = "Dismissed. omp --resume still reopens any of them by hand.";
 			}
 		}
 		if (toast === null) {
 			const messageId = callback.message?.message_id;
-			if (typeof messageId === "number") detach(() => stripKeyboard(messageId), "expired crash card");
+			// The card of a batch still on record drops the expired row by itself.
+			if (!listJson(CRASH_BATCH_DIR).some((entry) => readCrashBatch(entry.slice(0, -5))?.messageId === messageId))
+				settleStaleTap(messageId, "No longer on record");
 			toast = "That crash is no longer on record.";
 		}
 		await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text: toast }, 10_000);
@@ -12287,7 +12335,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				} catch {}
 				if (card !== null && !same && card.messageId !== null) {
 					const retired = card.messageId;
-					detach(() => stripKeyboard(retired), "frozen card retire");
+					detach(() => settleKeyboard(retired, closedKeyboard("Superseded")), "frozen card retire");
 				}
 				const raised: FrozenCard = {
 					pid: latest.pid,
@@ -12356,7 +12404,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							[{ text: buttonText(`Restart ${title}`), callback_data: `zr:${id}`, style: "success" }],
 							[{ text: "Dismiss", callback_data: `zd:${id}` }],
 						]
-					: [];
+					: !card.text.includes("callback_data")
+						? []
+						: card.dismissed
+							? chosenKeyboard(["Dismiss"])
+							: restarting || (restarted && card.restartingAt > 0)
+								? chosenKeyboard([`Restart ${title}`])
+								: closedKeyboard(restarted ? "Running again" : exited ? "Process exited" : "Drew again");
 				const tab =
 					record.tmux !== "" && record.tmuxWindow !== null ? inTab(`${record.tmux}:${record.tmuxWindow}`) : "";
 				const what =
@@ -12454,8 +12508,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		let toast: string;
 		let restart: (() => Promise<void>) | null = null;
 		if (card === null) {
-			const messageId = callback.message?.message_id;
-			if (typeof messageId === "number") detach(() => stripKeyboard(messageId), "expired frozen card");
+			settleStaleTap(callback.message?.message_id, "No longer on record");
 			toast = "That frozen session is no longer on record.";
 		} else if (runsAgain(id, card)) {
 			toast = "That session already runs again.";
@@ -12474,12 +12527,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			frozenInFlight.add(id);
 			writePrivateJson(FROZEN_CARD_DIR, `${id}.json`, { ...card, restartingAt: Date.now(), error: "" });
 			restart = async () => {
-				let error: string;
-				try {
-					error = await respawnFrozen(id, card);
-				} finally {
-					frozenInFlight.delete(id);
-				}
+				const respawned = respawnFrozen(id, card).finally(() => frozenInFlight.delete(id));
+				const [error] = await Promise.all([respawned, redrawFrozenCards()]);
 				const current = readFrozen(id);
 				if (current !== null && current.pid === card.pid && error !== "") {
 					writePrivateJson(FROZEN_CARD_DIR, `${id}.json`, { ...current, restartingAt: 0, error });
@@ -13812,6 +13861,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			reply_markup: { inline_keyboard: rows },
 		};
 		if (messageId !== null) {
+			await supersedeSettlement(messageId);
 			let refusal = "";
 			const edited = await callTelegramRaw(
 				cfg,
@@ -13836,7 +13886,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		return sent?.message_id ?? null;
 	}
 
-	/** Deletes the live release card, or strips its buttons when Telegram no longer lets it be deleted. */
+	/** Deletes the live release card, or settles it when Telegram no longer lets it be deleted. */
 	async function retireUpdateCard(cfg: Config): Promise<void> {
 		const card = readUpdateState().card;
 		if (card === null) return;
@@ -13846,14 +13896,29 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			{ chat_id: cfg.chatId, message_id: card.messageId },
 			10_000,
 		);
-		if (deleted !== true) await stripKeyboard(card.messageId);
 		changeUpdateState({ card: null });
+		if (deleted !== true)
+			detach(() => settleKeyboard(card.messageId, closedKeyboard("Superseded")), "release card retire");
 	}
 
-	/** Replaces the live card with a closing `text` that carries no buttons. */
-	async function settleUpdateCard(cfg: Config, card: UpdateCard, text: string): Promise<void> {
-		await publishUpdateCard(cfg, card.messageId, text, []);
+	/** Replaces the live card with a closing `text` under the tapped button. */
+	function settleUpdateCard(cfg: Config, card: UpdateCard, text: string, tapped: string): void {
 		changeUpdateState({ card: null });
+		const body = {
+			chat_id: cfg.chatId,
+			message_id: card.messageId,
+			text: toTelegramHtml(fitToTelegram(text, "")),
+			parse_mode: "HTML",
+			link_preview_options: { is_disabled: true },
+			reply_markup: { inline_keyboard: chosenKeyboard([tapped]) },
+		};
+		detach(
+			() =>
+				settleMessage(card.messageId, (onRefused) =>
+					callTelegramRaw<TelegramMessage>(cfg, "editMessageText", body, 15_000, onRefused),
+				),
+			"release card settle",
+		);
 	}
 
 	/** Moves the clone to the card's release, or adds the reason it was refused to the card, which keeps its buttons. */
@@ -13870,10 +13935,11 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const setup = result.setupChanged
 			? "\n\nThis release changes `setup.mjs`, so run `node setup.mjs --boot-unit` in the clone to reinstall the boot unit."
 			: "";
-		await settleUpdateCard(
+		settleUpdateCard(
 			cfg,
 			card,
 			`\u2705 The clone at \`${homeRelative(RELEASE_CLONE)}\` moved to **omp-telegram ${release}**. Sessions restart onto it as they go idle.${setup}`,
+			"Update",
 		);
 	}
 
@@ -13885,34 +13951,44 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callbackId, text }, 10_000);
 		};
 		if (card === null || card.messageId !== messageId || card.release !== release) {
-			// A card the live one replaced loses its buttons, and the live card keeps them.
-			if (card === null || card.messageId !== messageId)
-				detach(() => stripKeyboard(messageId), "superseded release card");
+			if (card === null || card.messageId !== messageId) settleStaleTap(messageId, "Superseded");
 			await answer("That release card is superseded.");
 			return;
 		}
 		if (action === "u") {
+			// Nothing counts as shown until the update ends, so a check after an interrupted one offers the card again.
+			changeUpdateState({ card: { ...card, shown: "" } });
+			detach(() => settleKeyboard(messageId, chosenKeyboard(["Update"])), "release update tap");
 			queueUpdateWork(() => applyCardRelease(cfg, release), "release update");
 			await answer(`Updating to ${release}.`);
 		} else if (action === "l") {
-			queueUpdateWork(() => retireUpdateCard(cfg), "release card later");
+			queueUpdateWork(async () => {
+				changeUpdateState({ card: null });
+				detach(() => settleKeyboard(messageId, chosenKeyboard(["Later"])), "release later tap");
+			}, "release card later");
 			await answer("The card comes back with the next daily check.");
 		} else if (action === "s") {
 			changeUpdateState({ skipped: release });
 			queueUpdateWork(
-				() =>
-					settleUpdateCard(cfg, card, `**omp-telegram ${release}** is skipped. A card comes back for a newer release.`),
+				async () =>
+					settleUpdateCard(
+						cfg,
+						card,
+						`**omp-telegram ${release}** is skipped. A card comes back for a newer release.`,
+						"Skip this release",
+					),
 				"release skip",
 			);
 			await answer("Skipped.");
 		} else if (action === "o") {
 			patchConfig((record) => ({ ...record, updates: "off" }));
 			queueUpdateWork(
-				() =>
+				async () =>
 					settleUpdateCard(
 						cfg,
 						card,
 						`Release checks are off, so **omp-telegram ${release}** and later releases raise no card. Setting \`updates\` to \`ask\` in \`notify-telegram.json\` turns them back on.`,
+						"Stop checking",
 					),
 				"release checks off",
 			);
@@ -19398,6 +19474,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		if (edits !== null) {
 			// The message shows the new status from here, so a settlement still being retried must not reach it.
 			settlements.delete(edits);
+			settledMessages.delete(edits);
 			const edited = await deliverUntilTaken(
 				(onRefused) =>
 					sendOrEdit(
