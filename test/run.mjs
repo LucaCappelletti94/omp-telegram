@@ -2362,6 +2362,226 @@ function parseManifestFixture(source) {
 	return { workspace: { dependencies } };
 }
 
+for (const role of ["session", "conductor"]) {
+	heading(`automatic ${role} statuses that are not news`);
+	const fixtureClock = clockSkew;
+	const worker = spawn(`news-${role}`, "/tmp");
+	await worker.fire("session_start");
+	const tasks = join(root, "notify-telegram/tasks");
+	const taskFile = join(tasks, "news.json");
+	if (role === "conductor") {
+		mkdirSync(tasks, { recursive: true });
+		writeFileSync(
+			taskFile,
+			JSON.stringify({
+				name: "News",
+				slug: "news",
+				brief: "News test",
+				conductor: worker.id,
+				state: "live",
+				launchedAt: Date.now(),
+				members: [],
+				candidates: [],
+				led: [],
+				closing: false,
+				findings: [],
+				register: [],
+				silenceHours: 24,
+				followed: "",
+				overlaps: [],
+				deadWaits: [],
+				finished: [],
+			}),
+		);
+	}
+	const pending = join(root, "notify-telegram/graph/pending", worker.id);
+	let leads = 0;
+	/** Starts a turn the way an automatic update does. */
+	const wake = async () => {
+		mkdirSync(pending, { recursive: true });
+		writeFileSync(
+			join(pending, `lead-${++leads}.json`),
+			JSON.stringify({ kind: "lead", at: Date.now(), task: "News", text: "Automatic update." }),
+		);
+		await worker.pump(60);
+		await worker.fire("agent_start");
+	};
+	const typed = async () => {
+		await worker.fire("input", { source: "terminal" });
+		await worker.fire("agent_start");
+	};
+	/** Ends the turn with a status and returns what it sent and edited. */
+	const end = async (summary, urgency = "green", extra = {}) => {
+		const from = api.calls.length;
+		const result = await worker.tools
+			.get("notify_status")
+			.execute(
+				"status",
+				{ summary, urgency, ...(urgency === "green" ? { effect: "none", remaining: [] } : {}), ...extra },
+				undefined,
+				undefined,
+				worker.ctx,
+			);
+		if (result.isError) throw new Error(result.content[0].text);
+		await worker.fire("session_stop");
+		await settle(150);
+		const calls = api.calls.slice(from);
+		return {
+			sent: calls.filter((call) => call.method === "sendMessage" && call.body.text.includes(summary)),
+			edited: calls.filter((call) => call.method === "editMessageText" && call.body.text.includes(summary)),
+			unpinned: calls.filter((call) => call.method === "unpinChatMessage").map((call) => call.body.message_id),
+			pins: calls.filter((call) => call.method === "pinChatMessage").length,
+		};
+	};
+	const wait = await worker.tools.get("approval").execute(
+		"wait",
+		{
+			kind: "decision",
+			question: "Choose the order",
+			context: "The review waits for this choice.",
+			options: ["Luca chooses parser", "Luca chooses coverage"],
+		},
+		undefined,
+		undefined,
+		worker.ctx,
+	);
+	const waitFile = join(root, "notify-telegram/graph/requests", `${wait.details.id}.json`);
+
+	await typed();
+	const first = await end("Review one runs.");
+	check("a turn the user started gets a message", first.sent.length === 1);
+	const shown = first.sent[0].result.message_id;
+
+	await wake();
+	const quiet = await end("Review two runs.");
+	check(
+		"an unchanged automatic status edits the last status",
+		quiet.sent.length === 0 && quiet.edited.length === 1 && quiet.edited[0].body.message_id === shown,
+	);
+	check("the board keeps the quiet status", record(worker.id).summary === "Review two runs.");
+
+	// omp starts the loop again after a stop hook held the turn, with nothing queued for it.
+	await wake();
+	await worker.fire("agent_start");
+	const held = await end("Review three runs.");
+	check("a continuation keeps the trigger of its turn", held.sent.length === 0 && held.edited.length === 1);
+
+	// A tap handled while the turn runs belongs to that turn, not to the next automatic one.
+	await typed();
+	await worker.fire("input", { source: "terminal" });
+	await end("Review four runs.");
+	await wake();
+	const after = await end("Review five runs.");
+	check("input taken by one turn does not mark the next", after.sent.length === 0 && after.edited.length === 1);
+
+	await wake();
+	const red = await end("Luca attaches the pictures.", "red");
+	check("an automatic status turning red gets a pinned message", red.sent.length === 1 && red.pins === 1);
+	const redMessage = red.sent[0].result.message_id;
+	await wake();
+	const stillRed = await end("Luca attaches the pictures. CI is green.", "red");
+	check(
+		"a red status that stays red is edited with its pin kept",
+		stillRed.sent.length === 0 &&
+			stillRed.edited[0]?.body.message_id === redMessage &&
+			stillRed.unpinned.length === 0 &&
+			record(worker.id).pinned === redMessage,
+	);
+	await wake();
+	const resolved = await end("The pictures are attached.");
+	check(
+		"a red status no longer reported becomes the new status and is unpinned",
+		resolved.sent.length === 0 &&
+			resolved.edited[0]?.body.message_id === redMessage &&
+			resolved.edited[0].body.text.includes("Turn finished") &&
+			resolved.unpinned.includes(redMessage) &&
+			record(worker.id).pinned === null,
+	);
+
+	const choice = {
+		question: "Which review is next?",
+		options: opts("Agent reviews the parser", "Agent reviews the coverage"),
+	};
+	await wake();
+	const asked = await end("Two reviews are ready.", "orange", choice);
+	check("an automatic question gets a message", asked.sent.length === 1);
+	const question = asked.sent[0].result.message_id;
+	await wake();
+	const again = await end("Two reviews are still ready.", "orange", choice);
+	check(
+		"the question still open is not asked again",
+		again.sent.length === 0 && again.edited.length === 0 && record(worker.id).standing?.messageId === question,
+	);
+	await wake();
+	const beside = await end("CI passed meanwhile.");
+	check(
+		"a quiet status leaves the open question untouched",
+		beside.sent.length === 0 && beside.edited.length === 0 && record(worker.id).standing?.messageId === question,
+	);
+	await wake();
+	const branch = worker.ctx.sessionManager.getBranch;
+	worker.ctx.sessionManager.getBranch = () => [
+		{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Nothing was recorded." }] } },
+	];
+	const unrecorded = api.calls.length;
+	await worker.fire("session_stop");
+	await worker.fire("session_stop");
+	await settle(150);
+	worker.ctx.sessionManager.getBranch = branch;
+	check(
+		"a turn without a status leaves the open question untouched",
+		!api.calls.slice(unrecorded).some((call) => call.body?.text?.includes("Nothing was recorded.")) &&
+			record(worker.id).standing?.messageId === question,
+	);
+	await wake();
+	const other = await end("A third review is ready.", "orange", { ...choice, question: "Which review is last?" });
+	check("another automatic question gets its own message", other.sent.length === 1);
+
+	await typed();
+	await end("Review six runs.");
+	unlinkSync(waitFile);
+	await wake();
+	const done = await end("Every review is merged.");
+	check(
+		"finished work gets a message with the close offer",
+		done.sent.length === 1 && done.sent[0].body.reply_markup?.inline_keyboard.flat().length === 2,
+	);
+	await wake();
+	const repeated = await end("Every review stays merged.");
+	check(
+		"finished work is reported once and keeps its close offer",
+		repeated.sent.length === 0 &&
+			repeated.edited[0]?.body.reply_markup.inline_keyboard.flat().length === 2 &&
+			record(worker.id).closeOffer === repeated.edited[0].body.message_id,
+	);
+
+	// The first red one is refused for a server error and is outdated before Telegram answers again.
+	await typed();
+	await end("Review seven runs.");
+	await worker.fire("agent_end", { awaitingAsyncWork: true });
+	api.failMethods = ["sendMessage"];
+	api.failStatus = 500;
+	await wake();
+	await end("Luca restarts the server.", "red");
+	await wake();
+	api.failMethods = [];
+	delete api.failStatus;
+	const fresh = await end("The server restarted by itself.");
+	check("an undelivered status is replaced by a new message", fresh.sent.length === 1);
+	const outdated = api.calls.length;
+	await settle(2500);
+	check(
+		"the outdated status is given up",
+		!api.calls
+			.slice(outdated)
+			.some((call) => call.method === "sendMessage" && call.body.text.includes("Luca restarts")),
+	);
+
+	if (role === "conductor") rmSync(taskFile, { force: true });
+	await worker.fire("session_shutdown");
+	clockSkew = fixtureClock;
+}
+
 heading("quiet conductor");
 {
 	const fixtureClock = clockSkew;
@@ -2474,8 +2694,10 @@ heading("quiet conductor");
 			);
 			check(`${trigger} delivery records its turn trigger`, triggerRecord.trigger === trigger);
 			check(
-				`${trigger} conductor ${question ? "question reaches Telegram" : "plain status stays quiet"}`,
-				question ? called("sendMessage").length > beforeTrigger : called("sendMessage").length === beforeTrigger,
+				`${trigger} conductor ${question ? "question reaches Telegram" : trigger === "job" ? "finished work reaches Telegram" : "plain status stays quiet"}`,
+				question || trigger === "job"
+					? called("sendMessage").length > beforeTrigger
+					: called("sendMessage").length === beforeTrigger,
 			);
 		}
 	}
@@ -2524,8 +2746,6 @@ heading("quiet conductor");
 	check("red conductor job status reaches Telegram", called("sendMessage").length > beforeRed);
 	await conductor.fire("input", { source: "terminal" });
 	await conductor.fire("agent_start");
-	const fingerprintPath = join(root, "notify-telegram/conductor-status", `${conductor.id}.json`);
-	rmSync(fingerprintPath, { force: true });
 	const conductorChoice = await conductor.tools.get("notify_status").execute(
 		"conductor-choice",
 		{
@@ -2546,10 +2766,10 @@ heading("quiet conductor");
 	await conductor.fire("session_stop");
 	await settle(100);
 	check(
-		"a delivered conductor choice records the waiting fingerprint",
+		"a delivered conductor choice records the message showing it",
 		record(conductor.id).standing?.messageId > 0 &&
-			existsSync(fingerprintPath) &&
-			typeof JSON.parse(readFileSync(fingerprintPath, "utf8")) === "string",
+			record(conductor.id).shown.messageId === record(conductor.id).standing.messageId &&
+			record(conductor.id).shown.question.includes("Which review should run next?"),
 	);
 	const nightMember = spawn("night-member", "/tmp");
 	await nightMember.fire("session_start");

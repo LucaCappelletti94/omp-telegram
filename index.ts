@@ -38,9 +38,11 @@ import {
 	mergeAnswer,
 	nightHour,
 	nightWindow,
-	sendConductorStatus,
+	type ShownStatus,
+	type StatusNeeds,
+	statusIsNews,
 	type TurnTrigger,
-	waitingFingerprint,
+	type WaitingItem,
 	waitingItems,
 } from "./approval.ts";
 import {
@@ -685,6 +687,8 @@ interface SessionRecord {
 	standing: StandingQuestion | null;
 	/** Message carrying a live close-session button on a plain green summary. */
 	closeOffer: number | null;
+	/** The last turn-end status message, which a status that is not news edits. */
+	shown: ShownStatus | null;
 	/** Message pinned for a red status; unpinned when the next turn starts. */
 	pinned: number | null;
 	pinPendingUntil: number;
@@ -4010,6 +4014,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	let queuedTrigger: TurnTrigger | null = null;
 	let standingSeq = 0;
 	let standingQuestion: StandingQuestion | null = null;
+	let shownStatus: ShownStatus | null = null;
 	let closeOfferMessageId: number | null = null;
 	let closeOfferGeneration = 0;
 	/** Set once a validated close tap is running, so a queued duplicate cannot run it twice. */
@@ -4479,6 +4484,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			replyQuestion: replyQuestionMessageId,
 			standing: standingQuestion,
 			closeOffer: closeOfferMessageId,
+			shown: shownStatus,
 			pinned: pinnedMessageId,
 			pinPendingUntil,
 			state: lastState,
@@ -4586,6 +4592,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			replyQuestion: messageId(raw.replyQuestion),
 			standing: typeof raw.standing === "object" && raw.standing !== null ? raw.standing : null,
 			closeOffer: messageId(raw.closeOffer),
+			shown:
+				typeof raw.shown === "object" && raw.shown !== null
+					? {
+							messageId: messageId(raw.shown.messageId),
+							red: raw.shown.red === true,
+							finished: raw.shown.finished === true,
+							question: text(raw.shown.question),
+						}
+					: null,
 			pinned: messageId(raw.pinned),
 			pinPendingUntil: count(raw.pinPendingUntil),
 			state: text(raw.state),
@@ -6211,7 +6226,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/** Computes the fleet's unresolved asks, approvals, merge opportunities and red statuses. */
-	function liveWaitingFingerprint(): string {
+	function waitingOnUser(): WaitingItem[] {
 		const records = allRecords();
 		const requests = allRequests();
 		const watches: { id: string; label: string; green: boolean; mergeable: boolean; armed: boolean }[] = [];
@@ -6240,7 +6255,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				});
 			}
 		}
-		const items = waitingItems({
+		return waitingItems({
 			asks: records.flatMap(({ id, record }) =>
 				[record.question, record.replyQuestion, record.standing?.messageId]
 					.filter((message): message is number => typeof message === "number")
@@ -6259,17 +6274,16 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				answered: record.pinned === null,
 			})),
 		});
-		const fingerprint = waitingFingerprint(items);
-		writePrivateJson(STATE_DIR, "waiting-list.json", { items, fingerprint });
-		return fingerprint;
 	}
 
 	/** Renders the pinned fleet board without clock-dependent text. */
 	function dashboardReport(): DashboardContent {
-		liveWaitingFingerprint();
-		const waiting = readJsonFile(join(STATE_DIR, "waiting-list.json")) as { items: { id: string; label: string }[] };
 		const waitingLines = [
-			...new Set(waiting.items.filter((item) => !item.id.startsWith("approval:")).map((item) => item.label)),
+			...new Set(
+				waitingOnUser()
+					.filter((item) => !item.id.startsWith("approval:"))
+					.map((item) => item.label),
+			),
 		];
 		const live = liveByFocus();
 		const inbox = approvalInbox();
@@ -9524,7 +9538,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			"Record the turn-end Telegram notification, which is all the user sees when away from the terminal. Call it once, immediately before finishing a turn. `summary`: one or two plain sentences when no choice is attached, Markdown subset allowed, never naming this session by its code, tag or badge, which the head of every message already shows, so a summary that does is refused. Be proactive about what comes next: name the concrete next steps when some exist. `remaining` lists every piece of work left that this session would do itself, such as the next plan phase, a stacked pull request or a follow-up the turn named, each written as this session's own next action beginning with `Agent` in at most 60 characters, such as \"Agent runs the postgres tests\". On a turn end that waits on nothing each entry becomes one button with that label, which starts it in this session. An entry that does not begin with `Agent`, runs past 60 characters, names any session by code, tag or badge, this one included, or names the user is refused: work another session or an upstream owns is a wait, recorded with `session_graph` or `pr_watch`, and what the user does is a `question` or a red status. While the session waits on anything, a background job included, the entries offer nothing. A green status requires `remaining`, and `[]` says nothing at all remains, the only case in which Telegram offers to close the session. Never invent a next step just to have one to offer. When you believe the work is complete, weigh the follow-ups that fit what the turn was. After a bug fix, offer to hunt for surviving bugs of the same family, to complete the test coverage around the fix, and to run mutation testing to grade that coverage. After a feature, offer the related feature that naturally follows once this one is committed, a switch to a cleaner abstraction you found (a trait, generics, a blanket impl) before committing, a pass hunting for cleaner code, criterion benchmarks, or a strict review of the change as the repository's maintainer would run it. `urgency`: green when done and idle, orange when a reply is wanted, red when blocked on the user. " +
 			`A green status also takes \`effect\`, the animation Telegram plays over the summary, chosen for how the turn went: ${EFFECT_GUIDE}. A green status without an effect, or any other status with one, is refused. ` +
 			`${BALLOT_GUIDE} Pass both as \`focus\` and \`resources\`: while another session is live a status without them is refused, and \`priority_vote\` with no arguments lists the sessions to rank. ` +
-			'Whenever any user action is wanted, also set `question` and 2 to 6 `options` drawn from those real next steps. Every option is an object with a short `label` naming the action and a one-line `description` of what choosing it does or costs, and at most one of `recommended`, `lukewarm` or `discouraged` to colour the button. The description is not optional: the button is the whole of what a phone shows, so an option with no description is refused and no status is recorded. Labels and descriptions name who acts, as in "Agent will rebase the branch" or "User will review the diff" with the user\'s name in place of User when it is known, and never I, me, you, your, we or us, because a tapped button starts the next turn as the user\'s own words and a pronoun there could mean either side, so such an option is refused too. Never use only a phase number or letter, such as `Start Phase 7`. Each description becomes its own section under the summary, and the buttons start the next turn with the most likely choice first. Omit `question` and `options` when there is genuinely nothing to ask, never pad with filler choices. An orange status asks for a reply, so it carries `question` or a choice of its own options, `remaining` entries not counting, and one with neither is refused. The notification must be answerable from a phone without terminal context, so the `summary` names the decision and says why it is needed now. The next steps are held to the same standard as the work: the option that finishes the work properly belongs in the list and carries `recommended`, effort is never a reason to demote it, and any option that leaves a known defect standing says so in its own description and is marked `lukewarm` or `discouraged`. Text the user is meant to copy, an issue body, a PR post, a patch, goes out through `notify_snippet` instead of riding in the summary.',
+			'Whenever any user action is wanted, also set `question` and 2 to 6 `options` drawn from those real next steps. Every option is an object with a short `label` naming the action and a one-line `description` of what choosing it does or costs, and at most one of `recommended`, `lukewarm` or `discouraged` to colour the button. The description is not optional: the button is the whole of what a phone shows, so an option with no description is refused and no status is recorded. Labels and descriptions name who acts, as in "Agent will rebase the branch" or "User will review the diff" with the user\'s name in place of User when it is known, and never I, me, you, your, we or us, because a tapped button starts the next turn as the user\'s own words and a pronoun there could mean either side, so such an option is refused too. Never use only a phase number or letter, such as `Start Phase 7`. Each description becomes its own section under the summary, and the buttons start the next turn with the most likely choice first. Omit `question` and `options` when there is genuinely nothing to ask, never pad with filler choices. A turn the user did not start sends a new message only when its status asks something new, turns red, or stops waiting on everything, and otherwise it silently edits the last status. A session already red that now needs something else from the user therefore sets `question`. An orange status asks for a reply, so it carries `question` or a choice of its own options, `remaining` entries not counting, and one with neither is refused. The notification must be answerable from a phone without terminal context, so the `summary` names the decision and says why it is needed now. The next steps are held to the same standard as the work: the option that finishes the work properly belongs in the list and carries `recommended`, effort is never a reason to demote it, and any option that leaves a known defect standing says so in its own description and is marked `lukewarm` or `discouraged`. Text the user is meant to copy, an issue body, a PR post, a patch, goes out through `notify_snippet` instead of riding in the summary.',
 		approval: "read",
 		strict: true,
 		parameters: z.object({
@@ -18617,6 +18631,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		recentMessages.length = 0;
 		lastNotifiedAt = 0;
 		standingQuestion = null;
+		shownStatus = null;
 		pinnedMessageId = null;
 		pinPendingUntil = 0;
 		closeOfferMessageId = null;
@@ -18717,6 +18732,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			pinnedMessageId = previous.pinned;
 			pinPendingUntil = previous.pinPendingUntil;
 			closeOfferMessageId = previous.closeOffer;
+			shownStatus = previous.shown;
 			lastSummary = previous.summary;
 			lastSummaryAt = previous.summaryAt;
 			replyQuestionMessageId = previous.replyQuestion;
@@ -18853,7 +18869,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		clearPaneState();
 		parkedWaits = [];
 		if (sessionCtx !== null) await followSession(ctx);
-		turnTrigger = queuedTrigger ?? (waitingOnJob ? "job" : "user");
+		// omp also starts the loop to continue a turn, as after a held stop, and that turn keeps its trigger.
+		turnTrigger = queuedTrigger ?? (waitingOnJob ? "job" : turnTrigger);
 		queuedTrigger = null;
 		writePrivateJson(join(STATE_DIR, "turn-triggers"), `${sessionId}.json`, { trigger: turnTrigger, at: Date.now() });
 		turnActive = true;
@@ -19219,6 +19236,59 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	}
 
 	/**
+	 * Delivers a turn-end status as a new message, or as a silent edit of the last one when `edits` names it, and
+	 * records it as the status shown unless a later turn end replaced it.
+	 */
+	async function deliverStatus(
+		ctx: ExtensionContext,
+		title: string,
+		body: string,
+		shown: ShownStatus,
+		edits: number | null,
+		current: () => boolean,
+		extra: Record<string, unknown>,
+		payload?: TurnStatus,
+		beforeRecord?: (messageId: number) => void,
+	): Promise<TelegramMessage | null> {
+		if (config === null) return null;
+		const cfg = config;
+		const footer = usageFooter();
+		if (edits !== null) {
+			const edited = await deliverUntilTaken(
+				(onRefused) =>
+					sendOrEdit(
+						cfg,
+						"editMessageText",
+						{ chat_id: cfg.chatId, message_id: edits, reply_markup: { inline_keyboard: [] }, ...extra },
+						withHead(ctx, title, body),
+						footer,
+						"status",
+						payload,
+						undefined,
+						undefined,
+						onRefused,
+					),
+				() => shownStatus === shown,
+			);
+			writeSessionRecord(ctx);
+			return edited === null ? null : { ...edited, message_id: edits };
+		}
+		const sent = await deliverUntilTaken(
+			(onRefused) => notify(ctx, "status", title, body, extra, footer, payload, beforeRecord, onRefused),
+			current,
+		);
+		if (sent !== null) recordShown(ctx, shown, sent.message_id);
+		return sent;
+	}
+
+	/** Names the message that shows `shown`, unless a later turn end replaced it. */
+	function recordShown(ctx: ExtensionContext, shown: ShownStatus, messageId: number): void {
+		if (shownStatus !== shown) return;
+		shown.messageId = messageId;
+		writeSessionRecord(ctx);
+	}
+
+	/**
 	 * Reports a finished turn to Telegram. A turn that waits on a background job cannot be held back for a
 	 * status and says the session waits on it. Close is offered only on a green end that waits on nothing,
 	 * so a session paused on a job, a session, a pull request, a launch card or a question keeps running.
@@ -19235,6 +19305,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		waitingOnJob = waitsOnJob;
 		parkedWaits = [];
 		turnActive = false;
+		// Input taken while this turn ran belongs to it, so it does not mark the next one.
+		queuedTrigger = null;
 		replyOwedAt = 0;
 		approvalWaiting = false;
 		// A question an earlier turn left open still waits on the user, whatever this turn ends with.
@@ -19278,36 +19350,50 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		const quiet = Date.now() - lastLocalInput < config.quietSeconds * 1000;
-		const conducts = listTasks(TASKS_DIR).some((task) => task.conductor === sessionId && task.state === "live");
-		const fingerprint = conducts ? liveWaitingFingerprint() : null;
-		const sentFingerprint = conducts ? readJsonFile(join(STATE_DIR, "conductor-status", `${sessionId}.json`)) : null;
-		if (
-			conducts &&
-			turnSummary !== null &&
-			!sendConductorStatus(
-				turnTrigger,
-				fingerprint !== sentFingerprint,
-				turnSummary.urgency === "red" || turnSummary.question !== undefined || turnSummary.options !== undefined,
-			)
-		) {
-			lastSummary = clip((turnSummary.text.split("\n")[0] as string).trim(), STATUS_SUMMARY_MAX);
-			lastSummaryAt = Date.now();
-			writePrivateJson(join(STATE_DIR, "conductor-turns"), `${sessionId}.json`, {
-				...turnSummary,
-				trigger: turnTrigger,
-				fingerprint,
-				at: lastSummaryAt,
-			});
-			const state = endTurnPaneState(turnSummary.urgency, false, open, waitsOnJob, waits.length > 0);
-			setPaneState(state);
-			park(state, waits);
-			turnSummary = null;
-			answering = null;
-			writeSessionRecord(ctx);
-			return;
-		}
+		/** Decides how this status reaches the user, and takes over as the status shown. */
+		const present = (red: boolean, question: string) => {
+			const needs: StatusNeeds = {
+				red,
+				finished: !red && question === "" && !waitsOnJob && lease === null && waits.length === 0 && !open,
+				question,
+			};
+			const previous = shownStatus;
+			const news =
+				statusIsNews(turnTrigger, needs, previous, open) ||
+				listTasks(TASKS_DIR).some((task) => task.conductor === sessionId && task.closing);
+			if (!news && open) return { news, edits: null, shown: previous as ShownStatus };
+			// A red status no longer reported loses its pin, and one still unsent is given up.
+			if (!red && !open && (pinnedMessageId !== null || (previous !== null && previous.messageId === null))) {
+				detach(() => unpinRed(ctx), "resolved status unpin");
+			}
+			const edits = news ? null : (previous as ShownStatus).messageId;
+			shownStatus = { ...needs, messageId: edits };
+			return { news, edits, shown: shownStatus };
+		};
 
 		if (turnSummary !== null) {
+			const question =
+				turnSummary.question === undefined && turnSummary.options === undefined
+					? ""
+					: JSON.stringify([turnSummary.question ?? "", (turnSummary.options ?? []).map((option) => option.label)]);
+			const { news, edits, shown } = present(turnSummary.urgency === "red", question);
+			if (!news && edits === null) {
+				lastSummary = clip((turnSummary.text.split("\n")[0] as string).trim(), STATUS_SUMMARY_MAX);
+				lastSummaryAt = Date.now();
+				const state = endTurnPaneState(
+					turnSummary.urgency,
+					false,
+					open,
+					waitsOnJob || lease !== null,
+					waits.length > 0,
+				);
+				setPaneState(state);
+				park(state, waits);
+				turnSummary = null;
+				answering = null;
+				writeSessionRecord(ctx);
+				return;
+			}
 			const replyThread = takeThread();
 			const heads = {
 				green: "\u{1F7E2} Turn finished",
@@ -19316,8 +19402,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			};
 			// A green question without choices waits on the reply as surely as a choice does.
 			const asksQuestion = turnSummary.options === undefined && turnSummary.question !== undefined;
-			const asks =
-				turnSummary.urgency !== "green" || turnSummary.question !== undefined || turnSummary.options !== undefined;
+			const asks = news && (shown.red || question !== "");
 			const lines = waitLines(waitsOnJob, lease, waits);
 			const recorded =
 				lines.length > 0 ? { ...turnSummary, text: [turnSummary.text, ...lines].join("\n\n") } : turnSummary;
@@ -19337,7 +19422,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			if (asks) {
 				detach(() => unpinRed(ctx), "status unpin");
 				closeReplyQuestion();
-				askedGeneration = redPinGeneration;
+				if (question !== "") askedGeneration = redPinGeneration;
 			}
 			const pinGeneration = redPinGeneration;
 			const superseded = standingQuestion;
@@ -19353,7 +19438,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			lastSummaryAt = Date.now();
 			if (recorded.options === undefined) {
 				const closeGeneration = closeOfferGeneration;
-				const extra: Record<string, unknown> = { ...replyThread, ...urgencyExtras(recorded, quiet) };
+				const extra: Record<string, unknown> = news ? { ...replyThread, ...urgencyExtras(recorded, quiet) } : {};
 				if (offersClose) extra.reply_markup = { inline_keyboard: closeSessionButtons() };
 				// With no buttons the question would otherwise vanish, and a plain reply answers it fine.
 				const body = recorded.question === undefined ? recorded.text : `${recorded.text}\n\n${recorded.question}`;
@@ -19361,25 +19446,19 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				const registerReplyQuestion = (messageId: number): void => {
 					if (replyQuestionToken === replyQuestionGeneration) replyQuestionMessageId = messageId;
 				};
-				const work = deliverUntilTaken(
-					(onRefused) =>
-						notify(
-							ctx,
-							"status",
-							heads[recorded.urgency],
-							body,
-							extra,
-							usageFooter(),
-							recorded,
-							replyQuestionToken === null ? undefined : registerReplyQuestion,
-							onRefused,
-						),
+				const work = deliverStatus(
+					ctx,
+					heads[recorded.urgency],
+					body,
+					shown,
+					edits,
 					() => pinGeneration === redPinGeneration,
+					extra,
+					recorded,
+					replyQuestionToken === null ? undefined : registerReplyQuestion,
 				).then((sent) => {
 					sendEnded();
 					const messageId = isTelegramMessageId(sent?.message_id) ? sent.message_id : null;
-					if (messageId !== null && fingerprint !== null)
-						writePrivateJson(join(STATE_DIR, "conductor-status"), `${sessionId}.json`, fingerprint);
 					if (offersClose) {
 						if (closeGeneration === closeOfferGeneration && !turnActive && !closing) {
 							closeOfferMessageId = messageId;
@@ -19399,7 +19478,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 							"superseded standing question close",
 						);
 					}
-					if (recorded.urgency === "red") return pinRed(ctx, sent, pinGeneration);
+					if (recorded.urgency === "red" && news) return pinRed(ctx, sent, pinGeneration);
 					return undefined;
 				});
 				detachTurnEnd(() => work, "turn-end notice");
@@ -19409,12 +19488,8 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 				() =>
 					sendStandingQuestion(ctx, heads[recorded.urgency], recorded, quiet, pinGeneration, replyThread, usageFooter())
 						.then(() => {
-							if (
-								standingQuestion?.messageId !== null &&
-								standingQuestion?.messageId !== undefined &&
-								fingerprint !== null
-							)
-								writePrivateJson(join(STATE_DIR, "conductor-status"), `${sessionId}.json`, fingerprint);
+							const delivered = standingQuestion?.messageId;
+							if (typeof delivered === "number") recordShown(ctx, shown, delivered);
 						})
 						.finally(sendEnded),
 				"turn-end question",
@@ -19434,7 +19509,6 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			};
 		}
 
-		const replyThread = takeThread();
 		const tail = lastAssistantTail(ctx);
 		const wantsReply = /\?\s*$/.test(tail);
 		if (!waitsOnJob) {
@@ -19442,6 +19516,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			setPaneState(state);
 			park(state, waits);
 		}
+		const { news, edits, shown } = present(false, wantsReply ? tail : "");
+		if (!news && edits === null) {
+			answering = null;
+			return;
+		}
+		const replyThread = takeThread();
 		const title = wantsReply ? "\u{1F7E0} Reply wanted" : "\u{1F7E2} Turn finished";
 		const tailBody =
 			tail.length === 0
@@ -19456,20 +19536,14 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		const generation = redPinGeneration;
 		detachTurnEnd(
 			() =>
-				deliverUntilTaken(
-					(onRefused) =>
-						notify(
-							ctx,
-							"status",
-							title,
-							body,
-							{ ...replyThread, ...(quiet ? { disable_notification: true } : {}) },
-							usageFooter(),
-							undefined,
-							undefined,
-							onRefused,
-						),
+				deliverStatus(
+					ctx,
+					title,
+					body,
+					shown,
+					edits,
 					() => generation === redPinGeneration,
+					news ? { ...replyThread, ...(quiet ? { disable_notification: true } : {}) } : {},
 				),
 			"turn-end notice",
 		);
