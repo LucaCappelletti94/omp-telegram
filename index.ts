@@ -1551,8 +1551,10 @@ const COMPARISON_FILES_MAX = 300;
 const ACTION_REQUEST_TIMEOUT_MS = 60_000;
 /** Bounds a checkout that hangs. A large repository on a loaded machine takes minutes. */
 const WORKTREE_ADD_TIMEOUT_MS = 15 * 60_000;
-/** How long a stopped checkout may take to exit before it is killed. */
-const WORKTREE_STOP_GRACE_MS = 5000;
+/** Bounds a push that hangs. Its pre-push hook may run the repository's whole test suite. */
+const PUSH_TIMEOUT_MS = 30 * 60_000;
+/** How long a stopped git command may take to exit before it is killed. */
+const GIT_STOP_GRACE_MS = 5000;
 const MERGE_RESULT_TIMEOUT_MS = 10 * 60_000;
 /** Keeps a merge card within Telegram's message limit whatever the number of review threads. */
 const LISTED_THREADS_MAX = 10;
@@ -3819,16 +3821,15 @@ async function claimWorktree({ clone, base, branch }: SessionWorktree, directory
 }
 
 /**
- * Checks the claimed branch out into its claimed directory. git forks the checkout, so a timeout signals the whole
- * process group, and the result waits for every process writing to the directory.
+ * Runs a git command that starts processes of its own, such as a checkout or a hook. A timeout signals the whole
+ * process group, and the result waits for every process of it.
  */
-async function fillWorktree({ clone, branch }: SessionWorktree, directory: string): Promise<string> {
-	const child = spawn("git", ["-C", clone, "worktree", "add", directory, branch], {
-		cwd: homedir(),
-		detached: true,
-		stdio: ["ignore", "ignore", "pipe"],
-	});
-	const { promise, resolve } = Promise.withResolvers<string>();
+async function runGitGroup(
+	args: string[],
+	timeout: number,
+): Promise<{ ok: boolean; stopped: boolean; stderr: string }> {
+	const child = spawn("git", args, { cwd: homedir(), detached: true, stdio: ["ignore", "ignore", "pipe"] });
+	const { promise, resolve } = Promise.withResolvers<{ ok: boolean; stopped: boolean; stderr: string }>();
 	let stderr = "";
 	let stopped = false;
 	let killTimer: NodeJS.Timeout | undefined;
@@ -3846,26 +3847,29 @@ async function fillWorktree({ clone, branch }: SessionWorktree, directory: strin
 		killTimer = setTimeout(() => {
 			signalGroup("SIGKILL");
 			child.stderr.destroy();
-		}, WORKTREE_STOP_GRACE_MS);
-	}, WORKTREE_ADD_TIMEOUT_MS);
+		}, GIT_STOP_GRACE_MS);
+	}, timeout);
 	child.stderr.setEncoding("utf8");
 	child.stderr.on("data", (chunk: string) => {
 		stderr += chunk;
 	});
-	child.once("error", (error) => resolve(`git worktree add failed. ${error.message}`));
-	child.once("close", (code) => {
-		if (stopped) {
-			const last = stderr
-				.trim()
-				.split(/[\r\n]+/u)
-				.at(-1);
-			resolve(`git worktree add was stopped after ${WORKTREE_ADD_TIMEOUT_MS / 60_000} minutes. Last output: ${last}`);
-		} else resolve(code === 0 ? "" : `git worktree add failed. ${stderr.trim()}`);
-	});
-	const failure = await promise;
+	child.once("error", (error) => resolve({ ok: false, stopped, stderr: error.message }));
+	child.once("close", (code) =>
+		resolve({ ok: code === 0 && !stopped, stopped, stderr: stderr.trim() || `git exited with code ${code}` }),
+	);
+	const result = await promise;
 	clearTimeout(stopTimer);
 	clearTimeout(killTimer);
-	return failure;
+	return result;
+}
+
+/** Checks the claimed branch out into its claimed directory. */
+async function fillWorktree({ clone, branch }: SessionWorktree, directory: string): Promise<string> {
+	const added = await runGitGroup(["-C", clone, "worktree", "add", directory, branch], WORKTREE_ADD_TIMEOUT_MS);
+	if (added.ok) return "";
+	if (!added.stopped) return `git worktree add failed. ${added.stderr}`;
+	const last = added.stderr.split(/[\r\n]+/u).at(-1);
+	return `git worktree add was stopped after ${WORKTREE_ADD_TIMEOUT_MS / 60_000} minutes. Last output: ${last}`;
 }
 
 /** Removes a claimed worktree and its branch, whatever state an interrupted checkout left them in. */
@@ -14643,13 +14647,24 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			const refusal = defaultBranchRefusal(remoteState, request.branch);
 			if (refusal !== null) throw new Error(refusal);
 			await pushGit(request.worktree, ["cat-file", "-e", `${request.sha}^{commit}`]);
-			await pushGit(request.worktree, [
-				"push",
-				...(request.force ? [`--force-with-lease=refs/heads/${request.branch}:${request.remoteSha}`] : []),
-				"--",
-				request.remote,
-				`${request.sha}:refs/heads/${request.branch}`,
-			]);
+			const pushed = await runGitGroup(
+				[
+					"-C",
+					request.worktree,
+					"push",
+					...(request.force ? [`--force-with-lease=refs/heads/${request.branch}:${request.remoteSha}`] : []),
+					"--",
+					request.remote,
+					`${request.sha}:refs/heads/${request.branch}`,
+				],
+				PUSH_TIMEOUT_MS,
+			);
+			if (pushed.stopped) {
+				const error = `git push was stopped after ${PUSH_TIMEOUT_MS / 60_000} minutes. Last output:\n${clipEnd(pushed.stderr, 300)}`;
+				await settleActionRequest(cfg, request, "failed", `Push failed. ${error}`, { error });
+				return;
+			}
+			if (!pushed.ok) throw new Error(pushed.stderr);
 			await settleActionRequest(
 				cfg,
 				request,

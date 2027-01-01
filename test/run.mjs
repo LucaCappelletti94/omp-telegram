@@ -16787,6 +16787,26 @@ fs.writeFileSync("coverage/lcov.info", "SF:lib.rs\\nDA:2,1\\nDA:3,0\\nend_of_rec
 	}
 }
 
+/**
+ * Runs `launch` until its process creates the `started` file, and returns the callback that expires the timer of
+ * `bound` milliseconds it set, or null when it set none.
+ */
+async function holdDeadline(bound, started, launch) {
+	const realSetTimeout = globalThis.setTimeout;
+	let expire = null;
+	rmSync(started, { force: true });
+	globalThis.setTimeout = (callback, delay, ...rest) => {
+		if (delay !== bound || expire !== null) return realSetTimeout(callback, delay, ...rest);
+		expire = callback;
+		return realSetTimeout(() => {}, 0);
+	};
+	await launch();
+	const deadline = performance.now() + 4000;
+	while (!existsSync(started) && performance.now() < deadline) await settle(20);
+	globalThis.setTimeout = realSetTimeout;
+	return expire;
+}
+
 heading("notify_push");
 {
 	writeConfig({ github: { ownOwners: ["account"] } });
@@ -16831,7 +16851,7 @@ heading("notify_push");
 	const requests = join(root, "notify-telegram/graph/requests");
 	const requestOf = (id) => JSON.parse(readFileSync(join(requests, `${id}.json`), "utf8"));
 	let sequence = 8_000_000;
-	const tap = async (id, action = "l") => {
+	const tap = async (id, action = "l", waits = true) => {
 		api.queued = [
 			{
 				update_id: ++sequence,
@@ -16845,7 +16865,7 @@ heading("notify_push");
 		];
 		await requester.pump(300);
 		const deadline = performance.now() + 4000;
-		while (requestOf(id).state === "running" && performance.now() < deadline) await settle(30);
+		while (waits && requestOf(id).state === "running" && performance.now() < deadline) await settle(30);
 	};
 	for (const params of [
 		{ next: "" },
@@ -16991,6 +17011,60 @@ heading("notify_push");
 	git("--git-dir", bare, "update-ref", "refs/heads/feature", requestOf(raced.details.id).remoteSha);
 	await tap(raced.details.id);
 	check("failed push retries the recorded commit", requestOf(raced.details.id).state === "done");
+	const hook = join(directory, ".git/hooks/pre-push");
+	const hookStarted = join(root, "push-hook-started");
+	const hookReleased = join(root, "push-hook-released");
+	const remoteFeature = () => git("--git-dir", bare, "rev-parse", "feature");
+	git("-C", directory, "commit", "--allow-empty", "-m", "Gated");
+	const gated = await invoke();
+	writeFileSync(hook, "#!/bin/sh\necho gate refused >&2\nexit 1\n", { mode: 0o755 });
+	await tap(gated.details.id);
+	check(
+		"a push its hook refuses reports the hook's output",
+		requestOf(gated.details.id).state === "failed" &&
+			requestOf(gated.details.id).error.startsWith("Error: gate refused"),
+		requestOf(gated.details.id).error,
+	);
+	writeFileSync(
+		hook,
+		`#!/bin/sh\nseq -f 'gate line %g' 200 >&2\necho $$ > '${hookStarted}.new'\nmv '${hookStarted}.new' '${hookStarted}'\nwhile [ ! -e '${hookReleased}' ]; do sleep 0.05; done\n`,
+		{ mode: 0o755 },
+	);
+	const launchHeldPush = () => holdDeadline(1_800_000, hookStarted, () => tap(gated.details.id, "l", false));
+	const expirePush = await launchHeldPush();
+	const hookPid = Number(readFileSync(hookStarted, "utf8"));
+	check(
+		"a push waits for its hook under a bound of thirty minutes",
+		expirePush !== null && requestOf(gated.details.id).state === "running",
+	);
+	expirePush?.();
+	const settledPush = async () => {
+		const deadline = performance.now() + 4000;
+		while (requestOf(gated.details.id).state === "running" && performance.now() < deadline) await settle(30);
+		return requestOf(gated.details.id);
+	};
+	const stopped = await settledPush();
+	check(
+		"a push stopped at its bound names the bound and ends with the hook's last lines",
+		stopped.state === "failed" &&
+			stopped.error.startsWith("git push was stopped after 30 minutes. Last output:\n") &&
+			stopped.error.endsWith("gate line 199\ngate line 200") &&
+			stopped.error.length <= 400,
+		stopped.error,
+	);
+	check(
+		"a stopped push leaves no hook running and the remote unmoved",
+		!existsSync(`/proc/${hookPid}`) && remoteFeature() === stopped.remoteSha,
+	);
+	await launchHeldPush();
+	writeFileSync(hookReleased, "");
+	const landed = await settledPush();
+	check(
+		"a push retried after a stop lands once its slow hook passes",
+		landed.state === "done" && remoteFeature() === landed.sha,
+		landed.error,
+	);
+	unlinkSync(hook);
 	git("-C", directory, "commit", "--allow-empty", "-m", "Renamed default");
 	const renamed = await invoke();
 	git("--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/feature");
@@ -18394,30 +18468,15 @@ else if (args.startsWith("api graphql")) {
 	const slow = await invoke({ ...worktreeFields, worktree: { clone, base: "slow", branch: "slow-checkout" } });
 	const slowRequest = requestOf(slow.details.id);
 	writeFileSync(slowMarker, "");
-	/** Launches a checkout held by the smudge filter and returns its bound with the callback that expires it. */
-	const launchHeldCheckout = async (id) => {
-		const realSetTimeout = globalThis.setTimeout;
-		const held = { bound: 0, expire: () => {} };
-		rmSync(smudgeStarted, { force: true });
-		globalThis.setTimeout = (callback, delay, ...rest) => {
-			if (delay < 600_000 || held.bound !== 0) return realSetTimeout(callback, delay, ...rest);
-			held.bound = delay;
-			held.expire = callback;
-			return realSetTimeout(() => {}, 0);
-		};
-		await tap(id, "l");
-		const deadline = performance.now() + 4000;
-		while (!existsSync(smudgeStarted) && performance.now() < deadline) await settle(20);
-		globalThis.setTimeout = realSetTimeout;
-		return held;
-	};
-	const held = await launchHeldCheckout(slow.details.id);
+	/** Launches a checkout held by the smudge filter and returns the callback that expires its bound. */
+	const launchHeldCheckout = (id) => holdDeadline(900_000, smudgeStarted, () => tap(id, "l"));
+	const expireCheckout = await launchHeldCheckout(slow.details.id);
 	check(
 		"a slow worktree checkout keeps running under a bound of minutes",
-		existsSync(smudgeStarted) && held.bound === 900_000 && requestOf(slow.details.id).state === "running",
+		existsSync(smudgeStarted) && expireCheckout !== null && requestOf(slow.details.id).state === "running",
 	);
 	check("a launch owns its worktree before the checkout ends", requestOf(slow.details.id).created === true);
-	held.expire();
+	expireCheckout();
 	await waitState(slow.details.id, "failed");
 	check(
 		"a stopped worktree checkout names its bound and leaves no directory or branch",
@@ -18446,8 +18505,8 @@ else if (args.startsWith("api graphql")) {
 		`setsid sh -c 'echo $$ > "$1"; exec sleep 20' sh '${smudgeStarted}' </dev/null >/dev/null & sleep 30; cat`,
 	);
 	const escaped = await invoke({ ...worktreeFields, worktree: { clone, base: "slow", branch: "escaped" } });
-	const escapedCheckout = await launchHeldCheckout(escaped.details.id);
-	escapedCheckout.expire();
+	const expireEscaped = await launchHeldCheckout(escaped.details.id);
+	expireEscaped();
 	await waitState(escaped.details.id, "failed", 12_000);
 	const escapedPid = Number(readFileSync(smudgeStarted, "utf8"));
 	const escapeHeld = existsSync(`/proc/${escapedPid}`);
