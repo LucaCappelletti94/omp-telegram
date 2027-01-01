@@ -92,6 +92,12 @@ export function mergeAnswer(body: string): MergeAnswer | null {
 	}
 }
 
+/** Where a request stands for Luca. A failed one still waits for the tap that retries it. */
+export function requestStanding(state: string): "waiting" | "approved" | "settled" {
+	if (state === "pending" || state === "failed") return "waiting";
+	return state === "armed" || state === "running" || state === "launching" ? "approved" : "settled";
+}
+
 /** Chooses whether the list tap spends approval or shows the full card. */
 export function inboxTap(kind: InboxKind): "approve" | "card" {
 	return kind === "commit" || kind === "push" || kind === "merge" ? "approve" : "card";

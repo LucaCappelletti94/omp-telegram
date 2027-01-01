@@ -38,6 +38,7 @@ import {
 	mergeAnswer,
 	nightHour,
 	nightWindow,
+	requestStanding,
 	type ShownStatus,
 	type StatusNeeds,
 	statusIsNews,
@@ -242,6 +243,7 @@ const BOT_COMMANDS = [
 	{ command: "deps", description: "Draw the dependencies between sessions" },
 	{ command: "resume", description: "Resume an ended session that has updates waiting" },
 	{ command: "conduct", description: "Open or resume the conductor of a task" },
+	{ command: "pending", description: "Send every request waiting for a tap again" },
 	{ command: "night", description: "Request overnight conditional approvals from every task" },
 	{ command: "shutdown", description: "Wind sessions down for power off, optionally with a duration" },
 	{ command: "reboot", description: "Wind sessions down for reboot, optionally with a duration" },
@@ -6096,9 +6098,15 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 	/** Lists durable requests without buttons for hidden approval details. */
 	function approvalInbox(selected = readDashboard()?.page ?? 0, listAll = false): ApprovalInbox {
 		const entries = allRequests()
-			.filter((request) => ["pending", "armed", "running", "launching", "failed"].includes(request.state))
-			.sort((left, right) => right.at - left.at || left.id.localeCompare(right.id))
-			.map((request) => {
+			.map((request) => ({ request, standing: requestStanding(request.state) }))
+			.filter(({ standing }) => standing !== "settled")
+			.sort(
+				(left, right) =>
+					Number(left.standing !== "waiting") - Number(right.standing !== "waiting") ||
+					right.request.at - left.request.at ||
+					left.request.id.localeCompare(right.request.id),
+			)
+			.map(({ request }) => {
 				const complete = approvalLine(request);
 				const fullCard =
 					complete.length > INBOX_PAGE_BUDGET ||
@@ -8082,7 +8090,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 
 		const typed = typeof text === "string" ? text : "";
 		const command =
-			/^\/(hidequestions|status|fleet|stop|listen|voice|deps|resume|conduct|night|shutdown|reboot)\b/u.exec(
+			/^\/(hidequestions|status|fleet|stop|listen|voice|deps|resume|conduct|night|pending|shutdown|reboot)\b/u.exec(
 				typed.trim(),
 			)?.[1];
 		if (command === "listen") {
@@ -8143,6 +8151,10 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		}
 		if (command === "night") {
 			detach(() => nightBatch(cfg), "night batch");
+			return;
+		}
+		if (command === "pending") {
+			detach(() => resendWaitingRequests(cfg), "waiting requests");
 			return;
 		}
 		if (command === "fleet") {
@@ -15219,24 +15231,90 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		return request.head.length > 0 ? `${request.head}\n\n${body}` : body;
 	}
 
-	/** Edits the request's card to its current state. The card's send happens once, in the request action. */
+	/** The text and buttons a request's card carries in its current state. */
+	function requestMessage(request: RequestCard) {
+		return {
+			text: toTelegramHtml(request.kind !== "launch" ? requestText(request) : fitToTelegram(requestText(request), "")),
+			parse_mode: "HTML",
+			reply_markup: { inline_keyboard: requestButtons(request) },
+		};
+	}
+
+	/** Edits the request's card to its current state. */
 	async function redrawRequestCard(cfg: Config, request: RequestCard): Promise<void> {
 		const messageId = request.messageId;
 		if (messageId === null) return;
 		await callTelegram(
 			cfg,
 			"editMessageText",
-			{
-				chat_id: cfg.chatId,
-				message_id: messageId,
-				text: toTelegramHtml(
-					request.kind !== "launch" ? requestText(request) : fitToTelegram(requestText(request), ""),
-				),
-				parse_mode: "HTML",
-				reply_markup: { inline_keyboard: requestButtons(request) },
-			},
+			{ chat_id: cfg.chatId, message_id: messageId, ...requestMessage(request) },
 			15_000,
 		);
+	}
+
+	/**
+	 * Sends a request's card again at the bottom of the chat and retires the older copy, which stays live when the
+	 * send fails. A request that changed during the send gets its new card redrawn.
+	 */
+	async function resendRequestCard(cfg: Config, request: RequestCard): Promise<boolean> {
+		if ((request.kind === "pr" || request.kind === "session") && request.document) {
+			const uploaded = await uploadTelegram(cfg, "sendDocument", { chat_id: cfg.chatId }, [
+				{
+					field: "document",
+					name: `${request.kind}-${request.id}.md`,
+					data: Buffer.from(request.kind === "pr" ? request.body : request.prompt),
+				},
+			]);
+			if (uploaded === null) return false;
+		}
+		const message = requestMessage(request);
+		const sent = await callTelegram<TelegramMessage>(cfg, "sendMessage", { chat_id: cfg.chatId, ...message }, 15_000);
+		if (!isTelegramMessageId(sent?.message_id)) return false;
+		const messageId = sent.message_id;
+		const current = await withFileLock(join(REQUESTS_DIR, "proposals.lock"), 10_000, () => {
+			const stored = readRequest(request.id) ?? request;
+			writePrivateJson(REQUESTS_DIR, `${request.id}.json`, { ...stored, messageId });
+			return stored;
+		});
+		if (current.messageId !== null) await retireRequestCopy(cfg, current.messageId);
+		if (JSON.stringify(requestMessage(current)) !== JSON.stringify(message))
+			await redrawRequestCard(cfg, { ...current, messageId });
+		return true;
+	}
+
+	/** Deletes the older copy of a request's card, or leaves it one dead button when Telegram will not delete it. */
+	async function retireRequestCopy(cfg: Config, messageId: number): Promise<void> {
+		const target = { chat_id: cfg.chatId, message_id: messageId };
+		if ((await callTelegram<boolean>(cfg, "deleteMessage", target, 10_000)) === true) return;
+		const dead: InlineButton = { text: "Sent again below", callback_data: SETTLED_CALLBACK, disabled: {} };
+		await callTelegram(
+			cfg,
+			"editMessageReplyMarkup",
+			{ ...target, reply_markup: { inline_keyboard: [[dead]] } },
+			10_000,
+		);
+	}
+
+	/** Sends every request waiting for a tap again, the newest last so it ends at the bottom of the chat. */
+	async function resendWaitingRequests(cfg: Config): Promise<void> {
+		const waits = (request: RequestCard): boolean => requestStanding(request.state) === "waiting";
+		const waiting = allRequests()
+			.filter(waits)
+			.sort((left, right) => left.at - right.at || right.id.localeCompare(left.id));
+		if (waiting.length === 0) {
+			pollerNotice("No request waits for a tap.");
+			return;
+		}
+		let refused = 0;
+		for (const { id } of waiting) {
+			const request = readRequest(id);
+			if (request === null || !waits(request)) continue;
+			if (!(await resendRequestCard(cfg, request))) refused++;
+		}
+		if (refused > 0)
+			pollerNotice(
+				`${refused} of ${waiting.length} waiting requests could not be sent again. Send /pending to try once more.`,
+			);
 	}
 
 	/**
@@ -15331,9 +15409,12 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 						launching.launchModel,
 					);
 		const id = launching.id;
+		// The card may have been sent again while the launch ran.
+		const messageId = readRequest(id)?.messageId ?? launching.messageId;
 		if (outcome.ok) {
 			const done: LaunchRequest = {
 				...launching,
+				messageId,
 				state: "launched",
 				stateAt: Date.now(),
 				branch: outcome.branch,
@@ -15350,6 +15431,7 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 		} else {
 			const failed: LaunchRequest = {
 				...launching,
+				messageId,
 				state: "failed",
 				stateAt: Date.now(),
 				error: clip(outcome.error, 400),
@@ -15381,40 +15463,13 @@ export default function notifyTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		if (action === "v") {
-			let documentSent = true;
-			if ((request.kind === "pr" || request.kind === "session") && request.document) {
-				documentSent =
-					(await uploadTelegram(cfg, "sendDocument", { chat_id: cfg.chatId }, [
-						{
-							field: "document",
-							name: `${request.kind}-${request.id}.md`,
-							data: Buffer.from(request.kind === "pr" ? request.body : request.prompt),
-						},
-					])) !== null;
-			}
-			const sent = documentSent
-				? await callTelegram<TelegramMessage>(
-						cfg,
-						"sendMessage",
-						{
-							chat_id: cfg.chatId,
-							text: toTelegramHtml(requestText(request)),
-							parse_mode: "HTML",
-							reply_markup: { inline_keyboard: requestButtons(request) },
-						},
-						15_000,
-					)
-				: null;
-			if (isTelegramMessageId(sent?.message_id)) await changeRequest(request, { messageId: sent.message_id });
-			await callTelegram(
-				cfg,
-				"answerCallbackQuery",
-				{
-					callback_query_id: callback.id,
-					text: sent === null ? "The request card could not be sent." : "Request card opened.",
-				},
-				10_000,
-			);
+			const text =
+				requestStanding(request.state) === "settled"
+					? `That request is ${request.state}.`
+					: (await resendRequestCard(cfg, request))
+						? "Request card opened."
+						: "The request card could not be sent.";
+			await callTelegram(cfg, "answerCallbackQuery", { callback_query_id: callback.id, text }, 10_000);
 			return;
 		}
 		if (isApproval(request)) {
