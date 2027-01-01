@@ -2362,6 +2362,237 @@ function parseManifestFixture(source) {
 	return { workspace: { dependencies } };
 }
 
+heading("waiting requests");
+{
+	const fixtureClock = clockSkew;
+	const requests = join(root, "notify-telegram/graph/requests");
+	const aside = join(root, "waiting-requests-aside");
+	mkdirSync(requests, { recursive: true });
+	renameSync(requests, aside);
+	mkdirSync(requests);
+	const member = spawn("waiting-requests-member", "/tmp");
+	await member.fire("session_start");
+	const requestOf = (identifier) => JSON.parse(readFileSync(join(requests, `${identifier}.json`), "utf8"));
+	const save = (request) => writeFileSync(join(requests, `${request.id}.json`), JSON.stringify(request));
+	const decide = async (question) =>
+		(
+			await member.tools.get("approval").execute(
+				"waiting",
+				{
+					kind: "decision",
+					question,
+					context: "Keep records locally",
+					options: ["Luca chooses SQLite", "Luca chooses files"],
+				},
+				undefined,
+				undefined,
+				member.ctx,
+			)
+		).details.id;
+	let update = 418000;
+	/** Sends `/pending` and returns the calls that followed. */
+	const pending = async (done = () => false) => {
+		const from = api.calls.length;
+		api.queued.push({
+			update_id: ++update,
+			message: { message_id: update, date: 1, chat: { id: CHAT }, from: { id: CHAT }, text: "/pending" },
+		});
+		await member.pump(20);
+		const deadline = performance.now() + 1500;
+		while (!done() && performance.now() < deadline) await settle(50);
+		return api.calls.slice(from);
+	};
+	const tap = async (data, messageId) => {
+		const callback = `waiting-${++update}`;
+		api.queued.push({
+			update_id: update,
+			callback_query: {
+				id: callback,
+				data,
+				from: { id: CHAT },
+				message: { message_id: messageId, chat: { id: CHAT } },
+			},
+		});
+		await member.pump(20);
+		const answered = () => called("answerCallbackQuery").find((call) => call.body.callback_query_id === callback);
+		const deadline = performance.now() + 4000;
+		while (answered() === undefined && performance.now() < deadline) await settle(20);
+		await settle(150);
+		return answered()?.body.text;
+	};
+	const cards = (calls) =>
+		calls.filter((call) => call.method === "sendMessage" && call.body.text.includes("Keep records locally"));
+	const removed = (calls) =>
+		calls.filter((call) => call.method === "deleteMessage").map((call) => call.body.message_id);
+	const retired = (calls, messageId) =>
+		calls
+			.find((call) => call.method === "editMessageReplyMarkup" && call.body.message_id === messageId)
+			?.body.reply_markup.inline_keyboard.flat();
+	try {
+		const nothing = await pending();
+		check(
+			"/pending with nothing waiting says so",
+			nothing.some((call) => call.method === "sendMessage" && call.body.text.includes("No request waits")),
+		);
+		check(
+			"/pending is in the command menu",
+			lastCall("setMyCommands").body.commands.some((command) => command.command === "pending"),
+		);
+
+		const older = await decide("Choose storage");
+		jump(1000);
+		const newer = await decide("Choose cache");
+		jump(1000);
+		const failed = await decide("Choose index");
+		save({ ...requestOf(failed), state: "failed", error: "The launch failed.", at: requestOf(older).at - 5000 });
+		const unsent = await decide("Choose queue");
+		save({ ...requestOf(unsent), messageId: null, at: requestOf(older).at - 9000 });
+		const armed = await decide("Choose merge");
+		save({ ...requestOf(armed), state: "armed", at: Date.now() + 1000 });
+		const settled = await decide("Choose nothing");
+		save({ ...requestOf(settled), state: "declined" });
+		const before = Object.fromEntries(
+			[older, newer, failed, armed, settled].map((identifier) => [identifier, requestOf(identifier).messageId]),
+		);
+
+		const listed = (
+			await member.tools.get("approval").execute("list", { action: "list" }, undefined, undefined, member.ctx)
+		).content[0].text;
+		const places = ["Choose cache", "Choose storage", "Choose index", "Choose queue", "Choose merge"].map((question) =>
+			listed.indexOf(question),
+		);
+		check(
+			"the board lists waiting requests before approved ones, newest first",
+			places.every((place, index) => place > (index === 0 ? -1 : places[index - 1])) &&
+				!listed.includes("Choose nothing"),
+		);
+
+		const resent = await pending(() => requestOf(newer).messageId !== before[newer]);
+		await settle(150);
+		const again = cards(api.calls.slice(api.calls.indexOf(resent[0])));
+		check(
+			"/pending sends every waiting request again with the newest last",
+			again.length === 4 &&
+				["Choose queue", "Choose index", "Choose storage", "Choose cache"].every((question, index) =>
+					again[index].body.text.includes(question),
+				) &&
+				again.every((card) => card.body.reply_markup.inline_keyboard.flat().length === 3),
+		);
+		check(
+			"each request names its new card",
+			[unsent, failed, older, newer].every(
+				(identifier, index) => requestOf(identifier).messageId === again[index].result.message_id,
+			),
+		);
+		const gone = called("deleteMessage").map((call) => call.body.message_id);
+		check(
+			"each older copy is removed after its new card is sent",
+			[failed, older, newer].every((identifier) => gone.includes(before[identifier])) &&
+				api.calls.findIndex((call) => call.method === "deleteMessage" && call.body.message_id === before[older]) >
+					api.calls.indexOf(again[2]),
+		);
+		check(
+			"approved and settled requests stay where they are",
+			requestOf(armed).messageId === before[armed] &&
+				requestOf(settled).messageId === before[settled] &&
+				!gone.includes(before[armed]),
+		);
+
+		for (const identifier of [newer, failed, unsent]) unlinkSync(join(requests, `${identifier}.json`));
+		const first = requestOf(older).messageId;
+		api.failMethods = ["sendMessage"];
+		const refused = await pending();
+		api.failMethods = [];
+		check(
+			"a card that cannot be sent keeps its older copy",
+			requestOf(older).messageId === first && removed(refused).length === 0,
+		);
+
+		// Only the card is refused, so the notice about it arrives.
+		const plainFetch = globalThis.fetch;
+		globalThis.fetch = (url, init) =>
+			String(url).endsWith("/sendMessage") && JSON.parse(init.body).text.includes("Keep records locally")
+				? Promise.resolve({
+						ok: false,
+						status: 400,
+						json: async () => ({ ok: false, description: "failed by test" }),
+					})
+				: plainFetch(url, init);
+		const partial = await pending();
+		globalThis.fetch = plainFetch;
+		check(
+			"/pending reports the cards it could not send",
+			partial.some((call) => call.method === "sendMessage" && call.body.text.includes("1 of 1 waiting requests")),
+		);
+
+		api.failMethods = ["deleteMessage"];
+		api.failDescription = "Bad Request: message can't be deleted for everyone";
+		const kept = await pending(() => requestOf(older).messageId !== first);
+		await settle(150);
+		api.failMethods = [];
+		delete api.failDescription;
+		const dead = retired(api.calls.slice(api.calls.indexOf(kept[0])), first);
+		check(
+			"an older copy that cannot be deleted keeps one gray dead button",
+			dead?.length === 1 &&
+				dead[0].text === "Sent again below" &&
+				dead[0].callback_data === "x" &&
+				dead[0].disabled !== undefined &&
+				dead[0].style === undefined,
+		);
+
+		const second = requestOf(older).messageId;
+		const toast = await tap(`u:${older}:v`, 77001);
+		check(
+			"opening a request from the board leaves one live card",
+			toast === "Request card opened." && requestOf(older).messageId !== second && removed(api.calls).includes(second),
+		);
+		const closed = cards(api.calls).length;
+		const settledToast = await tap(`u:${settled}:v`, 77001);
+		check(
+			"opening a settled request names its state",
+			settledToast === "That request is declined." && cards(api.calls).length === closed,
+		);
+
+		// The requester retracts while the new card is on its way.
+		let open;
+		const third = requestOf(older).messageId;
+		const held = called("sendMessage").length;
+		api.sendMessageGate = new Promise((resolve) => {
+			open = resolve;
+		});
+		const moving = pending(() => requestOf(older).messageId !== third);
+		while (called("sendMessage").length === held) await settle(20);
+		await member.tools
+			.get("approval")
+			.execute("retract", { action: "retract", id: older }, undefined, undefined, member.ctx);
+		api.sendMessageGate = null;
+		open();
+		await moving;
+		await settle(200);
+		const latest = requestOf(older);
+		check(
+			"a request settled while its card was sent shows its outcome on the new card",
+			latest.state === "retracted" &&
+				latest.messageId !== third &&
+				called("editMessageText").some(
+					(call) =>
+						call.body.message_id === latest.messageId &&
+						call.body.text.includes("retracted") &&
+						call.body.reply_markup.inline_keyboard.length === 0,
+				) &&
+				removed(api.calls).includes(third),
+		);
+	} finally {
+		api.failMethods = [];
+		api.sendMessageGate = null;
+		await member.fire("session_shutdown");
+		rmSync(requests, { recursive: true, force: true });
+		renameSync(aside, requests);
+		clockSkew = fixtureClock;
+	}
+}
+
 for (const role of ["session", "conductor"]) {
 	heading(`automatic ${role} statuses that are not news`);
 	const fixtureClock = clockSkew;
